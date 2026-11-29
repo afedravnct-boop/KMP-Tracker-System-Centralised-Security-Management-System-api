@@ -484,7 +484,6 @@ def build_aes_zip_export(
     ) as zf:
         zf.setpassword(officer_fnum.encode("utf-8"))
         zf.writestr(xlsx_name, excel_buf.getvalue())
-        zf.writestr("AUDIT_METADATA.json", encrypted_metadata_json)
     excel_buf.close()
     zip_buf.seek(0)
 
