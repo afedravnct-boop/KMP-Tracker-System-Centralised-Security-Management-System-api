@@ -4,6 +4,9 @@ const BASE_URL = import.meta.env.VITE_API_URL || 'https://kmp-ops-data.onrender.
 let inMemoryToken = typeof window !== 'undefined' ? sessionStorage.getItem('kmp_authToken') : null;
 let inMemoryUserFNum = typeof window !== 'undefined' ? sessionStorage.getItem('kmp_currentUser_fnum') : null;
 
+// 🟢 Global Session AbortController to cancel all pending fetches on logout
+let activeSessionController = new AbortController();
+
 // 🟢 Global Telemetry Buffer Store for Live Error Interception
 window.__kmp_global_telemetry = window.__kmp_global_telemetry || { console: [], network: [] };
 
@@ -16,6 +19,30 @@ function shouldSendCrashReport() {
   if (now - crashReportGuard.lastSent < 60000) return false;
   return true;
 }
+
+// 🟢 CONCURRENT REQUEST MANAGEMENT & ATOMIC REVOCATION GUARD
+let isRefreshing = false;
+let failedQueue = [];
+
+const processQueue = (error, token = null) => {
+  failedQueue.forEach(prom => {
+    if (error) {
+      prom.reject(error);
+    } else {
+      prom.resolve(token);
+    }
+  });
+  failedQueue = [];
+};
+
+export const abortAllActiveRequests = () => {
+  try {
+    activeSessionController.abort();
+  } catch (e) {}
+  activeSessionController = new AbortController();
+  isRefreshing = false;
+  processQueue(new Error('Session terminated'));
+};
 
 export const setAuthSession = (token, fnum) => {
   inMemoryToken = token;
@@ -33,6 +60,7 @@ export const setAuthSession = (token, fnum) => {
 };
 
 export const clearAuthSession = () => {
+  abortAllActiveRequests();
   inMemoryToken = null;
   inMemoryUserFNum = null;
   sessionStorage.clear();
@@ -44,26 +72,12 @@ export const getAuthToken = () => inMemoryToken || sessionStorage.getItem('kmp_a
 export const getAuthUserFNum = () => inMemoryUserFNum || sessionStorage.getItem('kmp_currentUser_fnum');
 export const hasValidSession = () => Boolean(getAuthToken());
 
-// 🟢 CONCURRENT REQUEST MANAGEMENT & ATOMIC REVOCATION GUARD
-let isRefreshing = false;
-let failedQueue = [];
-
-const processQueue = (error, token = null) => {
-  failedQueue.forEach(prom => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
-};
-
 export async function authFetch(endpoint, options = {}, retries = 1) {
   const url = (endpoint.startsWith('http://') || endpoint.startsWith('https://'))
     ? endpoint
     : `${BASE_URL}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
 
+  const isLogoutReq = url.includes('/log-logout');
   const currentFNum = getAuthUserFNum();
   const currentToken = getAuthToken();
 
@@ -98,12 +112,18 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     headers['Authorization'] = `Bearer ${currentToken}`;
   }
 
+  // Abort all queued dashboard fetches immediately if this is a logout call
+  if (isLogoutReq) {
+    abortAllActiveRequests();
+  }
+
   let response;
   try {
     response = await fetch(url, {
       ...options,
       headers,
-      credentials: 'include'
+      credentials: 'include',
+      ...(isLogoutReq ? { keepalive: true } : { signal: options.signal || activeSessionController.signal })
     });
 
     // 🟢 Automatically capture non-2xx API failures globally into telemetry buffer (rate-limited)
@@ -150,7 +170,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     window.__kmp_global_telemetry.network.push(dropMsg);
 
     console.warn("Network congestion or temporary blip intercepted. Holding execution:", networkError);
-    if (retries > 0) {
+    if (retries > 0 && !isLogoutReq) {
       await new Promise(resolve => setTimeout(resolve, 1500));
       return authFetch(endpoint, options, retries - 1);
     }
@@ -185,13 +205,13 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
   }
 
   // 🛡️ BULLETPROOF 401 INTERCEPTOR WITH HARD REVOCATION CHECK
-  if (response.status === 401 && !url.includes('/api/auth/login') && !url.includes('/heartbeat')) {
+  if (response.status === 401 && !url.includes('/api/auth/login') && !url.includes('/heartbeat') && !isLogoutReq) {
     if (isRefreshing) {
       return new Promise((resolve, reject) => {
         failedQueue.push({ resolve, reject });
       }).then(token => {
         headers['Authorization'] = `Bearer ${token}`;
-        return fetch(url, { ...options, headers, credentials: 'include' });
+        return fetch(url, { ...options, headers, credentials: 'include', signal: options.signal || activeSessionController.signal });
       }).catch(() => {
         return response;
       });
@@ -202,7 +222,8 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
       try {
         const hbCheck = await fetch(`${BASE_URL}/api/v1/users/heartbeat`, {
           headers: { 'Authorization': `Bearer ${currentToken}` },
-          credentials: 'include'
+          credentials: 'include',
+          signal: activeSessionController.signal
         });
 
         if (hbCheck.status === 401 || hbCheck.status === 403) {
@@ -217,7 +238,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
         if (hbCheck.ok) {
           isRefreshing = false;
           processQueue(null, currentToken);
-          return fetch(url, { ...options, headers, credentials: 'include' });
+          return fetch(url, { ...options, headers, credentials: 'include', signal: options.signal || activeSessionController.signal });
         }
       } catch (e) {
         // Network failure during heartbeat
