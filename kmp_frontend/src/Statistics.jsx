@@ -397,7 +397,7 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
         return true;
       });
     }
-
+   
     const stationsList = filterRegion !== 'ALL REGIONS' && REGIONAL_HIERARCHY[filterRegion]
       ? REGIONAL_HIERARCHY[filterRegion]
       : Object.values(REGIONAL_HIERARCHY).flat();
@@ -1356,53 +1356,73 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
                     </tbody>
                   </table>
                 ) : viewMode === 'REGIONAL' ? (
-                  <table className="min-w-full divide-y divide-gray-200 dark:divide-slate-800 border border-slate-300 dark:border-slate-800 text-[11px]">
-                    <thead className="bg-slate-100 dark:bg-slate-950 sticky top-0">
-                      <tr>
-                        <th rowSpan="2" className="px-2 py-2 text-center font-black uppercase border-r border-slate-300 dark:border-slate-700 border-b align-middle w-8">S/n</th>
-                        <th rowSpan="2" className="px-2 py-2 text-center font-black uppercase border-r border-slate-300 dark:border-slate-700 border-b align-middle">Division</th>
-                        <th rowSpan="2" className="px-2 py-2 text-center font-black uppercase border-r border-slate-300 dark:border-slate-700 border-b align-middle whitespace-normal leading-tight w-16">Suspects<br/>arrested</th>
-                        <th colSpan="3" className="px-2 py-2 text-center font-extrabold uppercase bg-orange-400 dark:bg-orange-600 text-white border-r border-slate-300 dark:border-slate-700 border-b">ACTION TAKEN</th>
-                        <th colSpan="3" className="px-2 py-2 text-center font-extrabold uppercase bg-red-600 dark:bg-red-800 text-white border-b border-slate-300 dark:border-slate-700">STATUS OF THOSE TAKEN TO COURT</th>
-                      </tr>
-                      <tr>
-                        <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-green-200 dark:bg-green-900/40 text-green-900 dark:text-green-300 border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Given<br/>Bond</th>
-                        <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-blue-200 dark:bg-blue-900/40 text-blue-900 dark:text-blue-300 border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Cautioned</th>
-                        <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Taken to<br/>Court</th>
-                        <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Released<br/>by court</th>
-                        <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Suspects<br/>remanded</th>
-                        <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-b border-slate-300 dark:border-slate-700 whitespace-normal leading-tight w-16">Suspects<br/>convicted</th>
-                      </tr>
-                    </thead>
-                    <tbody className="bg-white dark:bg-slate-900 divide-y divide-gray-200 dark:divide-slate-800">
-                      {regionalSummationData.map((row, idx) => (
-                        <tr key={row.station || idx} className="hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors">
-                          <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800">{idx + 1}</td>
-                          <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">{row.station}</td>
-                          <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800 font-bold">{row.arrested}</td>
-                          <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.given_bond}</td>
-                          <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.cautioned}</td>
-                          <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800 font-bold text-red-600 dark:text-red-400">{row.taken_to_court}</td>
-                          <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.released}</td>
-                          <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.remanded}</td>
-                          <td className="px-2 py-2 text-center border-slate-200 dark:border-slate-800">{row.convicted}</td>
+                  <>
+                    <table className="min-w-full divide-y divide-gray-200 dark:divide-slate-800 border border-slate-300 dark:border-slate-800 text-[11px]">
+                      <thead className="bg-slate-100 dark:bg-slate-950 sticky top-0">
+                        <tr>
+                          <th rowSpan="2" className="px-2 py-2 text-center font-black uppercase border-r border-slate-300 dark:border-slate-700 border-b align-middle w-8">S/n</th>
+                          <th rowSpan="2" className="px-2 py-2 text-center font-black uppercase border-r border-slate-300 dark:border-slate-700 border-b align-middle">Division</th>
+                          <th rowSpan="2" className="px-2 py-2 text-center font-black uppercase border-r border-slate-300 dark:border-slate-700 border-b align-middle whitespace-normal leading-tight w-16">Suspects<br/>arrested</th>
+                          <th colSpan="3" className="px-2 py-2 text-center font-extrabold uppercase bg-orange-400 dark:bg-orange-600 text-white border-r border-slate-300 dark:border-slate-700 border-b">ACTION TAKEN</th>
+                          <th colSpan="3" className="px-2 py-2 text-center font-extrabold uppercase bg-red-600 dark:bg-red-800 text-white border-b border-slate-300 dark:border-slate-700">STATUS OF THOSE TAKEN TO COURT</th>
                         </tr>
-                      ))}
-                      {regionalSummationData.length > 0 && (
-                        <tr className="bg-slate-200 dark:bg-slate-800 font-bold border-t-2 border-slate-400 dark:border-slate-600">
-                          <td colSpan="2" className="px-2 py-2 text-right uppercase border-r border-slate-300 dark:border-slate-700">TOTAL</td>
-                          <td className="px-2 py-2 text-center text-[13px] text-blue-800 dark:text-blue-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.arrested) || 0), 0)}</td>
-                          <td className="px-2 py-2 text-center text-[13px] text-green-800 dark:text-green-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.given_bond) || 0), 0)}</td>
-                          <td className="px-2 py-2 text-center text-[13px] text-blue-800 dark:text-blue-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.cautioned) || 0), 0)}</td>
-                          <td className="px-2 py-2 text-center text-[13px] text-red-800 dark:text-red-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.taken_to_court) || 0), 0)}</td>
-                          <td className="px-2 py-2 text-center text-[13px] text-red-800 dark:text-red-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.released) || 0), 0)}</td>
-                          <td className="px-2 py-2 text-center text-[13px] text-red-800 dark:text-red-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.remanded) || 0), 0)}</td>
-                          <td className="px-2 py-2 text-center text-[13px] text-purple-800 dark:text-purple-400">{regionalSummationData.reduce((s, r) => s + (parseInt(r.convicted) || 0), 0)}</td>
+                        <tr>
+                          <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-green-200 dark:bg-green-900/40 text-green-900 dark:text-green-300 border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Given<br/>Bond</th>
+                          <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-blue-200 dark:bg-blue-900/40 text-blue-900 dark:text-blue-300 border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Cautioned</th>
+                          <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Taken to<br/>Court</th>
+                          <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Released<br/>by court</th>
+                          <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-r border-slate-300 dark:border-slate-700 border-b whitespace-normal leading-tight w-16">Suspects<br/>remanded</th>
+                          <th className="px-2 py-2 text-center text-[9px] font-bold uppercase bg-red-600 dark:bg-red-800 text-white border-b border-slate-300 dark:border-slate-700 whitespace-normal leading-tight w-16">Suspects<br/>convicted</th>
                         </tr>
-                      )}
-                      {regionalSummationData.length === 0 && <tr><td colSpan="9" className="text-center py-6 text-gray-500 dark:text-slate-400 font-bold">No regional summation records for the selected period.</td></tr>}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="bg-white dark:bg-slate-900 divide-y divide-gray-200 dark:divide-slate-800">
+                        {regionalSummationData.map((row, idx) => (
+                          <tr key={row.station || idx} className="hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors">
+                            <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800">{idx + 1}</td>
+                            <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">{row.station}</td>
+                            <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800 font-bold">{row.arrested}</td>
+                            <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.given_bond}</td>
+                            <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.cautioned}</td>
+                            <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800 font-bold text-red-600 dark:text-red-400">{row.taken_to_court}</td>
+                            <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.released}</td>
+                            <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.remanded}</td>
+                            <td className="px-2 py-2 text-center border-slate-200 dark:border-slate-800">{row.convicted}</td>
+                          </tr>
+                        ))}
+                        {regionalSummationData.length > 0 && (
+                          <tr className="bg-slate-200 dark:bg-slate-800 font-bold border-t-2 border-slate-400 dark:border-slate-600">
+                            <td colSpan="2" className="px-2 py-2 text-right uppercase border-r border-slate-300 dark:border-slate-700">TOTAL</td>
+                            <td className="px-2 py-2 text-center text-[13px] text-blue-800 dark:text-blue-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.arrested) || 0), 0)}</td>
+                            <td className="px-2 py-2 text-center text-[13px] text-green-800 dark:text-green-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.given_bond) || 0), 0)}</td>
+                            <td className="px-2 py-2 text-center text-[13px] text-blue-800 dark:text-blue-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.cautioned) || 0), 0)}</td>
+                            <td className="px-2 py-2 text-center text-[13px] text-red-800 dark:text-red-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.taken_to_court) || 0), 0)}</td>
+                            <td className="px-2 py-2 text-center text-[13px] text-red-800 dark:text-red-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.released) || 0), 0)}</td>
+                            <td className="px-2 py-2 text-center text-[13px] text-red-800 dark:text-red-400 border-r border-slate-300 dark:border-slate-700">{regionalSummationData.reduce((s, r) => s + (parseInt(r.remanded) || 0), 0)}</td>
+                            <td className="px-2 py-2 text-center text-[13px] text-purple-800 dark:text-purple-400">{regionalSummationData.reduce((s, r) => s + (parseInt(r.convicted) || 0), 0)}</td>
+                          </tr>
+                        )}
+                        {regionalSummationData.length === 0 && <tr><td colSpan="9" className="text-center py-6 text-gray-500 dark:text-slate-400 font-bold">No regional summation records for the selected period.</td></tr>}
+                      </tbody>
+                    </table>
+
+                    {(() => {
+                      if (regionalSummationData.length === 0) return null;
+                      const totalArrested = regionalSummationData.reduce((s, r) => s + (parseInt(r.arrested) || 0), 0);
+                      const totalActioned = regionalSummationData.reduce(
+                        (s, r) => s + (parseInt(r.given_bond) || 0) + (parseInt(r.cautioned) || 0) + (parseInt(r.taken_to_court) || 0),
+                        0
+                      );
+                      const deficit = totalArrested - totalActioned;
+                      if (deficit === 0) return null;
+                      return (
+                        <p className="mt-2 px-2 text-[11px] font-black uppercase tracking-wide text-amber-800 dark:text-amber-300">
+                          {deficit > 0
+                            ? `NB: NOTE: ${deficit} SUSPECT${deficit === 1 ? ' IS' : 'S ARE'} PENDING ACTION IN CELLS.`
+                            : `NB: NOTE: ${Math.abs(deficit)} EXCESS SUSPECT(S) ACCOUNTED FOR FROM PREVIOUS PERIOD'S FORWARDED LOCK-UP.`}
+                        </p>
+                      );
+                    })()}
+                  </>
                 ) : (
                   <table className="min-w-full divide-y divide-gray-200 dark:divide-slate-800 border border-slate-300 dark:border-slate-800 text-[11px]">
                     <thead className="bg-slate-100 dark:bg-slate-950 sticky top-0">

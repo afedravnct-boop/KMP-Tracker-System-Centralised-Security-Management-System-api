@@ -445,6 +445,26 @@ def build_aes_zip_export(
             cell = ws.cell(row=r_idx, column=c_idx, value=val)
             cell.border = thin_border
 
+    if clean_rows and {"arrested", "given_bond", "cautioned", "taken_to_court"}.issubset(set(headers)):
+        total_arrested = sum(int(r.get("arrested") or 0) for r in clean_rows)
+        total_bond = sum(int(r.get("given_bond") or 0) for r in clean_rows)
+        total_cautioned = sum(int(r.get("cautioned") or 0) for r in clean_rows)
+        total_court = sum(int(r.get("taken_to_court") or 0) for r in clean_rows)
+        deficit = total_arrested - (total_bond + total_cautioned + total_court)
+
+        if deficit != 0:
+            note_row = len(clean_rows) + 3
+            note_text = (
+                f"NB: NOTE: {deficit} SUSPECT{'S ARE' if deficit != 1 else ' IS'} PENDING ACTION IN CELLS."
+                if deficit > 0
+                else f"NB: NOTE: {abs(deficit)} EXCESS SUSPECT(S) ACCOUNTED FOR FROM PREVIOUS PERIOD'S FORWARDED LOCK-UP."
+            )
+            ws.merge_cells(start_row=note_row, start_column=1, end_row=note_row, end_column=len(headers))
+            note_cell = ws.cell(row=note_row, column=1, value=note_text)
+            note_cell.font = Font(name="Calibri", size=11, bold=True, color="92400E")
+            note_cell.fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+            note_cell.alignment = Alignment(horizontal="left", vertical="center")
+
     for col in ws.columns:
         col_letter = col[0].column_letter
         ws.column_dimensions[col_letter].width = 18
@@ -453,24 +473,7 @@ def build_aes_zip_export(
     wb.save(excel_buf)
     wb.close()
     excel_buf.seek(0)
-
-    encrypted_metadata_json = json.dumps(
-        {
-            "exported_by": {
-                "fnum": officer_fnum,
-                "rank": officer_rank,
-                "name": officer_name,
-                "station": officer_station,
-                "region": officer_region,
-                "role": officer_role,
-            },
-            "export_scope": sheet_title,
-            "record_count": len(clean_rows),
-            "exported_at_eat": timestamp_eat,
-        },
-        indent=2,
-    ).encode("utf-8")
-
+    
     today_str = eat_now.strftime("%Y-%m-%d")
     xlsx_name = f"{fnum_clean}_{file_prefix}_{today_str}.xlsx"
     zip_name = f"{file_prefix}_SECURE_EXPORT_{today_str}.zip"
@@ -659,6 +662,8 @@ def get_disruptive_regional_summation(
     if not StatsModel:
         return {"rows": [], "by_region": {}, "grand_total": {}}
 
+
+
     eff_start, eff_end = _resolve_period_bounds_eat(period, start_date, end_date)
 
     selected_cols = [
@@ -753,6 +758,19 @@ def get_disruptive_regional_summation(
             by_region[r_name][k] += row[k]
 
     grand_total = {k: sum(row[k] for row in ordered_rows) for k in metric_keys}
+    action_total = (
+        grand_total["given_bond"]
+        + grand_total["cautioned"]
+        + grand_total["taken_to_court"]
+    )
+    pending_action = grand_total["arrested"] - action_total
+
+    if pending_action > 0:
+        pending_note = f"NB: NOTE: {pending_action} SUSPECT{'S ARE' if pending_action != 1 else ' IS'} PENDING ACTION IN CELLS."
+    elif pending_action < 0:
+        pending_note = f"NB: NOTE: {abs(pending_action)} EXCESS SUSPECT(S) ACCOUNTED FOR FROM PREVIOUS PERIOD'S FORWARDED LOCK-UP."
+    else:
+        pending_note = None
 
     return {
         "period": (period or "ALL").upper(),
@@ -761,9 +779,10 @@ def get_disruptive_regional_summation(
         "rows": ordered_rows,
         "by_region": by_region,
         "grand_total": grand_total,
+        "pending_action": pending_action,
+        "pending_action_note": pending_note,
     }
-
-
+    
 @router.post("/stats")
 def create_disruptive_stats(
     payload: SuspectStatsPayload,
