@@ -2,7 +2,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Users, PlusCircle, Edit, AlertTriangle, CheckCircle, Upload, 
-  BarChart3, PieChart, ArrowRight, Eye, Search, X, Download, Filter
+  BarChart3, PieChart, ArrowRight, Eye, Search, X, Download, Filter, Send
 } from 'lucide-react';
 import { authFetch } from './api';
 import BulkNominalRollUpload from './BulkNominalRollUpload';
@@ -160,6 +160,59 @@ const Nominal_Roll = ({ currentUser, canViewGlobal: propCanViewGlobal, Nominal_R
   const [auditSearchTerm, setAuditSearchTerm] = useState('');
   const [isLoadingAudit, setIsLoadingAudit] = useState(false);
   
+  const [showNominalNotifierModal, setShowNominalNotifierModal] = useState(false);
+const [notifierDryRun, setNotifierDryRun] = useState(true);
+const [notifierTargetFnums, setNotifierTargetFnums] = useState('A/2408');
+const [isDispatchingNotifier, setIsDispatchingNotifier] = useState(false);
+const [notifierResult, setNotifierResult] = useState(null);
+
+const handleOpenNotifierForOfficer = (officer, e) => {
+  if (e) e.stopPropagation();
+  const fNum = cleanStr(officer?.f_num || officer?.fnum);
+  setNotifierTargetFnums(fNum || 'A/2408');
+  setNotifierDryRun(true);
+  setNotifierResult(null);
+  setShowNominalNotifierModal(true);
+};
+
+const handleRunNominalNotifier = async (runDryRun = notifierDryRun) => {
+  setIsDispatchingNotifier(true);
+  setNotifierResult(null);
+  try {
+    const parsedFnums = notifierTargetFnums
+      .split(',')
+      .map((s) => cleanStr(s))
+      .filter(Boolean);
+
+    const bodyPayload = {
+      region: parsedFnums.length ? null : targetRegion,
+      station: parsedFnums.length ? null : targetStation,
+      fnums: parsedFnums.length ? parsedFnums : null,
+      dry_run: runDryRun,
+    };
+
+    const res = await authFetch('/api/v1/nominal-roll/notify-missing-details', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyPayload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.detail || 'Failed to run nominal roll notifier.');
+    }
+    setNotifierResult(data);
+    setNotification(
+      runDryRun
+        ? `Preview ready: ${data.incomplete_found ?? 0} incomplete record(s) found.`
+        : `Dispatched ${data.dispatched ?? 0} nominal roll reminder(s).`
+    );
+  } catch (err) {
+    setNotification(`Error: ${err.message}`);
+  } finally {
+    setIsDispatchingNotifier(false);
+  }
+};
+
   const [analyticsMetricFilterValue, setAnalyticsMetricFilterValue] = useState('ALL');
   const [showAnalyticsDossier, setShowAnalyticsDossier] = useState(false);
   const [analyticsSelectedOfficer, setAnalyticsSelectedOfficer] = useState(null);
@@ -418,6 +471,54 @@ const Nominal_Roll = ({ currentUser, canViewGlobal: propCanViewGlobal, Nominal_R
     }
     return data;
   }, [auditPreviewData, auditSearchTerm, auditFilterRegion, auditFilterStation]);
+
+  const [auditNotifierDryRun, setAuditNotifierDryRun] = useState(true);
+const [isSendingAuditNotices, setIsSendingAuditNotices] = useState(false);
+const [auditNotifierSummary, setAuditNotifierSummary] = useState(null);
+
+const handleNotifyFlaggedGroup = async (dryRunMode = true) => {
+  const flaggedFnums = Array.from(
+    new Set(
+      filteredAuditPreviewData
+        .map((row) => cleanStr(row.force_number || row.f_num || row.fnum))
+        .filter(Boolean)
+    )
+  );
+
+  if (flaggedFnums.length === 0) {
+    alert("No flagged officers in the current audit view to notify.");
+    return;
+  }
+
+  setAuditNotifierDryRun(dryRunMode);
+  setIsSendingAuditNotices(true);
+  setAuditNotifierSummary(null);
+
+  try {
+    const response = await authFetch('/api/v1/nominal-roll/notify-missing-details', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fnums: flaggedFnums,
+        dry_run: dryRunMode,
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data.detail || 'Failed to process nominal roll notices.');
+    }
+    setAuditNotifierSummary(data);
+    setNotification(
+      dryRunMode
+        ? `Dry run ready for ${flaggedFnums.length} flagged officer(s).`
+        : `Dispatched reminders to ${data.dispatched ?? flaggedFnums.length} flagged officer(s).`
+    );
+  } catch (err) {
+    alert(`Notifier Error: ${err.message}`);
+  } finally {
+    setIsSendingAuditNotices(false);
+  }
+};
 
   const handleFetchAuditPreview = async () => {
     setIsLoadingAudit(true);
@@ -843,11 +944,29 @@ const Nominal_Roll = ({ currentUser, canViewGlobal: propCanViewGlobal, Nominal_R
           <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-4xl p-5 space-y-4 flex flex-col max-h-[85vh]">
             
             <div className="flex flex-col space-y-3 border-b pb-3 shrink-0">
-              <div className="flex justify-between items-center">
+              <div className="flex flex-wrap justify-between items-center gap-2">
                 <h3 className="text-sm font-extrabold text-slate-800 uppercase flex items-center">
                   <AlertTriangle className="w-4 h-4 mr-1.5 text-amber-600" /> Manpower Audit: Missing Information ({filteredAuditPreviewData.length} Flagged)
                 </h3>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    disabled={isSendingAuditNotices || filteredAuditPreviewData.length === 0}
+                    onClick={() => handleNotifyFlaggedGroup(true)}
+                    className="bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-bold rounded shadow transition flex items-center cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5 mr-1" />
+                    {isSendingAuditNotices && auditNotifierDryRun ? 'Previewing...' : `Preview Notices (${filteredAuditPreviewData.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSendingAuditNotices || filteredAuditPreviewData.length === 0}
+                    onClick={() => handleNotifyFlaggedGroup(false)}
+                    className="bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white px-3 py-1.5 text-xs font-bold rounded shadow transition flex items-center cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5 mr-1" />
+                    {isSendingAuditNotices && !auditNotifierDryRun ? 'Sending...' : `Notify Flagged (${filteredAuditPreviewData.length})`}
+                  </button>
                   <button
                     type="button"
                     onClick={handleExecuteExportModal}
@@ -902,7 +1021,33 @@ const Nominal_Roll = ({ currentUser, canViewGlobal: propCanViewGlobal, Nominal_R
               </div>
             </div>
 
-            
+            {auditNotifierSummary && (
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3 space-y-2 max-h-52 overflow-y-auto custom-scrollbar shrink-0">
+                <div className="flex justify-between items-center text-xs font-extrabold text-emerald-950">
+                  <span>
+                    {auditNotifierSummary.dry_run ? 'DRY RUN PREVIEW' : 'DISPATCH SUMMARY'} — {auditNotifierSummary.items?.length || 0} Officer(s)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAuditNotifierSummary(null)}
+                    className="text-[10px] underline text-slate-600 hover:text-slate-900 cursor-pointer"
+                  >
+                    Hide
+                  </button>
+                </div>
+                {(auditNotifierSummary.items || []).map((item, i) => (
+                  <div key={item.fnum || i} className="bg-white border border-emerald-100 rounded p-2 text-[11px] space-y-1">
+                    <div className="font-bold text-slate-800">
+                      {item.fnum} — {item.name} ({item.station}) | SMS: {item.sms_status} | Email: {item.email_status}
+                    </div>
+                    <pre className="font-mono text-[10px] whitespace-pre-wrap text-slate-700 bg-slate-50 p-1.5 rounded border border-slate-100">
+                      {item.message}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="overflow-y-auto flex-1 custom-scrollbar border border-slate-200 rounded-lg">
               <table className="min-w-full divide-y divide-slate-200 text-xs">
                 <thead className="bg-slate-50 sticky top-0 z-10">

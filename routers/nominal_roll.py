@@ -25,6 +25,8 @@ from app import models, schemas
 from app.database import get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
+from pydantic import BaseModel
+from services.nominal_roll_notifier import dispatch_nominal_roll_reminders
 
 router = APIRouter(prefix="/api/v1", tags=["Nominal Roll & HR"])
 
@@ -733,6 +735,47 @@ def get_Nominal_Rolls(
         sequence_counter += 1
 
     return clean_results
+
+class NominalReminderRequest(BaseModel):
+    region: Optional[str] = None
+    division: Optional[str] = None
+    station: Optional[str] = None
+    fnums: Optional[List[str]] = None
+    fields_to_check: Optional[List[str]] = None
+    dry_run: bool = True
+
+
+@router.post("/nominal-roll/notify-missing-details")
+async def notify_missing_nominal_details(
+    req: NominalReminderRequest,
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(require_export_privilege),
+):
+    result = await dispatch_nominal_roll_reminders(
+        db=db,
+        region=req.region,
+        division=req.division,
+        station=req.station,
+        fnums=req.fnums,
+        fields_to_check=req.fields_to_check,
+        dry_run=req.dry_run,
+    )
+
+    if not req.dry_run:
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action_type="NOTIFY",
+            module="NOMINAL_ROLL",
+            target_id="MISSING_INFO_REMINDER",
+            changes_summary=(
+                f"{current_user.fnum} {current_user.rank} {current_user.name} "
+                f"dispatched {result.get('dispatched', 0)} nominal roll missing-details reminder(s)."
+            ),
+        )
+
+    return result
 
 @router.post("/nominal-roll/bulk-upload")
 @router.post("/nominal-roll/upload")

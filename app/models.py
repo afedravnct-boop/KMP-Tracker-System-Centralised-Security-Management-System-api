@@ -220,7 +220,9 @@ class NominalRoll(Base):
     section = Column(String)
     dir = Column(String)
     
-    reintegration_reason = Column(String, nullable=True) 
+    reintegration_reason = Column(String, nullable=True)
+
+    last_reminded_at = Column(DateTime, nullable=True) 
     
     status = Column(String)
     last_updated_by = Column(String)

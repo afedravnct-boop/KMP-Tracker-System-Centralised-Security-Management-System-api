@@ -93,7 +93,7 @@ async def toggle_ai_database_queries(
     current_user: models.Users = Depends(get_current_user)
 ):
     role = (current_user.role or "").upper()
-    if role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "ADMIN"]:
+    if role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
         perms = current_user.permissions or {}
         if isinstance(perms, str):
             try: perms = json.loads(perms)
