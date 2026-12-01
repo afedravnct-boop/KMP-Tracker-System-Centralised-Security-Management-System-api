@@ -16,6 +16,13 @@ from reportlab.pdfgen import canvas
 EAT_TZ = pytz.timezone("Africa/Nairobi")
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    val = os.getenv(name)
+    if val is None:
+        return default
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def generate_random_pdf_password(length: int = 8) -> str:
     """Generates a cryptographically random, unambiguous 8-character password."""
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -135,6 +142,112 @@ def build_encrypted_statement_pdf(
     return enc_buf.getvalue()
 
 
+async def _send_africas_talking_sms(to_phone: str, message: str) -> str:
+    username = (os.getenv("AFRICASTALKING_USERNAME") or "sandbox").strip()
+    api_key = (os.getenv("AFRICASTALKING_API_KEY") or "").strip()
+    sender_id = (os.getenv("AFRICASTALKING_SENDER_ID") or "").strip()
+
+    if not api_key:
+        return "SKIPPED (missing AFRICASTALKING_API_KEY)"
+
+    url = (
+        "https://api.sandbox.africastalking.com/version1/messaging"
+        if username.lower() == "sandbox"
+        else "https://api.africastalking.com/version1/messaging"
+    )
+
+    payload = {
+        "username": username,
+        "to": to_phone,
+        "message": message,
+    }
+    if sender_id:
+        payload["from"] = sender_id
+
+    headers = {
+        "apiKey": api_key,
+        "Accept": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(url, data=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+
+    recipients = data.get("SMSMessageData", {}).get("Recipients", [])
+    if recipients:
+        first = recipients[0]
+        return f"{first.get('status', 'SENT')} ({first.get('statusCode', resp.status_code)})"
+    return f"SENT ({resp.status_code})"
+
+
+async def _send_email_notification(
+    to_email: str,
+    subject: str,
+    body_text: str,
+    pdf_bytes: bytes | None = None,
+    pdf_filename: str = "statement_receipt.pdf",
+) -> str:
+    provider = (os.getenv("EMAIL_PROVIDER") or "resend").strip().lower()
+    from_email = (os.getenv("OFFICIAL_FROM_EMAIL") or "onboarding@resend.dev").strip()
+
+    if provider == "resend":
+        api_key = (os.getenv("RESEND_API_KEY") or "").strip()
+        if not api_key:
+            return "SKIPPED (missing RESEND_API_KEY)"
+
+        payload: dict = {
+            "from": from_email,
+            "to": [to_email],
+            "subject": subject,
+            "text": body_text,
+        }
+        if pdf_bytes:
+            payload["attachments"] = [
+                {
+                    "filename": pdf_filename,
+                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
+                }
+            ]
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post("https://api.resend.com/emails", json=payload, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        msg_id = data.get("id", "")
+        return f"SENT ({resp.status_code}{f' id={msg_id}' if msg_id else ''})"
+
+    # Optional SMTP fallback
+    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
+    if not smtp_host:
+        return f"SKIPPED (unsupported EMAIL_PROVIDER '{provider}' and no SMTP_HOST)"
+
+    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user = (os.getenv("SMTP_USER") or "").strip()
+    smtp_pass = (os.getenv("SMTP_PASSWORD") or "").strip()
+
+    msg = EmailMessage()
+    msg["From"] = from_email
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    msg.set_content(body_text)
+
+    if pdf_bytes:
+        msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename=pdf_filename)
+
+    with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
+        server.starttls()
+        if smtp_user and smtp_pass:
+            server.login(smtp_user, smtp_pass)
+        server.send_message(msg)
+
+    return "SENT (SMTP)"
+
+
 async def send_case_logging_notification(
     case_ref: str,
     station: str,
@@ -152,4 +265,104 @@ async def send_case_logging_notification(
     statement PDF with a system-generated random password when a statement is recorded.
     """
     if not is_complainant:
-        return
+        return {"status": "SKIPPED (not complainant)"}
+
+    clean_ref = (case_ref or "N/A").strip().upper()
+    clean_station = (station or "HQ").strip().upper()
+    clean_region = (region or "KMP").strip().upper()
+    clean_name = (client_name or "COMPLAINANT").strip().upper()
+    clean_officer = (recorded_by or "DUTY OFFICER").strip().upper()
+    clean_statement = (statement_text or "").strip()
+    recorded_at = datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT")
+
+    sms_enabled = _env_bool("ENABLE_CLIENT_SMS", default=False)
+    email_enabled = _env_bool("ENABLE_CLIENT_EMAIL", default=True)
+
+    normalized_phone = normalize_international_phone(client_phone)
+    clean_email = (client_email or "").strip()
+
+    has_statement = bool(clean_statement)
+    pdf_password = generate_random_pdf_password(8) if (has_statement and clean_email and email_enabled) else None
+    pdf_bytes: bytes | None = None
+    pdf_filename = f"Statement_Receipt_{re.sub(r'[^A-Za-z0-9]+', '_', clean_ref)}.pdf"
+
+    if pdf_password:
+        try:
+            pdf_bytes = build_encrypted_statement_pdf(
+                case_ref=clean_ref,
+                station=clean_station,
+                region=clean_region,
+                recorded_at=recorded_at,
+                complainant_name=clean_name,
+                statement_text=clean_statement,
+                recorded_by=clean_officer,
+                pdf_password=pdf_password,
+            )
+        except Exception as pdf_err:
+            print(f"❌ [CaseNotifier] Failed to build encrypted PDF for {clean_ref}: {pdf_err}")
+            pdf_bytes = None
+            pdf_password = None
+
+    results: dict = {
+        "case_ref": clean_ref,
+        "sms": "SKIPPED",
+        "email": "SKIPPED",
+    }
+
+    # 1. SMS via Africa's Talking
+    if not sms_enabled:
+        results["sms"] = "SKIPPED (ENABLE_CLIENT_SMS is false)"
+    elif not normalized_phone:
+        results["sms"] = "SKIPPED (missing or invalid phone)"
+    else:
+        sms_msg = (
+            f"UPF Case Receipt: Hello {clean_name}, your report at {clean_station} "
+            f"is logged under Ref: {clean_ref}."
+        )
+        if pdf_password:
+            sms_msg += f" Statement PDF password (sent to email): {pdf_password}"
+        try:
+            results["sms"] = await _send_africas_talking_sms(normalized_phone, sms_msg)
+        except Exception as sms_err:
+            results["sms"] = f"ERROR ({sms_err})"
+
+    # 2. Email via Resend (or SMTP)
+    if not email_enabled:
+        results["email"] = "SKIPPED (ENABLE_CLIENT_EMAIL is false)"
+    elif not clean_email:
+        results["email"] = "SKIPPED (missing client_email)"
+    else:
+        subject = f"UPF Case Logging Receipt — Ref: {clean_ref}"
+        lines = [
+            f"Dear {clean_name},",
+            "",
+            f"Your case has been logged at {clean_station} ({clean_region}) on {recorded_at}.",
+            f"Case Reference Number: {clean_ref}",
+            f"Recorded By: {clean_officer}",
+        ]
+        if pdf_bytes and pdf_password:
+            lines.extend([
+                "",
+                "An AES-256 encrypted copy of your recorded statement is attached to this email.",
+                f"PDF Unlock Password: {pdf_password}",
+            ])
+        lines.extend([
+            "",
+            "Keep this Case Reference Number for future follow-up.",
+            "— Uganda Police Force",
+        ])
+        body_text = "\n".join(lines)
+
+        try:
+            results["email"] = await _send_email_notification(
+                to_email=clean_email,
+                subject=subject,
+                body_text=body_text,
+                pdf_bytes=pdf_bytes,
+                pdf_filename=pdf_filename,
+            )
+        except Exception as email_err:
+            results["email"] = f"ERROR ({email_err})"
+
+    print(f"📬 [CaseNotifier] Ref={clean_ref} | SMS={results['sms']} | Email={results['email']}")
+    return results
