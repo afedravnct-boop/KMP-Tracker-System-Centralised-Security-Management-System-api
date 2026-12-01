@@ -106,7 +106,7 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
 // 🟢 EMBEDDED COMPONENT: Statement Recorder (Type | Upload .docx | Scan Handwritten + Live A4 Multi-Page)
 const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) => {
     const [category, setCategory] = useState('COMPLAINANT');
-    const [personName, setPersonName] = useState('');
+    const [personName, setPersonName] = useState(stripHtmlTags(report?.complainant_name || ''));
     const [content, setContent] = useState('');
     const [isSaving, setIsSaving] = useState(false);
 
@@ -117,9 +117,10 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
     const [isParsingHandwritten, setIsParsingHandwritten] = useState(false);
     const [statusBanner, setStatusBanner] = useState(null);
 
-    const [clientPhone, setClientPhone] = useState('');
-    const [clientEmail, setClientEmail] = useState('');
+    const [clientPhone, setClientPhone] = useState(stripHtmlTags(report?.client_phone || ''));
+    const [clientEmail, setClientEmail] = useState(stripHtmlTags(report?.client_email || ''));
     const [sendClientReceipt, setSendClientReceipt] = useState(true);
+    const [nextStep, setNextStep] = useState('AWAITING FURTHER POLICE INVESTIGATION');
 
     const [pageAlert, setPageAlert] = useState(null);
     const prevPageCountRef = useRef(1);
@@ -223,7 +224,8 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
             content: content,
             client_phone: category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() || null : null,
             client_email: category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() || null : null,
-            send_client_receipt: category === 'COMPLAINANT' ? sendClientReceipt : false
+            send_client_receipt: category === 'COMPLAINANT' ? sendClientReceipt : false,
+            next_step: category === 'COMPLAINANT' ? nextStep : null
         };
 
         try {
@@ -268,6 +270,7 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
             fd.append('client_phone', category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() : '');
             fd.append('client_email', category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() : '');
             fd.append('send_client_receipt', String(category === 'COMPLAINANT' && sendClientReceipt));
+            fd.append('next_step', category === 'COMPLAINANT' ? nextStep : '');
             fd.append('file', docxFile);
 
             const res = await authFetch(`/api/v1/reports/${reportId}/statements/upload-docx`, {
@@ -544,6 +547,20 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
                                             onChange={e => setClientEmail(stripHtmlTags(e.target.value))}
                                             className="w-full mt-0.5 px-2 py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500"
                                         />
+                                    </div>
+                                    <div>
+                                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Next Step / Procedural Action</label>
+                                        <select
+                                            value={nextStep}
+                                            onChange={e => setNextStep(e.target.value)}
+                                            className="w-full mt-0.5 px-2 py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500 cursor-pointer"
+                                        >
+                                            <option value="AWAITING FURTHER POLICE INVESTIGATION">AWAITING FURTHER POLICE INVESTIGATION</option>
+                                            <option value="FILE AWAITING STATE ATTORNEY / DPP PERUSAL">FILE AWAITING STATE ATTORNEY / DPP PERUSAL</option>
+                                            <option value="PENDING CLIENT'S FURTHER OPINION / SUBMISSION">PENDING CLIENT'S FURTHER OPINION / SUBMISSION</option>
+                                            <option value="SUSPECT(S) PENDING COURT PRODUCTION">SUSPECT(S) PENDING COURT PRODUCTION</option>
+                                            <option value="REFERRED FOR ALTERNATIVE DISPUTE RESOLUTION (ADR)">REFERRED FOR ADR</option>
+                                        </select>
                                     </div>
                                     <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
                                         <input
@@ -2450,11 +2467,15 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                     <th className="px-3.5 py-2.5 text-left text-[11px] font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wider min-w-[320px]">Incident Narrative</th>
                     <th className="px-3.5 py-2.5 text-center text-[11px] font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-24">Suspects</th>
                     <th className="px-3.5 py-2.5 text-left text-[11px] font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-40">Status</th>
+                    <th className="px-3.5 py-2.5 text-left text-[11px] font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-44">Complainant</th>
+                    <th className="px-3.5 py-2.5 text-left text-[11px] font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-36">Client Phone</th>
+                    <th className="px-3.5 py-2.5 text-left text-[11px] font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wider w-44">Client Email</th>
+                    <th className="px-3.5 py-2.5 text-left text-[11px] font-bold text-gray-500 dark:text-slate-400 uppercase tracking-wider min-w-[260px]">Initial Notification Sent</th>
                   </tr>
                 </thead>
                 <tbody className="bg-white dark:bg-slate-800 divide-y divide-gray-200 dark:divide-slate-700 text-xs">
                   {isFetchingReports ? (
-                    <tr><td colSpan="7" className="text-center py-6 text-gray-500 dark:text-slate-400 font-medium text-xs border-b-0"><Loader2 className="w-5 h-5 mx-auto animate-spin mb-2" /> Syncing database records...</td></tr>
+                    <tr><td colSpan="11" className="text-center py-6 text-gray-500 dark:text-slate-400 font-medium text-xs border-b-0"><Loader2 className="w-5 h-5 mx-auto animate-spin mb-2" /> Syncing database records...</td></tr>
                   ) : finalFilteredReports.map((report, index) => {
                     const rRegion = getOfficialRegionForStation(report.station, report.region);
                     const isAgriMatch = (report.category || '').toUpperCase() === 'AGRIC_CRIME';
@@ -2501,10 +2522,28 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                             statusClean.includes('ADR') ? 'bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300 border border-orange-200 dark:border-orange-900' : ''
                           }`}>{statusClean}</span>
                         </td>
+                        <td className="px-3.5 py-3 whitespace-nowrap text-[11px] font-bold text-slate-800 dark:text-slate-200 align-top uppercase">
+                          {stripHtmlTags(report.complainant_name || '—')}
+                        </td>
+                        <td className="px-3.5 py-3 whitespace-nowrap text-[11px] font-mono text-slate-700 dark:text-slate-300 align-top">
+                          {stripHtmlTags(report.client_phone || '—')}
+                        </td>
+                        <td className="px-3.5 py-3 whitespace-nowrap text-[11px] text-blue-700 dark:text-blue-400 align-top">
+                          {stripHtmlTags(report.client_email || '—')}
+                        </td>
+                        <td className="px-3.5 py-3 text-[10px] text-slate-600 dark:text-slate-300 align-top whitespace-pre-line max-w-[280px]">
+                          {report.initial_notification_text ? (
+                            <div className="line-clamp-3 bg-amber-50/70 dark:bg-slate-900/70 border border-amber-200 dark:border-slate-700 rounded p-1.5 font-mono text-[9.5px]" title={report.initial_notification_text}>
+                              {report.initial_notification_text}
+                            </div>
+                          ) : (
+                            <span className="text-slate-400 italic">Not dispatched</span>
+                          )}
+                        </td>
                       </tr>
                     );
                   })}
-                  {finalFilteredReports.length === 0 && !isFetchingReports && <tr><td colSpan="7" className="text-center py-6 text-gray-500 dark:text-slate-400 font-medium text-xs border-b-0">No records found for this jurisdiction.</td></tr>}
+                  {finalFilteredReports.length === 0 && !isFetchingReports && <tr><td colSpan="11" className="text-center py-6 text-gray-500 dark:text-slate-400 font-medium text-xs border-b-0">No records found for this jurisdiction.</td></tr>}
                 </tbody>
               </table>
             </div>

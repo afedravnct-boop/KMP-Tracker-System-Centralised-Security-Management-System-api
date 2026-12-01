@@ -61,6 +61,11 @@ class Suspect_Lockup(Base):
     
     created_at = Column(DateTime, default=get_eat_time)
 
+    complainant_name = Column(String(150), nullable=True)
+    client_phone = Column(String(50), nullable=True)
+    client_email = Column(String(150), nullable=True)
+    initial_notification_text = Column(Text, nullable=True)
+
     crime_report = relationship("Crime_Reports", back_populates="suspect_details")
 
 class Case_Statements(Base):

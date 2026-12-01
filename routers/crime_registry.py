@@ -27,7 +27,12 @@ from app import models
 from app.database import get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
-from services.case_logging_notifier import send_case_logging_notification
+from services.case_logging_notifier import (
+    send_case_logging_notification,
+    format_notification_message,
+    normalize_international_phone,
+    EAT_TZ,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["Crime Registry"])
 
@@ -71,6 +76,7 @@ class StatementPayload(BaseModel):
     client_phone: Optional[str] = None
     client_email: Optional[str] = None
     send_client_receipt: bool = True
+    next_step: Optional[str] = "AWAITING FURTHER POLICE INVESTIGATION"
 
 class ReferenceUpgradePayload(BaseModel):
     new_reference: str
@@ -445,6 +451,10 @@ def get_reports(
         c_dict['suspects'] = getattr(r, 'suspects', 0)
         c_dict['lastUpdatedBy'] = getattr(r, 'last_updated_by', 'UNKNOWN COMMANDER')
         c_dict['daily_lock_up'] = getattr(r, 'daily_lock_up', 0)
+        c_dict['complainant_name'] = getattr(r, 'complainant_name', None) or ''
+        c_dict['client_phone'] = getattr(r, 'client_phone', None) or ''
+        c_dict['client_email'] = getattr(r, 'client_email', None) or ''
+        c_dict['initial_notification_text'] = getattr(r, 'initial_notification_text', None) or ''
 
         parsed_crime = parse_crime_incident_backend(c_dict['offence'], c_dict['narrative'])
         c_dict['parsedSuspects'] = parsed_crime['parsedSuspects'] or c_dict['suspects']
@@ -942,6 +952,33 @@ def create_report(
             if existing_ref:
                 raise HTTPException(status_code=400, detail=f"Duplicate Rejection: Reference '{data.get('sd_ref')}' already exists for this station.")
 
+        client_phone_raw = data.get("client_phone") or data.get("complainant_phone")
+        normalized_client_phone = normalize_international_phone(client_phone_raw) or (str(client_phone_raw).strip() if client_phone_raw else None)
+        client_email_clean = (data.get("client_email") or data.get("complainant_email") or "").strip() or None
+        client_name_clean = (data.get("complainant_name") or data.get("client_name") or "").strip().upper() or None
+        send_receipt = bool(data.get("send_client_receipt", True))
+        recorded_at_eat = datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT")
+
+        initial_copy = None
+        if send_receipt and (normalized_client_phone or client_email_clean):
+            initial_copy = format_notification_message(
+                case_ref=data.get("sd_ref", "N/A"),
+                station=data.get("station", "HQ"),
+                region=data.get("region", "KMP"),
+                client_name=client_name_clean or "COMPLAINANT",
+                client_phone=normalized_client_phone,
+                client_email=client_email_clean,
+                recorded_by=get_officer_signature(current_user),
+                offence=data.get("offence"),
+                stage="INITIAL_LOGGING",
+                recorded_at=recorded_at_eat,
+            )
+
+        data["complainant_name"] = client_name_clean
+        data["client_phone"] = normalized_client_phone
+        data["client_email"] = client_email_clean
+        data["initial_notification_text"] = initial_copy
+
         suspects_data = data.pop('suspectDetails', None) or []
         exhibits_data = data.pop('exhibitDetails', None) or []
 
@@ -1011,25 +1048,23 @@ def create_report(
         db.refresh(new_record)
         assigned_id = getattr(new_record, 'id', getattr(new_record, 'sn', 1))
 
-        client_phone = data.get("client_phone") or data.get("complainant_phone")
-        client_email = data.get("client_email") or data.get("complainant_email")
-        client_name = (data.get("complainant_name") or data.get("client_name") or "COMPLAINANT").strip()
-        send_receipt = bool(data.get("send_client_receipt", True))
         effective_offence = getattr(new_record, 'offence', data.get('offence'))
 
-        if send_receipt and (client_phone or client_email):
+        if send_receipt and (normalized_client_phone or client_email_clean):
             background_tasks.add_task(
                 send_case_logging_notification,
                 case_ref=getattr(new_record, 'sd_ref', data.get('sd_ref', 'N/A')),
                 station=getattr(new_record, 'station', data.get('station', 'HQ')),
                 region=getattr(new_record, 'region', data.get('region', 'KMP')),
-                client_name=client_name,
-                client_phone=client_phone,
-                client_email=client_email,
+                client_name=client_name_clean or "COMPLAINANT",
+                client_phone=normalized_client_phone,
+                client_email=client_email_clean,
                 statement_text=data.get("complainant_statement") or data.get("statement_text"),
                 recorded_by=get_officer_signature(current_user),
                 is_complainant=True,
                 offence=effective_offence,
+                stage="INITIAL_LOGGING",
+                recorded_at=recorded_at_eat,
             )
 
         record_neon_activity(
@@ -1343,7 +1378,11 @@ def add_case_statement(
         db.commit()
         db.refresh(new_statement)
 
-        if clean_category == "COMPLAINANT" and payload.send_client_receipt and (payload.client_phone or payload.client_email):
+        stored_phone = (payload.client_phone or getattr(report, 'client_phone', None) or "").strip() or None
+        stored_email = (payload.client_email or getattr(report, 'client_email', None) or "").strip() or None
+        stored_name = (getattr(report, 'complainant_name', None) or payload.person_name or "COMPLAINANT").strip().upper()
+
+        if clean_category == "COMPLAINANT" and payload.send_client_receipt and (stored_phone or stored_email):
             effective_ref = (payload.sd_ref or getattr(report, 'sd_ref', '') or '').strip().upper()
             effective_offence = payload.offence or getattr(report, 'offence', None)
             background_tasks.add_task(
@@ -1351,13 +1390,15 @@ def add_case_statement(
                 case_ref=effective_ref,
                 station=str(getattr(report, 'station', payload.place_recorded) or '').upper(),
                 region=str(getattr(report, 'region', 'KMP') or '').upper(),
-                client_name=payload.person_name.strip().upper(),
-                client_phone=payload.client_phone,
-                client_email=payload.client_email,
+                client_name=stored_name,
+                client_phone=stored_phone,
+                client_email=stored_email,
                 statement_text=payload.content,
                 recorded_by=get_officer_signature(current_user),
                 is_complainant=True,
                 offence=effective_offence,
+                stage="STATEMENT_RECORDED",
+                next_step=payload.next_step,
             )
 
         record_neon_activity(
@@ -1388,6 +1429,7 @@ async def upload_case_statement_docx(
     client_phone: Optional[str] = Form(default=None),
     client_email: Optional[str] = Form(default=None),
     send_client_receipt: bool = Form(default=True),
+    next_step: Optional[str] = Form(default="AWAITING FURTHER POLICE INVESTIGATION"),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
@@ -1463,7 +1505,11 @@ async def upload_case_statement_docx(
         db.commit()
         db.refresh(new_statement)
 
-        if clean_category == "COMPLAINANT" and send_client_receipt and (client_phone or client_email):
+        stored_phone = (client_phone or getattr(report, 'client_phone', None) or "").strip() or None
+        stored_email = (client_email or getattr(report, 'client_email', None) or "").strip() or None
+        stored_name = (getattr(report, 'complainant_name', None) or person_name or "COMPLAINANT").strip().upper()
+
+        if clean_category == "COMPLAINANT" and send_client_receipt and (stored_phone or stored_email):
             effective_ref = (sd_ref or getattr(report, 'sd_ref', '') or '').strip().upper()
             effective_offence = offence or getattr(report, 'offence', None)
             background_tasks.add_task(
@@ -1471,13 +1517,15 @@ async def upload_case_statement_docx(
                 case_ref=effective_ref,
                 station=str(getattr(report, 'station', place_recorded) or '').upper(),
                 region=str(getattr(report, 'region', 'KMP') or '').upper(),
-                client_name=person_name.strip().upper(),
-                client_phone=client_phone,
-                client_email=client_email,
+                client_name=stored_name,
+                client_phone=stored_phone,
+                client_email=stored_email,
                 statement_text=extracted_text,
                 recorded_by=get_officer_signature(current_user),
                 is_complainant=True,
                 offence=effective_offence,
+                stage="STATEMENT_RECORDED",
+                next_step=next_step,
             )
 
         request.state.audit_detail = file.filename
