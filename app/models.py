@@ -38,6 +38,12 @@ class Crime_Reports(Base):
     last_updated_by = Column(String)
     created_at = Column(DateTime, default=get_eat_time)
 
+    # 🟢 LAST 4 COLUMNS: Case Logging Notifier Particulars & Dispatched Copy
+    complainant_name = Column(String(150), nullable=True)
+    client_phone = Column(String(50), nullable=True)
+    client_email = Column(String(150), nullable=True)
+    initial_notification_text = Column(Text, nullable=True)
+
     suspect_details = relationship("Suspect_Lockup", back_populates="crime_report", cascade="all, delete-orphan")
 
     statements = relationship("Case_Statements", back_populates="crime_report", cascade="all, delete-orphan")
@@ -60,11 +66,6 @@ class Suspect_Lockup(Base):
     photo_url = Column(Text, nullable=True)
     
     created_at = Column(DateTime, default=get_eat_time)
-
-    complainant_name = Column(String(150), nullable=True)
-    client_phone = Column(String(50), nullable=True)
-    client_email = Column(String(150), nullable=True)
-    initial_notification_text = Column(Text, nullable=True)
 
     crime_report = relationship("Crime_Reports", back_populates="suspect_details")
 
