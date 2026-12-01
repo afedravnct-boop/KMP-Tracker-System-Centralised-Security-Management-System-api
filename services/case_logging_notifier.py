@@ -258,16 +258,20 @@ async def send_case_logging_notification(
     statement_text: str | None,
     recorded_by: str,
     is_complainant: bool = True,
+    offence: str | None = None,
 ):
     """
     Case Logging Notifier:
-    Dispatches Case Reference Number via SMS/Email and attaches an AES-256 encrypted
+    Dispatches Case Reference Number + Offence via SMS/Email and attaches an AES-256 encrypted
     statement PDF with a system-generated random password when a statement is recorded.
     """
     if not is_complainant:
         return {"status": "SKIPPED (not complainant)"}
 
     clean_ref = (case_ref or "N/A").strip().upper()
+    clean_offence = (offence or "").strip().upper()
+    full_case_ref = f"{clean_ref} - {clean_offence}" if clean_offence else clean_ref
+
     clean_station = (station or "HQ").strip().upper()
     clean_region = (region or "KMP").strip().upper()
     clean_name = (client_name or "COMPLAINANT").strip().upper()
@@ -289,7 +293,7 @@ async def send_case_logging_notification(
     if pdf_password:
         try:
             pdf_bytes = build_encrypted_statement_pdf(
-                case_ref=clean_ref,
+                case_ref=full_case_ref,
                 station=clean_station,
                 region=clean_region,
                 recorded_at=recorded_at,
@@ -299,15 +303,21 @@ async def send_case_logging_notification(
                 pdf_password=pdf_password,
             )
         except Exception as pdf_err:
-            print(f"❌ [CaseNotifier] Failed to build encrypted PDF for {clean_ref}: {pdf_err}")
+            print(f"❌ [CaseNotifier] Failed to build encrypted PDF for {full_case_ref}: {pdf_err}")
             pdf_bytes = None
             pdf_password = None
 
     results: dict = {
-        "case_ref": clean_ref,
+        "case_ref": full_case_ref,
         "sms": "SKIPPED",
         "email": "SKIPPED",
     }
+
+    complainant_details = [f"Name: {clean_name}"]
+    if normalized_phone:
+        complainant_details.append(f"Phone: {normalized_phone}")
+    if clean_email:
+        complainant_details.append(f"Email: {clean_email}")
 
     # 1. SMS via Africa's Talking
     if not sms_enabled:
@@ -315,12 +325,22 @@ async def send_case_logging_notification(
     elif not normalized_phone:
         results["sms"] = "SKIPPED (missing or invalid phone)"
     else:
-        sms_msg = (
-            f"UPF Case Receipt: Hello {clean_name}, your report at {clean_station} "
-            f"is logged under Ref: {clean_ref}."
-        )
+        sms_lines = [
+            "UGANDA POLICE FORCE",
+            f"{clean_station} ({clean_region})",
+            f"Dear {clean_name},",
+            *complainant_details,
+            f"Your case has been logged at {clean_station} ({clean_region}) on {recorded_at}.",
+            f"Case Reference Number: {full_case_ref}",
+            f"Recorded By: {clean_officer}",
+        ]
         if pdf_password:
-            sms_msg += f" Statement PDF password (sent to email): {pdf_password}"
+            sms_lines.append(f"Statement PDF Password (sent to email): {pdf_password}")
+        sms_lines.extend([
+            "Keep this Case Reference Number for future follow-up.",
+            "Uganda Police Force - CSDMS",
+        ])
+        sms_msg = "\n".join(sms_lines)
         try:
             results["sms"] = await _send_africas_talking_sms(normalized_phone, sms_msg)
         except Exception as sms_err:
@@ -332,12 +352,16 @@ async def send_case_logging_notification(
     elif not clean_email:
         results["email"] = "SKIPPED (missing client_email)"
     else:
-        subject = f"UPF Case Logging Receipt — Ref: {clean_ref}"
+        subject = f"UGANDA POLICE FORCE — {clean_station} | Case Ref: {full_case_ref}"
         lines = [
+            "UGANDA POLICE FORCE",
+            f"{clean_station} ({clean_region})",
+            "",
             f"Dear {clean_name},",
+            *complainant_details,
             "",
             f"Your case has been logged at {clean_station} ({clean_region}) on {recorded_at}.",
-            f"Case Reference Number: {clean_ref}",
+            f"Case Reference Number: {full_case_ref}",
             f"Recorded By: {clean_officer}",
         ]
         if pdf_bytes and pdf_password:
@@ -349,7 +373,7 @@ async def send_case_logging_notification(
         lines.extend([
             "",
             "Keep this Case Reference Number for future follow-up.",
-            "— Uganda Police Force",
+            "Uganda Police Force - CSDMS",
         ])
         body_text = "\n".join(lines)
 
@@ -364,5 +388,5 @@ async def send_case_logging_notification(
         except Exception as email_err:
             results["email"] = f"ERROR ({email_err})"
 
-    print(f"📬 [CaseNotifier] Ref={clean_ref} | SMS={results['sms']} | Email={results['email']}")
+    print(f"📬 [CaseNotifier] Ref={full_case_ref} | SMS={results['sms']} | Email={results['email']}")
     return results

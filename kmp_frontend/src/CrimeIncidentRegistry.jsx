@@ -219,6 +219,7 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
             time_recorded: meta.time,
             place_recorded: meta.place,
             sd_ref: meta.sdRef,
+            offence: stripHtmlTags(report?.offence || '').trim().toUpperCase() || null,
             content: content,
             client_phone: category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() || null : null,
             client_email: category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() || null : null,
@@ -263,6 +264,7 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
             fd.append('time_recorded', meta.time);
             fd.append('place_recorded', meta.place);
             fd.append('sd_ref', meta.sdRef);
+            fd.append('offence', stripHtmlTags(report?.offence || '').trim().toUpperCase());
             fd.append('client_phone', category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() : '');
             fd.append('client_email', category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() : '');
             fd.append('send_client_receipt', String(category === 'COMPLAINANT' && sendClientReceipt));

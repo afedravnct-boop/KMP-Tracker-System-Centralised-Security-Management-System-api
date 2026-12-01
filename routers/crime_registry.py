@@ -66,6 +66,7 @@ class StatementPayload(BaseModel):
     time_recorded: str
     place_recorded: str
     sd_ref: str
+    offence: Optional[str] = None
     content: str
     client_phone: Optional[str] = None
     client_email: Optional[str] = None
@@ -1014,6 +1015,7 @@ def create_report(
         client_email = data.get("client_email") or data.get("complainant_email")
         client_name = (data.get("complainant_name") or data.get("client_name") or "COMPLAINANT").strip()
         send_receipt = bool(data.get("send_client_receipt", True))
+        effective_offence = getattr(new_record, 'offence', data.get('offence'))
 
         if send_receipt and (client_phone or client_email):
             background_tasks.add_task(
@@ -1027,6 +1029,7 @@ def create_report(
                 statement_text=data.get("complainant_statement") or data.get("statement_text"),
                 recorded_by=get_officer_signature(current_user),
                 is_complainant=True,
+                offence=effective_offence,
             )
 
         record_neon_activity(
@@ -1342,6 +1345,7 @@ def add_case_statement(
 
         if clean_category == "COMPLAINANT" and payload.send_client_receipt and (payload.client_phone or payload.client_email):
             effective_ref = (payload.sd_ref or getattr(report, 'sd_ref', '') or '').strip().upper()
+            effective_offence = payload.offence or getattr(report, 'offence', None)
             background_tasks.add_task(
                 send_case_logging_notification,
                 case_ref=effective_ref,
@@ -1353,6 +1357,7 @@ def add_case_statement(
                 statement_text=payload.content,
                 recorded_by=get_officer_signature(current_user),
                 is_complainant=True,
+                offence=effective_offence,
             )
 
         record_neon_activity(
@@ -1379,6 +1384,7 @@ async def upload_case_statement_docx(
     time_recorded: str = Form(...),
     place_recorded: str = Form(...),
     sd_ref: str = Form(...),
+    offence: Optional[str] = Form(default=None),
     client_phone: Optional[str] = Form(default=None),
     client_email: Optional[str] = Form(default=None),
     send_client_receipt: bool = Form(default=True),
@@ -1459,6 +1465,7 @@ async def upload_case_statement_docx(
 
         if clean_category == "COMPLAINANT" and send_client_receipt and (client_phone or client_email):
             effective_ref = (sd_ref or getattr(report, 'sd_ref', '') or '').strip().upper()
+            effective_offence = offence or getattr(report, 'offence', None)
             background_tasks.add_task(
                 send_case_logging_notification,
                 case_ref=effective_ref,
@@ -1470,6 +1477,7 @@ async def upload_case_statement_docx(
                 statement_text=extracted_text,
                 recorded_by=get_officer_signature(current_user),
                 is_complainant=True,
+                offence=effective_offence,
             )
 
         request.state.audit_detail = file.filename
@@ -1702,7 +1710,7 @@ def export_statement_secure(
     tblPr = table._tbl.tblPr
     borders = parse_xml(
         f'<w:tblBorders {nsdecls("w")}>'
-        '<w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/>'
+        '<w:top w:val="none"/><w:left w:val="none"/><w:bottom w:none"/>'
         '<w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="single" w:sz="4" w:color="CCCCCC"/>'
         '</w:tblBorders>'
     )
