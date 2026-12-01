@@ -532,11 +532,17 @@ def get_scoped_nominal_query(db: Session, current_user: models.Users, Model, tar
         perms.get("global_observer") is True
     )
 
-    # 📍 REGIONAL TIER: Sees ENTIRE region (All establishments under it)
+    # 🧑‍💼 REGIONAL HR TRACE TIER: Can trace/report self-deployed personnel across regions.
+    is_regional_hr_tracer = (
+        "HR" in user_pos or
+        perms.get("cross_region_hr_trace") is True or
+        perms.get("view_other_regions_hr") is True
+    )
+
+    # 📍 REGIONAL COMMAND TIER: Strictly locked to their own region.
     is_regional_command = (
         user_role in ["RPC", "DEPUTY_RPC", "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER", "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN", "DIVISION_ADMIN"] or
-        "RPC" in user_pos or 
-        "HR" in user_pos or
+        "RPC" in user_pos or
         "REGIONAL COMMANDER" in user_pos or
         "DEPUTY COMMANDER" in user_pos
     )
@@ -551,11 +557,11 @@ def get_scoped_nominal_query(db: Session, current_user: models.Users, Model, tar
     # ==========================================
     # 2. APPLY BASE JURISDICTIONAL LIMITS
     # ==========================================
-    if is_absolute_global:
-        pass # Unrestricted access to all records
-        
+    if is_absolute_global or is_regional_hr_tracer:
+        pass  # Allowed across regions (subject to target_region / target_station filters)
+
     elif is_regional_command:
-        # Regional users see EVERYTHING in their region mapping
+        # Regional Commander is strictly restricted to their own region
         conds = []
         if hasattr(Model, 'region'):
             conds.append(func.upper(Model.region) == user_region)
