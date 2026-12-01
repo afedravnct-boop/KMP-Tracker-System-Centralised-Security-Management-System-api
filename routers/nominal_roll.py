@@ -15,7 +15,7 @@ import pyzipper
 import openpyxl
 from openpyxl.styles import Alignment, PatternFill, Font, Border, Side
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status, Request, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form, status, Request, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, and_, text
@@ -26,7 +26,10 @@ from app.database import get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
 from pydantic import BaseModel
-from services.nominal_roll_notifier import dispatch_nominal_roll_reminders
+from services.nominal_roll_notifier import (
+    dispatch_nominal_roll_reminders,
+    send_nominal_roll_complete_notice,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["Nominal Roll & HR"])
 
@@ -83,6 +86,36 @@ def normalize_station_name(station_str) -> str:
     if val.endswith(" P") and len(val) > 2:  
         val = val[:-2].strip()
     return val
+
+
+def _station_matches_target(raw_station: Optional[str], target_station: str) -> bool:
+    if not target_station or target_station in {"ALL STATIONS", "ALL STATIONS / POSTS", "ALL"}:
+        return True
+    return normalize_station_name(raw_station) == normalize_station_name(target_station)
+
+
+def _run_entrant_check_in_background(fnum: str, fields_to_check: list[str]) -> None:
+    import asyncio
+    from app.database import SessionLocal
+
+    async def _runner():
+        bg_db = SessionLocal()
+        try:
+            await send_nominal_roll_complete_notice(
+                db=bg_db,
+                fnum=fnum,
+                fields_to_check=fields_to_check,
+            )
+            await dispatch_nominal_roll_reminders(
+                db=bg_db,
+                fnums=[fnum],
+                fields_to_check=fields_to_check,
+                dry_run=False,
+            )
+        finally:
+            bg_db.close()
+
+    asyncio.run(_runner())
 
 def normalize_personnel_status(status_str) -> str:
     if not status_str: return "ACTIVE (DEPLOYABLE)"
@@ -981,8 +1014,9 @@ async def bulk_upload_nominal_roll(
 
 @router.post("/nominal-roll")
 def create_Nominal_Roll(
-    data: dict, 
-    db: Session = Depends(get_db), 
+    data: dict,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
@@ -1091,6 +1125,24 @@ def create_Nominal_Roll(
             
             db.add(new_record)
             db.commit()
+            db.refresh(new_record)
+
+            required_entrant_fields = [
+    "f_num", "rank", "name", "sex", "position",
+    "dob", "doe", "contact", "ipps", "nin", "station", "region",
+]
+            background_tasks.add_task(
+                _run_entrant_check_in_background,
+                clean_fnum,
+                REQUIRED_ENTRANT_FIELDS,
+            )
+            
+            background_tasks.add_task(
+                dispatch_nominal_roll_reminders,
+                db=db,
+                fnums=[clean_fnum],
+                dry_run=False,
+            )
             
             assigned_id = getattr(new_record, 'id', getattr(new_record, 'sn', 1))
 
@@ -1641,32 +1693,37 @@ def export_missing_info_audit(
         missing_rows = []
 
         for r in records:
-            if is_invalid_roster_entry(r): continue
-            
-            parsed_stn = parseStationHierarchy(str(getattr(r, 'station', '')).strip().upper())
-            r_stn = parsed_stn['station'] 
-            r_reg = getOfficialRegionForStation(r_stn, str(getattr(r, 'region', '')).strip().upper())
+            if is_invalid_roster_entry(r):
+                continue
 
-            if region_clean not in ["ALL REGIONS", "ALL"] and r_reg != region_clean: continue
-            if station_clean not in ["ALL STATIONS", "ALL STATIONS / POSTS", "ALL"] and r_stn != station_clean: continue
+            raw_stn = str(getattr(r, 'station', '') or '').strip().upper()
+            parsed_stn = parseStationHierarchy(raw_stn)
+            r_stn = normalize_station_name(raw_stn)
+            r_reg = getOfficialRegionForStation(raw_stn, str(getattr(r, 'region', '') or '').strip().upper())
 
-            rank = str(getattr(r, 'rank', '')).strip().upper()
-            is_constable_tier = rank in ['PC', 'DC', 'D/C', 'CONSTABLE', 'C/DRV', 'DRV'] or 'DRV' in rank
+            if region_clean not in ["ALL REGIONS", "ALL"] and r_reg != region_clean:
+                continue
+            if not _station_matches_target(raw_stn, station_clean):
+                continue
 
+            rank = str(getattr(r, 'rank', '') or '').strip().upper()
             dob = getattr(r, 'dob', None)
             doe = getattr(r, 'doe', None)
             contact = getattr(r, 'contact', None)
             nin = getattr(r, 'nin', None)
             ipps = getattr(r, 'ipps', None)
-            dopro = getattr(r, 'do_pro', None)
 
             missing_fields = []
-            if not dob: missing_fields.append("DOB")
-            if not doe: missing_fields.append("DOE")
-            if not contact: missing_fields.append("Contact")
-            if not nin: missing_fields.append("NIN")
-            if not ipps: missing_fields.append("IPPS")
-            if not is_constable_tier and not dopro: missing_fields.append("DO_PRO")
+            if not dob:
+                missing_fields.append("DOB")
+            if not doe:
+                missing_fields.append("DOE")
+            if not contact:
+                missing_fields.append("Contact")
+            if not nin:
+                missing_fields.append("NIN")
+            if not ipps:
+                missing_fields.append("IPPS")
 
             if missing_fields:
                 missing_rows.append({
@@ -1676,7 +1733,7 @@ def export_missing_info_audit(
                     "Region": r_reg,
                     "Station": r_stn,
                     "Post": parsed_stn['post'] if parsed_stn['post'] else "N/A",
-                    "Missing Fields": " | ".join(missing_fields)
+                    "Missing Fields": " | ".join(missing_fields),
                 })
 
         wb = openpyxl.Workbook()
@@ -2017,44 +2074,57 @@ def export_filtered_nominal_roll(
         filtered_rows = []
 
         for r in records:
-            if is_invalid_roster_entry(r): continue
-            
-            parsed_stn = parseStationHierarchy(str(getattr(r, 'station', '')).strip().upper())
-            r_stn = parsed_stn['station']
-            r_reg = getOfficialRegionForStation(r_stn, str(getattr(r, 'region', '')).strip().upper())
+            if is_invalid_roster_entry(r):
+                continue
 
-            if region_clean not in ["ALL REGIONS", "ALL"] and r_reg != region_clean: continue
-            if station_clean not in ["ALL STATIONS", "ALL STATIONS / POSTS", "ALL"] and r_stn != station_clean: continue
+            raw_stn = str(getattr(r, 'station', '') or '').strip().upper()
+            parsed_stn = parseStationHierarchy(raw_stn)
+            r_stn = parsed_stn['station']
+            r_reg = getOfficialRegionForStation(r_stn, str(getattr(r, 'region', '') or '').strip().upper())
+
+            if region_clean not in ["ALL REGIONS", "ALL"] and r_reg != region_clean:
+                continue
+            if not _station_matches_target(raw_stn, station_clean):
+                continue
 
             if f_val != "ALL":
                 if f_type == "RANK":
                     r_rank = clean_str(getattr(r, 'rank', ''))
-                    if 'DRV' in r_rank: r_rank = 'PC'
-                    if r_rank != f_val: continue
+                    if 'DRV' in r_rank:
+                        r_rank = 'PC'
+                    if r_rank != f_val:
+                        continue
                 elif f_type == "UNIT":
-                    if r_stn != f_val: continue
+                    if normalize_station_name(f_val) != normalize_station_name(r_stn):
+                        continue
                 elif f_type == "STATUS":
                     r_status = normalize_personnel_status(getattr(r, 'status', ''))
-                    if r_status != f_val: continue
+                    if r_status != f_val:
+                        continue
                 elif f_type == "SEX":
                     r_sex = clean_str(getattr(r, 'sex', ''))
-                    if r_sex != f_val: continue
+                    if r_sex != f_val:
+                        continue
                 elif f_type == "AGE":
                     r_age = calculate_age_bracket(getattr(r, 'dob', None))
-                    if r_age != f_val: continue
+                    if r_age != f_val:
+                        continue
                 elif f_type == "SECTION":
                     r_sec = normalize_section_unit(getattr(r, 'position', '') or getattr(r, 'section', ''))
-                    if r_sec != f_val: continue
-
+                    if r_sec != f_val:
+                        continue
                 elif f_type == "SERVICE_LENGTH":
                     r_srv = calculate_service_length_bracket(getattr(r, 'doe', None))
-                    if r_srv != f_val: continue
+                    if r_srv != f_val:
+                        continue
                 elif f_type == "DEPLOYMENT_LENGTH":
                     r_dep = calculate_deployment_length_bracket(getattr(r, 'do_post', getattr(r, 'dopost', None)))
-                    if r_dep != f_val: continue
+                    if r_dep != f_val:
+                        continue
                 elif f_type == "RANK_TENURE":
                     r_rnk_t = calculate_rank_tenure_bracket(getattr(r, 'do_pro', getattr(r, 'dopro', None)))
-                    if r_rnk_t != f_val: continue
+                    if r_rnk_t != f_val:
+                        continue
 
             filtered_rows.append({
                 "Force Number": getattr(r, 'f_num', getattr(r, 'fnum', '')),
@@ -2067,7 +2137,7 @@ def export_filtered_nominal_roll(
                 "NIN": getattr(r, 'nin', ''),
                 "Station": r_stn,
                 "Region": r_reg,
-                "Status": getattr(r, 'status', 'ACTIVE')
+                "Status": getattr(r, 'status', 'ACTIVE'),
             })
 
         wb = openpyxl.Workbook()

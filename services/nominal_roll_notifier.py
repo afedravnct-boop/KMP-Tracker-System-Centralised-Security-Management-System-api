@@ -3,6 +3,7 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 import pytz
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models
@@ -51,6 +52,75 @@ def _is_missing(record: Any, attr_name: str) -> bool:
     return str(val).strip().upper() in MISSING_TOKENS
 
 
+def _build_jurisdiction_line(record: Any) -> str:
+    region = (getattr(record, "region", None) or "UNSPECIFIED REGION").strip().upper()
+    division = (getattr(record, "division", None) or "").strip().upper()
+    station = (getattr(record, "station", None) or "UNSPECIFIED STATION").strip().upper()
+    return " | ".join(part for part in [region, division, station] if part)
+
+
+def _build_addressee(record: Any) -> str:
+    fnum = (getattr(record, "f_num", None) or getattr(record, "fnum", None) or "").strip().upper()
+    rank = (getattr(record, "rank", None) or "").strip().upper()
+    name = (getattr(record, "name", None) or "OFFICER").strip().upper()
+    return " ".join(part for part in [fnum, rank, name] if part)
+
+
+def _resolve_officer_email(db: Session, record: Any, fnum: str) -> str:
+    raw_email = (getattr(record, "email", None) or "").strip()
+    if raw_email:
+        return raw_email
+
+    UserModel = getattr(models, "Users", None)
+    if UserModel and fnum:
+        user_row = (
+            db.query(UserModel.email)
+            .filter(func.trim(func.upper(UserModel.fnum)) == fnum, UserModel.email.isnot(None))
+            .first()
+        )
+        if user_row and user_row.email:
+            return str(user_row.email).strip()
+
+    return ""
+
+
+async def _send_channel_notifications(
+    record: Any,
+    norm_phone: str | None,
+    raw_email: str,
+    message_body: str,
+    email_subject: str,
+    sms_enabled: bool,
+    email_enabled: bool,
+) -> tuple[str, str]:
+    sms_status = "SKIPPED (ENABLE_CLIENT_SMS is false)"
+    email_status = "SKIPPED (ENABLE_CLIENT_EMAIL is false)"
+
+    if sms_enabled:
+        if not norm_phone:
+            sms_status = "SKIPPED (missing or invalid contact)"
+        else:
+            try:
+                sms_status = await _send_africas_talking_sms(norm_phone, message_body)
+            except Exception as sms_err:
+                sms_status = f"ERROR ({sms_err})"
+
+    if email_enabled:
+        if not raw_email:
+            email_status = "SKIPPED (missing email)"
+        else:
+            try:
+                email_status = await _send_email_notification(
+                    to_email=raw_email,
+                    subject=email_subject,
+                    body_text=message_body,
+                )
+            except Exception as email_err:
+                email_status = f"ERROR ({email_err})"
+
+    return sms_status, email_status
+
+
 def get_missing_nominal_fields(
     record: Any,
     fields_to_check: Iterable[str] | None = None,
@@ -79,18 +149,8 @@ def format_nominal_reminder_message(
     record: Any,
     missing_fields: list[str],
 ) -> str:
-    region = (getattr(record, "region", None) or "UNSPECIFIED REGION").strip().upper()
-    division = (getattr(record, "division", None) or "").strip().upper()
-    station = (getattr(record, "station", None) or "UNSPECIFIED STATION").strip().upper()
-
-    jurisdiction_parts = [p for p in [region, division, station] if p]
-    jurisdiction_line = " | ".join(jurisdiction_parts)
-
-    fnum = (getattr(record, "f_num", None) or getattr(record, "fnum", None) or "").strip().upper()
-    rank = (getattr(record, "rank", None) or "").strip().upper()
-    name = (getattr(record, "name", None) or "OFFICER").strip().upper()
-
-    addressee = " ".join(part for part in [fnum, rank, name] if part)
+    jurisdiction_line = _build_jurisdiction_line(record)
+    addressee = _build_addressee(record)
     bullet_lines = [f"- {field}" for field in missing_fields]
 
     lines = [
@@ -102,6 +162,24 @@ def format_nominal_reminder_message(
         *bullet_lines,
         "",
         "Please submit your missing/updated details to the Regional HR Officer as soon as possible.",
+        "Uganda Police Force - CSDMS",
+    ]
+    return "\n".join(lines)
+
+
+def format_nominal_complete_message(record: Any) -> str:
+    """Formats the UPF confirmation message for a new entrant with complete nominal roll details."""
+    jurisdiction_line = _build_jurisdiction_line(record)
+    addressee = _build_addressee(record)
+
+    lines = [
+        "UGANDA POLICE FORCE",
+        jurisdiction_line,
+        "",
+        f"Dear {addressee},",
+        "Your Personnel Nominal Roll record has been received and verified with all required details complete.",
+        "No action is required at this time.",
+        "",
         "Uganda Police Force - CSDMS",
     ]
     return "\n".join(lines)
@@ -188,31 +266,17 @@ async def dispatch_nominal_roll_reminders(
         email_status = "DRY_RUN" if dry_run else "SKIPPED"
 
         if not dry_run:
-            if not sms_enabled:
-                sms_status = "SKIPPED (ENABLE_CLIENT_SMS is false)"
-            elif not norm_phone:
-                sms_status = "SKIPPED (missing or invalid contact)"
-            else:
-                try:
-                    sms_status = await _send_africas_talking_sms(norm_phone, message_body)
-                except Exception as sms_err:
-                    sms_status = f"ERROR ({sms_err})"
-
-            if not email_enabled:
-                email_status = "SKIPPED (ENABLE_CLIENT_EMAIL is false)"
-            elif not raw_email:
-                email_status = "SKIPPED (missing email)"
-            else:
-                stn = (getattr(rec, "station", None) or "HQ").strip().upper()
-                subject = f"UGANDA POLICE FORCE — {stn} | Nominal Roll Missing Details Notice"
-                try:
-                    email_status = await _send_email_notification(
-                        to_email=raw_email,
-                        subject=subject,
-                        body_text=message_body,
-                    )
-                except Exception as email_err:
-                    email_status = f"ERROR ({email_err})"
+            stn = (getattr(rec, "station", None) or "HQ").strip().upper()
+            subject = f"UGANDA POLICE FORCE — {stn} | Nominal Roll Missing Details Notice"
+            sms_status, email_status = await _send_channel_notifications(
+                record=rec,
+                norm_phone=norm_phone,
+                raw_email=raw_email,
+                message_body=message_body,
+                email_subject=subject,
+                sms_enabled=sms_enabled,
+                email_enabled=email_enabled,
+            )
 
             if hasattr(rec, "last_reminded_at"):
                 rec.last_reminded_at = now_eat
@@ -238,3 +302,61 @@ async def dispatch_nominal_roll_reminders(
         db.commit()
 
     return summary
+
+
+async def send_nominal_roll_complete_notice(
+    db: Session,
+    fnum: str,
+    fields_to_check: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Sends a completeness confirmation SMS/Email only if the officer exists
+    and has zero missing fields in the checked nominal roll fields.
+    """
+    NomModel = getattr(models, "NominalRoll", None) or getattr(models, "Nominal_Roll", None)
+    if not NomModel:
+        raise RuntimeError("NominalRoll model is not available.")
+
+    clean_fnum = (fnum or "").strip().upper()
+    if not clean_fnum:
+        return {"status": "SKIPPED (missing force number)"}
+
+    fnum_col = getattr(NomModel, "f_num", None) or getattr(NomModel, "fnum", None)
+    if fnum_col is None:
+        return {"status": "SKIPPED (force number column missing)"}
+
+    rec = db.query(NomModel).filter(func.trim(func.upper(fnum_col)) == clean_fnum).first()
+    if not rec:
+        return {"status": "SKIPPED (record not found)"}
+
+    missing = get_missing_nominal_fields(rec, fields_to_check=fields_to_check)
+    if missing:
+        return {"status": "SKIPPED (record still has missing fields)", "missing_fields": missing}
+
+    raw_email = _resolve_officer_email(db=db, record=rec, fnum=clean_fnum)
+    raw_phone = getattr(rec, "contact", None) or getattr(rec, "phone", None)
+    norm_phone = normalize_international_phone(raw_phone)
+    message_body = format_nominal_complete_message(rec)
+
+    sms_enabled = _env_bool("ENABLE_CLIENT_SMS", default=False)
+    email_enabled = _env_bool("ENABLE_CLIENT_EMAIL", default=True)
+    stn = (getattr(rec, "station", None) or "HQ").strip().upper()
+    subject = f"UGANDA POLICE FORCE — {stn} | Nominal Roll Record Verified Complete"
+
+    sms_status, email_status = await _send_channel_notifications(
+        record=rec,
+        norm_phone=norm_phone,
+        raw_email=raw_email,
+        message_body=message_body,
+        email_subject=subject,
+        sms_enabled=sms_enabled,
+        email_enabled=email_enabled,
+    )
+
+    return {
+        "status": "SENT",
+        "fnum": clean_fnum,
+        "sms_status": sms_status,
+        "email_status": email_status,
+        "message": message_body,
+    }

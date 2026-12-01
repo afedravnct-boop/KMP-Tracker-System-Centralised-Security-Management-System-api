@@ -222,6 +222,7 @@ class NominalRoll(Base):
     
     reintegration_reason = Column(String, nullable=True)
 
+    email = Column(String(255), nullable=True)
     last_reminded_at = Column(DateTime, nullable=True) 
     
     status = Column(String)
