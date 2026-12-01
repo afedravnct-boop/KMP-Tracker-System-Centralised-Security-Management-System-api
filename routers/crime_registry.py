@@ -13,7 +13,7 @@ from typing import Optional, List, Union
 from datetime import datetime, date
 from decimal import Decimal
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, HTTPException, Query, File, UploadFile, Form, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, File, UploadFile, Form, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_, text
@@ -27,6 +27,7 @@ from app import models
 from app.database import get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
+from services.case_logging_notifier import send_case_logging_notification
 
 router = APIRouter(prefix="/api/v1", tags=["Crime Registry"])
 
@@ -66,6 +67,9 @@ class StatementPayload(BaseModel):
     place_recorded: str
     sd_ref: str
     content: str
+    client_phone: Optional[str] = None
+    client_email: Optional[str] = None
+    send_client_receipt: bool = True
 
 class ReferenceUpgradePayload(BaseModel):
     new_reference: str
@@ -860,7 +864,8 @@ def upload_investigation_file(
 # ====================================================================
 @router.post("/reports")
 def create_report(
-    data: dict, 
+    data: dict,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db), 
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
@@ -1004,6 +1009,25 @@ def create_report(
         db.commit()
         db.refresh(new_record)
         assigned_id = getattr(new_record, 'id', getattr(new_record, 'sn', 1))
+
+        client_phone = data.get("client_phone") or data.get("complainant_phone")
+        client_email = data.get("client_email") or data.get("complainant_email")
+        client_name = (data.get("complainant_name") or data.get("client_name") or "COMPLAINANT").strip()
+        send_receipt = bool(data.get("send_client_receipt", True))
+
+        if send_receipt and (client_phone or client_email):
+            background_tasks.add_task(
+                send_case_logging_notification,
+                case_ref=getattr(new_record, 'sd_ref', data.get('sd_ref', 'N/A')),
+                station=getattr(new_record, 'station', data.get('station', 'HQ')),
+                region=getattr(new_record, 'region', data.get('region', 'KMP')),
+                client_name=client_name,
+                client_phone=client_phone,
+                client_email=client_email,
+                statement_text=data.get("complainant_statement") or data.get("statement_text"),
+                recorded_by=get_officer_signature(current_user),
+                is_complainant=True,
+            )
 
         record_neon_activity(
             logs_db=logs_db,
@@ -1270,6 +1294,7 @@ def get_consolidated_ledger(
 def add_case_statement(
     sn: int,
     payload: StatementPayload,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
@@ -1315,6 +1340,21 @@ def add_case_statement(
         db.commit()
         db.refresh(new_statement)
 
+        if clean_category == "COMPLAINANT" and payload.send_client_receipt and (payload.client_phone or payload.client_email):
+            effective_ref = (payload.sd_ref or getattr(report, 'sd_ref', '') or '').strip().upper()
+            background_tasks.add_task(
+                send_case_logging_notification,
+                case_ref=effective_ref,
+                station=str(getattr(report, 'station', payload.place_recorded) or '').upper(),
+                region=str(getattr(report, 'region', 'KMP') or '').upper(),
+                client_name=payload.person_name.strip().upper(),
+                client_phone=payload.client_phone,
+                client_email=payload.client_email,
+                statement_text=payload.content,
+                recorded_by=get_officer_signature(current_user),
+                is_complainant=True,
+            )
+
         record_neon_activity(
             logs_db=logs_db, fnum=current_user.fnum, action_type="UPDATE", module="CRIME_REGISTRY",
             target_id=str(sn), changes_summary=f"Appended {clean_category} statement for {payload.person_name[:80]} to case file."
@@ -1331,6 +1371,7 @@ def add_case_statement(
 @router.post("/reports/{sn}/statements/upload-docx")
 async def upload_case_statement_docx(
     request: Request,
+    background_tasks: BackgroundTasks,
     sn: int,
     statement_category: str = Form(...),
     person_name: str = Form(...),
@@ -1338,6 +1379,9 @@ async def upload_case_statement_docx(
     time_recorded: str = Form(...),
     place_recorded: str = Form(...),
     sd_ref: str = Form(...),
+    client_phone: Optional[str] = Form(default=None),
+    client_email: Optional[str] = Form(default=None),
+    send_client_receipt: bool = Form(default=True),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
@@ -1412,6 +1456,21 @@ async def upload_case_statement_docx(
         db.add(new_statement)
         db.commit()
         db.refresh(new_statement)
+
+        if clean_category == "COMPLAINANT" and send_client_receipt and (client_phone or client_email):
+            effective_ref = (sd_ref or getattr(report, 'sd_ref', '') or '').strip().upper()
+            background_tasks.add_task(
+                send_case_logging_notification,
+                case_ref=effective_ref,
+                station=str(getattr(report, 'station', place_recorded) or '').upper(),
+                region=str(getattr(report, 'region', 'KMP') or '').upper(),
+                client_name=person_name.strip().upper(),
+                client_phone=client_phone,
+                client_email=client_email,
+                statement_text=extracted_text,
+                recorded_by=get_officer_signature(current_user),
+                is_complainant=True,
+            )
 
         request.state.audit_detail = file.filename
         record_neon_activity(

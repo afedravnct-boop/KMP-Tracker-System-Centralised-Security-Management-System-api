@@ -117,6 +117,10 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
     const [isParsingHandwritten, setIsParsingHandwritten] = useState(false);
     const [statusBanner, setStatusBanner] = useState(null);
 
+    const [clientPhone, setClientPhone] = useState('');
+    const [clientEmail, setClientEmail] = useState('');
+    const [sendClientReceipt, setSendClientReceipt] = useState(true);
+
     const [pageAlert, setPageAlert] = useState(null);
     const prevPageCountRef = useRef(1);
 
@@ -215,7 +219,10 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
             time_recorded: meta.time,
             place_recorded: meta.place,
             sd_ref: meta.sdRef,
-            content: content
+            content: content,
+            client_phone: category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() || null : null,
+            client_email: category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() || null : null,
+            send_client_receipt: category === 'COMPLAINANT' ? sendClientReceipt : false
         };
 
         try {
@@ -256,6 +263,9 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
             fd.append('time_recorded', meta.time);
             fd.append('place_recorded', meta.place);
             fd.append('sd_ref', meta.sdRef);
+            fd.append('client_phone', category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() : '');
+            fd.append('client_email', category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() : '');
+            fd.append('send_client_receipt', String(category === 'COMPLAINANT' && sendClientReceipt));
             fd.append('file', docxFile);
 
             const res = await authFetch(`/api/v1/reports/${reportId}/statements/upload-docx`, {
@@ -507,6 +517,45 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
                                     <input type="text" value={meta.sdRef} onChange={e => setMeta({ ...meta, sdRef: e.target.value.toUpperCase() })} className="w-full mt-0.5 px-2 py-1 text-xs font-extrabold text-blue-600 dark:text-blue-400 uppercase rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 outline-none focus:border-amber-500" />
                                 </div>
                             </div>
+
+                            {category === 'COMPLAINANT' && (
+                                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-amber-50/60 dark:bg-amber-950/20 p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/50">
+                                    <div className="text-[10px] font-black text-amber-800 dark:text-amber-400 uppercase tracking-wider">
+                                        📲 Case Logging Notifier (Complainant)
+                                    </div>
+                                    <div>
+                                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Complainant Phone (Any Country)</label>
+                                        <input
+                                            type="tel"
+                                            placeholder="+256772... / +254... / +44..."
+                                            value={clientPhone}
+                                            onChange={e => setClientPhone(stripHtmlTags(e.target.value))}
+                                            className="w-full mt-0.5 px-2 py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500"
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Complainant Email</label>
+                                        <input
+                                            type="email"
+                                            placeholder="complainant@example.com"
+                                            value={clientEmail}
+                                            onChange={e => setClientEmail(stripHtmlTags(e.target.value))}
+                                            className="w-full mt-0.5 px-2 py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500"
+                                        />
+                                    </div>
+                                    <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                                        <input
+                                            type="checkbox"
+                                            checked={sendClientReceipt}
+                                            onChange={e => setSendClientReceipt(e.target.checked)}
+                                            className="mt-0.5 accent-amber-600 cursor-pointer"
+                                        />
+                                        <span className="text-[10px] font-bold text-slate-700 dark:text-slate-300 leading-tight">
+                                            Dispatch Case Ref & AES-256 Encrypted Statement PDF to Complainant
+                                        </span>
+                                    </label>
+                                </div>
+                            )}
 
                             <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
                                 <div className="flex justify-between items-center text-[10px] font-black uppercase text-slate-600 dark:text-slate-300">
@@ -899,7 +948,8 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     const end = new Date();
     const start = new Date();
     
-    if (filterOption === 'LAST 7 DAYS') { start.setDate(start.getDate() - 7); }
+    if (filterOption === 'TODAY') { /* start and end both today */ }
+    else if (filterOption === 'LAST 7 DAYS') { start.setDate(start.getDate() - 7); }
     else if (filterOption === 'LAST 14 DAYS') { start.setDate(start.getDate() - 14); }
     else if (filterOption === 'LAST 21 DAYS') { start.setDate(start.getDate() - 21); }
     else if (filterOption === 'LAST 30 DAYS') { start.setDate(start.getDate() - 30); }
@@ -933,7 +983,8 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     sn: null, sd_ref: '', ref_type: 'SD Ref:', ref_number: '',
     region: userRegClean, station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
     date: getTodayString(), time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs',
-    offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: ''
+    offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: '',
+    complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true
   });
 
   const handleToggleAgric = () => {
@@ -1072,7 +1123,8 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       sn: null, sd_ref: '', ref_type: 'SD Ref:', ref_number: '',
       region: userRegClean, station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
       date: getTodayString(), time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs',
-      offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: ''
+      offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: '',
+      complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true
     });
     setUpdateSearch('');
   };
@@ -1429,7 +1481,11 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`, 
         suspectDetails: formData.suspectDetails,
         exhibitDetails: formData.exhibitDetails, 
-        daily_lock_up: 0 
+        daily_lock_up: 0,
+        complainant_name: stripHtmlTags(formData.complainant_name || '').trim() || 'COMPLAINANT',
+        client_phone: stripHtmlTags(formData.client_phone || '').trim() || null,
+        client_email: stripHtmlTags(formData.client_email || '').trim() || null,
+        send_client_receipt: Boolean(formData.send_client_receipt)
       };
               
       try {
@@ -2185,6 +2241,60 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                       className="bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded [&_.ql-editor]:min-h-[80px] ring-1 ring-blue-200 dark:ring-blue-900"
                       modules={{ toolbar: [['bold', 'italic', 'underline'], [{ 'list': 'ordered'}, { 'list': 'bullet' }], ['clean']] }} 
                     />
+                  </div>
+                )}
+
+                {operation === 'new' && (
+                  <div className="bg-amber-50/70 dark:bg-slate-900/80 border border-amber-200 dark:border-amber-900/60 rounded-lg p-3 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-extrabold text-amber-800 dark:text-amber-400 uppercase tracking-wider">
+                        📲 Complainant Reference Notification (Optional)
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 text-[10px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(formData.send_client_receipt)}
+                          onChange={(e) => setFormData(prev => ({ ...prev, send_client_receipt: e.target.checked }))}
+                          className="accent-amber-600 cursor-pointer"
+                        />
+                        Auto-Send Ref
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-700 dark:text-slate-300 mb-0.5">Complainant Name</label>
+                        <input
+                          type="text"
+                          name="complainant_name"
+                          value={formData.complainant_name || ''}
+                          onChange={handleInputChange}
+                          placeholder="e.g. NAMUKASA JANE"
+                          className="w-full text-xs border-gray-300 dark:border-slate-700 rounded border p-1.5 uppercase bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-700 dark:text-slate-300 mb-0.5">Phone (Local / Intl)</label>
+                        <input
+                          type="tel"
+                          name="client_phone"
+                          value={formData.client_phone || ''}
+                          onChange={handleInputChange}
+                          placeholder="+25677... / +254..."
+                          className="w-full text-xs border-gray-300 dark:border-slate-700 rounded border p-1.5 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-700 dark:text-slate-300 mb-0.5">Complainant Email</label>
+                        <input
+                          type="email"
+                          name="client_email"
+                          value={formData.client_email || ''}
+                          onChange={handleInputChange}
+                          placeholder="client@email.com"
+                          className="w-full text-xs border-gray-300 dark:border-slate-700 rounded border p-1.5 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
 
