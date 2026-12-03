@@ -249,8 +249,9 @@ async def _send_africas_talking_sms(to_phone: str, message: str) -> str:
 
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.post(url, data=payload, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
+        if resp.status_code >= 400:
+            return f"ERROR ({resp.status_code}: {resp.text.strip()})"
+    data = resp.json()
 
     recipients = data.get("SMSMessageData", {}).get("Recipients", [])
     if recipients:

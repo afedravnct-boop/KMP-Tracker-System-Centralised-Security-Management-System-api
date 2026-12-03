@@ -27,11 +27,12 @@ const EXHIBIT_CATEGORIES = ['MOTOR VEHICLE', 'MOTORCYCLE', 'ELECTRONICS/COMPUTER
 const CASE_STATUS_OPTIONS = [
   "ACTIVE INVESTIGATION",
   "FILE SANCTIONED",
-  "FORWARDED TO COURT",
+  "FORWARDED TO DPP/RSA",
   "SUSPECT(S) APPEARED",
   "BAIL",
   "ACQUITTED",
-  "CLOSED / CONVICTED",
+  "CLOSED",
+  "CONVICTED",
   "COURT RECOMMENDED ADR",
   "PARTIES SOUGHT ADR",
   "FILE PUT AWAY",
@@ -1257,8 +1258,8 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       kmpGeneralLockup: kmpGeneralTotal,
       newCases: finalFilteredReports.length,
       active: finalFilteredReports.filter(r => stripHtmlTags(r.status) === 'ACTIVE INVESTIGATION').length,
-      sanctioned: finalFilteredReports.filter(r => ['FORWARDED TO COURT', 'FILE SANCTIONED', 'SUSPECT(S) APPEARED'].includes(stripHtmlTags(r.status).toUpperCase())).length,
-      closed: finalFilteredReports.filter(r => ['CLOSED / CONVICTED', 'FILE PUT AWAY', 'COMPLAINANT WITHDREW INTEREST', 'ACQUITTED'].includes(stripHtmlTags(r.status).toUpperCase())).length,
+      sanctioned: finalFilteredReports.filter(r => ['FORWARDED TO DPP/RSA', 'FILE SANCTIONED', 'SUSPECT(S) APPEARED'].includes(stripHtmlTags(r.status).toUpperCase())).length,
+      closed: finalFilteredReports.filter(r => ['CLOSED', 'CONVICTED', 'FILE PUT AWAY', 'COMPLAINANT WITHDREW INTEREST', 'ACQUITTED'].includes(stripHtmlTags(r.status).toUpperCase())).length,
       adr: finalFilteredReports.filter(r => ['ADR', 'PARTIES SOUGHT ADR'].includes(stripHtmlTags(r.status).toUpperCase())).length,
       totalSuspects: totalCaseSuspects
     };
@@ -2351,11 +2352,12 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                     <select name="status" value={formData.status} onChange={handleInputChange} className="w-full text-xs border-gray-300 dark:border-slate-700 rounded shadow-sm bg-gray-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border p-1.5 cursor-pointer font-bold">
                       <option value="ACTIVE INVESTIGATION">ACTIVE INVESTIGATION</option>
                       <option value="FILE SANCTIONED">FILE SANCTIONED</option>
-                      <option value="FORWARDED TO COURT">FORWARDED TO COURT</option>
+                      <option value="FORWARDED TO DPP/RSA">FORWARDED TO DPP/RSA</option>
                       <option value="SUSPECT(S) APPEARED">SUSPECT(S) APPEARED</option>
                       <option value="BAIL">BAIL</option>
                       <option value="ACQUITTED">ACQUITTED</option>
-                      <option value="CLOSED / CONVICTED">CLOSED / CONVICTED</option>
+                      <option value="CLOSED">CLOSED</option>
+                      <option value="CONVICTED">CONVICTED</option>
                       <option value="COURT RECOMMENDED ADR">COURT RECOMMENDED ADR</option>
                       <option value="PARTIES SOUGHT ADR">PARTIES SOUGHT ADR</option>
                       <option value="FILE PUT AWAY">FILE PUT AWAY</option>
