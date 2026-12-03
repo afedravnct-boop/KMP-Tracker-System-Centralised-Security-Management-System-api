@@ -43,6 +43,7 @@ class Crime_Reports(Base):
     client_phone = Column(String(50), nullable=True)
     client_email = Column(String(150), nullable=True)
     initial_notification_text = Column(Text, nullable=True)
+    court_hearing_date = Column(String(50), nullable=True)
 
     suspect_details = relationship("Suspect_Lockup", back_populates="crime_report", cascade="all, delete-orphan")
 

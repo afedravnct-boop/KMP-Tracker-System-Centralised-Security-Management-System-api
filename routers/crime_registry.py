@@ -23,12 +23,14 @@ import pytz
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from sqlalchemy.exc import IntegrityError
 
+import asyncio
 from app import models
 from app.database import get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
 from services.case_logging_notifier import (
     send_case_logging_notification,
+    send_case_status_notification,
     format_notification_message,
     normalize_international_phone,
     EAT_TZ,
@@ -455,6 +457,7 @@ def get_reports(
         c_dict['client_phone'] = getattr(r, 'client_phone', None) or ''
         c_dict['client_email'] = getattr(r, 'client_email', None) or ''
         c_dict['initial_notification_text'] = getattr(r, 'initial_notification_text', None) or ''
+        c_dict['court_hearing_date'] = getattr(r, 'court_hearing_date', None) or ''
 
         parsed_crime = parse_crime_incident_backend(c_dict['offence'], c_dict['narrative'])
         c_dict['parsedSuspects'] = parsed_crime['parsedSuspects'] or c_dict['suspects']
@@ -1095,20 +1098,56 @@ def create_report(
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
+def _run_case_status_notification_bg(
+    report_id: int,
+    new_status: str,
+    updated_by: str,
+    court_hearing_date: str | None = None,
+) -> None:
+    """Opens an isolated SessionLocal() inside BackgroundTasks after DB commit."""
+    async def _runner():
+        CrimeModel = get_model_safe('Crime_Reports', 'CrimeReports', 'crime_reports', 'Reports', 'reports')
+        if not CrimeModel:
+            return
+
+        bg_db = SessionLocal()
+        try:
+            report = bg_db.query(CrimeModel).filter(CrimeModel.id == report_id).first()
+            if not report:
+                return
+
+            await send_case_status_notification(
+                case_ref=getattr(report, 'sd_ref', None) or getattr(report, 'sdRef', None) or f"SN-{report_id}",
+                station=getattr(report, 'station', None) or "HQ",
+                region=getattr(report, 'region', None) or "KMP",
+                client_name=getattr(report, 'complainant_name', None) or "COMPLAINANT",
+                client_phone=getattr(report, 'client_phone', None),
+                client_email=getattr(report, 'client_email', None),
+                new_status=new_status,
+                updated_by=updated_by,
+                offence=getattr(report, 'offence', None),
+                court_hearing_date=court_hearing_date,
+            )
+        finally:
+            bg_db.close()
+
+    asyncio.run(_runner())
+
 # ====================================================================
 # 4. UPDATE CRIME REPORT 
 # ====================================================================
 @router.put("/reports/{sn}")
 def update_report(
-    sn: int, 
-    data: dict, 
-    db: Session = Depends(get_db), 
+    sn: int,
+    data: dict,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
     CrimeModel = get_model_safe('Crime_Reports', 'CrimeReports', 'crime_reports', 'Reports', 'reports')
     SuspectModel = get_model_safe('Suspect_Lockup', 'SuspectLockup', 'suspect_lockup')
-    
+
     if not CrimeModel:
         raise HTTPException(status_code=500, detail="Crime Reports model not configured.")
 
@@ -1118,15 +1157,34 @@ def update_report(
             query_filter.append(CrimeModel.sn == sn)
         if hasattr(CrimeModel, 'id'):
             query_filter.append(CrimeModel.id == sn)
-            
+
         existing_report = db.query(CrimeModel).filter(or_(*query_filter)).first()
         if not existing_report:
             raise HTTPException(status_code=404, detail="Crime Report not found")
 
+        if not verify_record_mutation_clearance(
+            current_user,
+            str(getattr(existing_report, 'station', '') or '').upper(),
+            str(getattr(existing_report, 'region', '') or '').upper(),
+        ):
+            raise HTTPException(status_code=403, detail="Jurisdiction Denied: You lack clearance to modify records at this station.")
+
+        previous_status = str(getattr(existing_report, 'status', '') or '').strip().upper()
+        incoming_status = str(data.get("status") or previous_status).strip().upper()
+        court_hearing_date = str(data.get("court_hearing_date") or "").strip() or None
+        notify_flag = bool(data.pop("notify_complainant_on_update", True))
+        data.pop("court_hearing_date", None)
+
+        if incoming_status == "FILE SANCTIONED" and not court_hearing_date:
+            raise HTTPException(
+                status_code=400,
+                detail="Date of Court Hearing is required when marking a file as FILE SANCTIONED.",
+            )
+
         suspects_data = data.pop('suspectDetails', [])
         data.pop('sn', None)
         data.pop('id', None)
-        
+
         user_role = str(current_user.role or "").strip().upper()
         user_pos = str(current_user.position or "").strip().upper()
         user_region = str(current_user.region or "").strip().upper()
@@ -1169,21 +1227,42 @@ def update_report(
         elif not getattr(existing_report, 'category', None):
             raise HTTPException(status_code=400, detail="Category selection is mandatory.")
 
+        if "client_phone" in data and hasattr(existing_report, "client_phone"):
+            raw_phone = data.pop("client_phone")
+            existing_report.client_phone = (
+                normalize_international_phone(raw_phone)
+                or (str(raw_phone).strip() if raw_phone else None)
+            )
+        else:
+            data.pop("client_phone", None)
+
+        if "client_email" in data and hasattr(existing_report, "client_email"):
+            raw_email = data.pop("client_email")
+            existing_report.client_email = str(raw_email).strip() or None
+        else:
+            data.pop("client_email", None)
+
         for key, value in data.items():
             if key != 'category' and hasattr(existing_report, key):
                 setattr(existing_report, key, value)
-                
+
+        if incoming_status and hasattr(existing_report, 'status'):
+            existing_report.status = incoming_status
+
+        if hasattr(existing_report, "court_hearing_date"):
+            existing_report.court_hearing_date = court_hearing_date if incoming_status == "FILE SANCTIONED" else None
+
+        officer_sig = get_officer_signature(current_user)
         if hasattr(existing_report, 'last_updated_by'):
-            existing_report.last_updated_by = get_officer_signature(current_user)
-        
+            existing_report.last_updated_by = officer_sig
+
         if SuspectModel and hasattr(existing_report, 'id'):
             report_pk = existing_report.id
-            
             db.query(SuspectModel).filter(SuspectModel.report_id == report_pk).delete()
-            
+
             for s in suspects_data:
                 valid_s_cols = [c.key for c in SuspectModel.__table__.columns]
-                
+
                 raw_age = s.get('age')
                 parsed_age = None
                 if raw_age is not None and str(raw_age).strip() != "":
@@ -1191,21 +1270,31 @@ def update_report(
                     parsed_age = int(digits_only) if digits_only else None
 
                 s_payload = {
-                    "report_id": report_pk, 
-                    "name": s.get('name'), 
-                    "sex": s.get('sex'), 
+                    "report_id": report_pk,
+                    "name": s.get('name'),
+                    "sex": s.get('sex'),
                     "age": parsed_age,
                     "tribe": s.get('tribe'),
                     "nationality": s.get('nationality'),
-                    "residence": s.get('residence'), 
+                    "residence": s.get('residence'),
                     "contact": s.get('contact'),
                     "mental_health_status": s.get('mental_health_status'),
-                    "photo_url": s.get('photo_url') 
+                    "photo_url": s.get('photo_url')
                 }
                 safe_s_payload = {k: v for k, v in s_payload.items() if k in valid_s_cols}
                 db.add(SuspectModel(**safe_s_payload))
 
         db.commit()
+        db.refresh(existing_report)
+
+        if notify_flag and (incoming_status != previous_status or incoming_status == "FILE SANCTIONED"):
+            background_tasks.add_task(
+                _run_case_status_notification_bg,
+                existing_report.id,
+                incoming_status,
+                officer_sig,
+                court_hearing_date,
+            )
 
         record_neon_activity(
             logs_db=logs_db,
@@ -1213,10 +1302,14 @@ def update_report(
             action_type="UPDATE",
             module="CRIME_REGISTRY",
             target_id=str(sn),
-            changes_summary=f"Crime report record modified. SD Ref: [{getattr(existing_report, 'sd_ref', 'N/A')}], Category: [{getattr(existing_report, 'category', 'GENERAL')}]."
+            changes_summary=f"Crime report record modified. SD Ref: [{getattr(existing_report, 'sd_ref', 'N/A')}], Status: [{incoming_status}], Category: [{getattr(existing_report, 'category', 'GENERAL')}]."
         )
 
         return {"status": "success"}
+    except HTTPException:
+        db.rollback()
+        logs_db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         logs_db.rollback()

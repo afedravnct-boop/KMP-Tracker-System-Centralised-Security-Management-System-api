@@ -69,6 +69,8 @@ def format_notification_message(
     offence: str | None = None,
     stage: str = "INITIAL_LOGGING",
     next_step: str | None = None,
+    new_status: str | None = None,
+    court_hearing_date: str | None = None,
     recorded_at: str | None = None,
     pdf_password: str | None = None,
     has_pdf_attachment: bool = False,
@@ -102,7 +104,18 @@ def format_notification_message(
         "",
     ]
 
-    if stage == "STATEMENT_RECORDED":
+    if stage == "STATUS_UPDATE":
+        status_upper = (new_status or "UPDATED").strip().upper()
+        lines.extend([
+            f"Your case status has been updated on {ts}.",
+            f"Case Reference Number: {full_case_ref}",
+            f"Current Status: {status_upper}",
+        ])
+        if status_upper == "FILE SANCTIONED":
+            hearing_str = (court_hearing_date or "TO BE COMMUNICATED BY COURT / O/C").strip().upper()
+            lines.append(f"Date of Court Hearing: {hearing_str}")
+        lines.append(f"Updated By: {clean_officer}")
+    elif stage == "STATEMENT_RECORDED":
         clean_next_step = (next_step or "AWAITING FURTHER POLICE INVESTIGATION").strip().upper()
         lines.extend([
             f"Your official statement for the case previously reported at {clean_station} ({clean_region}) has been recorded on {ts}.",
@@ -440,4 +453,90 @@ async def send_case_logging_notification(
             results["email"] = f"ERROR ({email_err})"
 
     print(f"📬 [CaseNotifier:{stage}] Ref={full_case_ref} | SMS={results['sms']} | Email={results['email']}")
+    return results
+
+async def send_case_status_notification(
+    case_ref: str,
+    station: str,
+    region: str,
+    client_name: str,
+    client_phone: str | None,
+    client_email: str | None,
+    new_status: str,
+    updated_by: str,
+    offence: str | None = None,
+    court_hearing_date: str | None = None,
+    recorded_at: str | None = None,
+):
+    clean_ref = (case_ref or "N/A").strip().upper()
+    clean_offence = (offence or "").strip().upper()
+    full_case_ref = f"{clean_ref} - {clean_offence}" if clean_offence else clean_ref
+
+    clean_station = (station or "HQ").strip().upper()
+    clean_region = (region or "KMP").strip().upper()
+    clean_name = (client_name or "COMPLAINANT").strip().upper()
+    clean_officer = (updated_by or "DUTY OFFICER").strip().upper()
+    clean_status = (new_status or "UPDATED").strip().upper()
+    clean_hearing = (court_hearing_date or "").strip() or None
+    ts = recorded_at or datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT")
+
+    sms_enabled = _env_bool("ENABLE_CLIENT_SMS", default=False)
+    email_enabled = _env_bool("ENABLE_CLIENT_EMAIL", default=True)
+
+    normalized_phone = normalize_international_phone(client_phone)
+    clean_email = (client_email or "").strip()
+
+    message_body = format_notification_message(
+        case_ref=clean_ref,
+        station=clean_station,
+        region=clean_region,
+        client_name=clean_name,
+        client_phone=normalized_phone,
+        client_email=clean_email,
+        recorded_by=clean_officer,
+        offence=clean_offence,
+        stage="STATUS_UPDATE",
+        new_status=clean_status,
+        court_hearing_date=clean_hearing,
+        recorded_at=ts,
+    )
+
+    results: dict = {
+        "case_ref": full_case_ref,
+        "stage": "STATUS_UPDATE",
+        "status": clean_status,
+        "court_hearing_date": clean_hearing,
+        "sms": "SKIPPED",
+        "email": "SKIPPED",
+    }
+
+    if not sms_enabled:
+        results["sms"] = "SKIPPED (ENABLE_CLIENT_SMS is false)"
+    elif not normalized_phone:
+        results["sms"] = "SKIPPED (missing or invalid phone)"
+    else:
+        try:
+            results["sms"] = await _send_africas_talking_sms(normalized_phone, message_body)
+        except Exception as sms_err:
+            results["sms"] = f"ERROR ({sms_err})"
+
+    if not email_enabled:
+        results["email"] = "SKIPPED (ENABLE_CLIENT_EMAIL is false)"
+    elif not clean_email:
+        results["email"] = "SKIPPED (missing client_email)"
+    else:
+        subject = f"UGANDA POLICE FORCE — {clean_station} | Case Status Update ({clean_status}): {full_case_ref}"
+        try:
+            results["email"] = await _send_email_notification(
+                to_email=clean_email,
+                subject=subject,
+                body_text=message_body,
+            )
+        except Exception as email_err:
+            results["email"] = f"ERROR ({email_err})"
+
+    print(
+        f"📬 [CaseNotifier:STATUS_UPDATE] Ref={full_case_ref} | Status={clean_status} "
+        f"| SMS={results['sms']} | Email={results['email']}"
+    )
     return results

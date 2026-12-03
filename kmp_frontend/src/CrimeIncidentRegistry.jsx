@@ -24,6 +24,20 @@ const REGIONAL_HIERARCHY = {
 const STANDARD_OFFENCES = ["Murder", "Aggravated Robbery", "Theft", "Assault", "Burglary", "Defilement / Rape", "Traffic Accident (Fatal)", "Traffic Accident (Minor)", "Fraud / Forgery", "Drug Offenses"];
 const EXHIBIT_CATEGORIES = ['MOTOR VEHICLE', 'MOTORCYCLE', 'ELECTRONICS/COMPUTER', 'FIREARM/AMMUNITION', 'CURRENCY/MONEY', 'NARCOTICS/DRUGS', 'DOCUMENTS/VALUABLES', 'WATERCRAFT/BOAT', 'GENERAL PROPERTY'];
 
+const CASE_STATUS_OPTIONS = [
+  "ACTIVE INVESTIGATION",
+  "FILE SANCTIONED",
+  "FORWARDED TO COURT",
+  "SUSPECT(S) APPEARED",
+  "BAIL",
+  "ACQUITTED",
+  "CLOSED / CONVICTED",
+  "ADR",
+  "PARTIES SOUGHT ADR",
+  "FILE PUT AWAY",
+  "COMPLAINANT WITHDREW INTEREST"
+];
+
 const isStationEquivalent = (statA, statB) => {
   const a = stripHtmlTags(statA || '').trim().toUpperCase();
   const b = stripHtmlTags(statB || '').trim().toUpperCase();
@@ -1003,7 +1017,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     region: userRegClean, station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
     date: getTodayString(), time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs',
     offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: '',
-    complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true
+    complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true, notify_complainant_on_update: true
   });
 
   const handleToggleAgric = () => {
@@ -1143,7 +1157,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       region: userRegClean, station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
       date: getTodayString(), time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs',
       offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: '',
-      complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true
+      complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true, notify_complainant_on_update: true
     });
     setUpdateSearch('');
   };
@@ -1162,6 +1176,8 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       offence: stripHtmlTags(caseData.offence || 'Other'),
       category: caseData.category || '',
       customOffence: '',
+      court_hearing_date: stripHtmlTags(caseData.court_hearing_date || ''),
+      notify_complainant_on_update: true,
       suspectDetails: caseData.suspectDetails || [], 
       exhibitDetails: [],
       updateText: '' 
@@ -1241,9 +1257,9 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       kmpGeneralLockup: kmpGeneralTotal,
       newCases: finalFilteredReports.length,
       active: finalFilteredReports.filter(r => stripHtmlTags(r.status) === 'ACTIVE INVESTIGATION').length,
-      sanctioned: finalFilteredReports.filter(r => stripHtmlTags(r.status) === 'FORWARDED TO COURT').length,
-      closed: finalFilteredReports.filter(r => stripHtmlTags(r.status) === 'CLOSED / CONVICTED').length,
-      adr: finalFilteredReports.filter(r => stripHtmlTags(r.status) === 'ADR').length,
+      sanctioned: finalFilteredReports.filter(r => ['FORWARDED TO COURT', 'FILE SANCTIONED', 'SUSPECT(S) APPEARED'].includes(stripHtmlTags(r.status).toUpperCase())).length,
+      closed: finalFilteredReports.filter(r => ['CLOSED / CONVICTED', 'FILE PUT AWAY', 'COMPLAINANT WITHDREW INTEREST', 'ACQUITTED'].includes(stripHtmlTags(r.status).toUpperCase())).length,
+      adr: finalFilteredReports.filter(r => ['ADR', 'PARTIES SOUGHT ADR'].includes(stripHtmlTags(r.status).toUpperCase())).length,
       totalSuspects: totalCaseSuspects
     };
   }, [finalFilteredReports, lockupData, filterRegion, filterStation]);
@@ -1479,6 +1495,10 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         }
       }
 
+      if (formData.status === 'FILE SANCTIONED' && !String(formData.court_hearing_date || '').trim()) {
+        return setNotification("⚠️ Error: Please select the Date of Court Hearing when marking a file as FILE SANCTIONED.");
+      }
+
       const isDuplicate = serverReports.some(r => stripHtmlTags(r.station) === stripHtmlTags(formData.station) && ((stripHtmlTags(r.sdRef || r.sd_ref || '')).trim().toLowerCase() === final_reference.toLowerCase() || extractPlainText(r.narrative || '').trim().toLowerCase() === plainTextForDuplicate.toLowerCase()));
       if (isDuplicate) return setNotification(`Error: This specific ${cleanRefType} entry or identical narrative already exists.`);
 
@@ -1522,33 +1542,41 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
 
     } else if (operation === 'update') {
       if (!formData.sn) return setNotification("Error: Please select a case first.");
-          
+
+      if (formData.status === 'FILE SANCTIONED' && !String(formData.court_hearing_date || '').trim()) {
+        return setNotification("⚠️ Error: Please select the Date of Court Hearing when marking a file as FILE SANCTIONED.");
+      }
+
       const plainUpdateText = extractPlainText(formData.updateText || '').trim();
       let updatedNarrative = formData.narrative;
       if (plainUpdateText) {
-          updatedNarrative = `${formData.narrative}<p><br></p><p><strong style="color: #2563eb;">[UPDATE ${new Date().toLocaleString()}]:</strong></p>${formData.updateText}`;
+        updatedNarrative = `${formData.narrative}<p><br></p><p><strong style="color: #2563eb;">[UPDATE ${new Date().toLocaleString()}]:</strong></p>${formData.updateText}`;
       }
-          
+
       const finalOffenceValue = formData.offence === 'Other' ? stripHtmlTags(formData.customOffence).toUpperCase() : stripHtmlTags(formData.offence);
 
-      const updatedRecord = { 
-        ...formData, 
+      const updatedRecord = {
+        ...formData,
         region: getOfficialRegionForStation(formData.station, formData.region),
-        time: formattedTime, 
-        narrative: updatedNarrative, 
-        offence: finalOffenceValue, 
+        time: formattedTime,
+        narrative: updatedNarrative,
+        offence: finalOffenceValue,
         category: formData.category,
         status: formData.status,
+        court_hearing_date: formData.status === 'FILE SANCTIONED' ? stripHtmlTags(formData.court_hearing_date || '').trim() : null,
+        client_phone: stripHtmlTags(formData.client_phone || '').trim() || null,
+        client_email: stripHtmlTags(formData.client_email || '').trim() || null,
+        notify_complainant_on_update: Boolean(formData.notify_complainant_on_update),
         suspects: formData.suspectDetails.length,
-        last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`, 
+        last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`,
         daily_lock_up: 0
       };
-       
-      delete updatedRecord.updateText; 
-      delete updatedRecord.ref_type; 
+
+      delete updatedRecord.updateText;
+      delete updatedRecord.ref_type;
       delete updatedRecord.ref_number;
-      delete updatedRecord.customOffence; 
-          
+      delete updatedRecord.customOffence;
+
       try {
         const response = await authFetch(`/api/v1/reports/${formData.sn}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(updatedRecord) });
         const resData = await response.json().catch(() => ({}));
@@ -1558,8 +1586,8 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         setNotification(`✅ Case SN ${formData.sn} successfully updated!`);
         handleOperationToggle('new');
         setTimeout(() => setNotification(null), 5000);
-      } catch (err) { 
-        setNotification(`❌ Action Failed: ${stripHtmlTags(err.message || "Could not update the record.")}`); 
+      } catch (err) {
+        setNotification(`❌ Action Failed: ${stripHtmlTags(err.message || "Could not update the record.")}`);
       }
     }
   };
@@ -2319,14 +2347,19 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-[11px] font-bold text-gray-700 dark:text-slate-300 mb-0.5">Status</label>
-                    <select name="status" value={formData.status} onChange={handleInputChange} className="w-full text-xs border-gray-300 dark:border-slate-700 rounded shadow-sm bg-gray-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border p-1.5 cursor-pointer">
-                      <option>ACTIVE INVESTIGATION</option>
-                      <option>FORWARDED TO COURT</option>
-                      <option>BAIL</option>
-                      <option>ACQUITTED</option>
-                      <option>CLOSED / CONVICTED</option>
-                      <option>ADR</option>
+                    <label className="block text-[11px] font-bold text-gray-700 dark:text-slate-300 mb-0.5">Status *</label>
+                    <select name="status" value={formData.status} onChange={handleInputChange} className="w-full text-xs border-gray-300 dark:border-slate-700 rounded shadow-sm bg-gray-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 border p-1.5 cursor-pointer font-bold">
+                      <option value="ACTIVE INVESTIGATION">ACTIVE INVESTIGATION</option>
+                      <option value="FILE SANCTIONED">FILE SANCTIONED</option>
+                      <option value="FORWARDED TO COURT">FORWARDED TO COURT</option>
+                      <option value="SUSPECT(S) APPEARED">SUSPECT(S) APPEARED</option>
+                      <option value="BAIL">BAIL</option>
+                      <option value="ACQUITTED">ACQUITTED</option>
+                      <option value="CLOSED / CONVICTED">CLOSED / CONVICTED</option>
+                      <option value="ADR">ADR</option>
+                      <option value="PARTIES SOUGHT ADR">PARTIES SOUGHT ADR</option>
+                      <option value="FILE PUT AWAY">FILE PUT AWAY</option>
+                      <option value="COMPLAINANT WITHDREW INTEREST">COMPLAINANT WITHDREW INTEREST</option>
                     </select>
                   </div>
                   <div>
@@ -2343,6 +2376,59 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                     </div>
                   </div>
                 </div>
+
+                {formData.status === 'FILE SANCTIONED' && (
+                  <div className="bg-purple-50 dark:bg-purple-950/30 border border-purple-300 dark:border-purple-800 rounded-lg p-3 space-y-1.5">
+                    <label className="block text-[11px] font-extrabold text-purple-900 dark:text-purple-300 uppercase">
+                      ⚖️ Date of Court Hearing (Sent to Complainant via SMS) *
+                    </label>
+                    <input
+                      type="date"
+                      name="court_hearing_date"
+                      value={formData.court_hearing_date || ''}
+                      onChange={handleInputChange}
+                      required
+                      className="w-full text-xs border border-purple-300 dark:border-purple-700 rounded p-1.5 font-bold bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+
+                {operation === 'update' && (
+                  <div className="bg-blue-50/70 dark:bg-slate-900/80 border border-blue-200 dark:border-blue-900/60 rounded-lg p-2.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-extrabold text-blue-800 dark:text-blue-400 uppercase tracking-wider">
+                        📲 Complainant Status Notification
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 text-[10px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={formData.notify_complainant_on_update !== false}
+                          onChange={(e) => setFormData(prev => ({ ...prev, notify_complainant_on_update: e.target.checked }))}
+                          className="accent-blue-600 cursor-pointer"
+                        />
+                        Notify Reporter via SMS/Email
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="tel"
+                        name="client_phone"
+                        value={formData.client_phone || ''}
+                        onChange={handleInputChange}
+                        placeholder="Complainant Phone (+256...)"
+                        className="w-full text-xs border-gray-300 dark:border-slate-700 rounded border p-1.5 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                      />
+                      <input
+                        type="email"
+                        name="client_email"
+                        value={formData.client_email || ''}
+                        onChange={handleInputChange}
+                        placeholder="Complainant Email"
+                        className="w-full text-xs border-gray-300 dark:border-slate-700 rounded border p-1.5 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <button type="submit" className="w-full bg-blue-700 hover:bg-blue-800 text-white font-bold py-2.5 px-3 rounded-lg shadow transition-colors flex justify-center items-center mt-3 text-xs cursor-pointer">
                   {operation === 'new' ? '🚨 Submit New Case / Report' : '💾 Save Case Updates'}
@@ -2511,13 +2597,13 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                           <span className={`px-2 py-0.5 inline-flex text-[9px] font-bold rounded-full ${
                             statusClean.includes('ACTIVE') ? 'bg-yellow-100 text-yellow-800 dark:bg-yellow-950 dark:text-yellow-300 border border-yellow-200 dark:border-yellow-900' : ''
                           } ${
-                            statusClean.includes('COURT') ? 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border border-purple-200 dark:border-purple-900' : ''
+                            (statusClean.includes('COURT') || statusClean.includes('SANCTIONED') || statusClean.includes('APPEARED')) ? 'bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 border border-purple-200 dark:border-purple-900' : ''
                           } ${
                             statusClean.includes('BAIL') ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-900' : ''
                           } ${
                             statusClean.includes('ACQUITTED') ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800' : ''
                           } ${
-                            statusClean.includes('CLOSED') ? 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300 border border-green-200 dark:border-green-900' : ''
+                            (statusClean.includes('CLOSED') || statusClean.includes('PUT AWAY') || statusClean.includes('WITHDREW')) ? 'bg-green-100 text-green-800 dark:bg-green-950 dark:text-green-300 border border-green-200 dark:border-green-900' : ''
                           } ${
                             statusClean.includes('ADR') ? 'bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300 border border-orange-200 dark:border-orange-900' : ''
                           }`}>{statusClean}</span>
