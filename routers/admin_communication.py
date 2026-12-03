@@ -33,6 +33,25 @@ REGIONAL_HIERARCHY = {
     "POLICE HEADQUARTERS": ["NAGURU", "OPERATIONS", "CRIME INTELLIGENCE", "CID", "LOGISTICS & ENGINEERING", "ICT", "CT", "FIRE & RESCUE"]
 }
 
+DIVISION_SUB_STATIONS = {
+    "KAWEMPE": ["KAWEMPE", "KAKIRI", "MATUGGA"],
+    "WANDEGEYA": ["WANDEGEYA"],
+    "OLD KAMPALA": ["OLD KAMPALA"],
+    "NANSANA": ["NANSANA", "WAKISO"],
+    "KASANGATI": ["KASANGATI"],
+    "JINJA ROAD": ["JINJA ROAD"],
+    "KIRA ROAD": ["KIRA ROAD"],
+    "KIRA": ["KIRA", "KIRA DIV"],
+    "MUKONO": ["MUKONO", "SEETA"],
+    "NAGGALAMA": ["NAGGALAMA"],
+    "CPS KAMPALA": ["CPS KAMPALA", "PARLIAMENT"],
+    "KATWE": ["KATWE", "NATEETE"],
+    "KABALAGALA": ["KABALAGALA"],
+    "ENTEBBE": ["ENTEBBE", "KASENYI"],
+    "KAJJANSI": ["KAJJANSI"],
+    "NSANGI": ["NSANGI", "KYENGERA"]
+}
+
 conf = ConnectionConfig(
     MAIL_USERNAME=os.getenv("MAIL_USERNAME"),
     MAIL_PASSWORD=os.getenv("MAIL_PASSWORD"),
@@ -58,24 +77,185 @@ def get_reads_model():
 def get_fnum_col(model_class):
     return getattr(model_class, 'fnum', getattr(model_class, 'f_num', getattr(model_class, 'user_fnum', None)))
 
+def _parse_permissions(user) -> dict:
+    perms = getattr(user, "permissions", None) or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
+    return perms if isinstance(perms, dict) else {}
+
+def _normalize_station_name(name: str) -> str:
+    s = str(name or "").strip().upper()
+    s = s.replace(" HEADQUARTERS", "").replace(" HQ", "").replace(" DIVISION", "").replace(" DIV", "").strip()
+    return s
+
+def _extract_alert_stations(target_fnum_raw) -> List[str]:
+    if not target_fnum_raw:
+        return []
+    if isinstance(target_fnum_raw, list):
+        items = target_fnum_raw
+    else:
+        raw_str = str(target_fnum_raw).strip()
+        try:
+            parsed = json.loads(raw_str)
+            items = parsed if isinstance(parsed, list) else [raw_str]
+        except Exception:
+            items = [x.strip() for x in raw_str.split(",") if x.strip()]
+
+    stations = []
+    for item in items:
+        s = str(item).strip().upper()
+        if s.startswith("STATION:"):
+            stations.append(s.split("STATION:", 1)[1].strip())
+    return stations
+
+def _is_clearance_revoked(user, scope: str = "ANY") -> bool:
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    if role == "SUPER_ADMIN":
+        return False
+    if role == "REVOKED":
+        return True
+
+    perms = _parse_permissions(user)
+    if perms.get("revoked") is True or perms.get("clearance_revoked") is True:
+        return True
+    if perms.get("compliance_alerts_revoked") is True or perms.get("revoke_compliance_alerts") is True:
+        return True
+
+    revoked_list = perms.get("revoked_permissions") or perms.get("revoked_clearances") or []
+    if isinstance(revoked_list, str):
+        revoked_set = {r.strip().upper() for r in revoked_list.split(",") if r.strip()}
+    elif isinstance(revoked_list, list):
+        revoked_set = {str(r).strip().upper() for r in revoked_list}
+    else:
+        revoked_set = set()
+
+    if {"COMPLIANCE_ALERTS", "ADMIN_COMMUNICATION", "ALL_CLEARANCES"} & revoked_set:
+        return True
+    if scope == "KMP_WIDE" and ({"KMP_COMMAND", "GLOBAL_COMPLIANCE", "VIEW_GLOBAL_ROSTER"} & revoked_set):
+        return True
+    if scope == "REGIONAL" and ({"REGIONAL_COMPLIANCE", "REGIONAL_CLEARANCE"} & revoked_set):
+        return True
+    if scope == "STATION" and ({"STATION_COMPLIANCE", "STATION_CLEARANCE"} & revoked_set):
+        return True
+
+    return False
+
+def _station_matches_jurisdiction(alert_station: str, user_station: str, user_region: str) -> bool:
+    a_raw = str(alert_station or "").strip().upper()
+    u_raw = str(user_station or "").strip().upper()
+    a_clean = _normalize_station_name(a_raw)
+    u_clean = _normalize_station_name(u_raw)
+
+    if not a_clean or not u_clean:
+        return False
+    if a_raw == u_raw or a_clean == u_clean:
+        return True
+
+    # Division / parent station covers smaller stations under its jurisdiction
+    sub_stations = DIVISION_SUB_STATIONS.get(u_clean, [])
+    if any(_normalize_station_name(sub) == a_clean for sub in sub_stations):
+        return True
+
+    # If user's station is the Regional HQ itself (e.g., KMP NORTH HEADQUARTERS), cover all stations in that region
+    if u_raw in {f"{user_region} HEADQUARTERS", f"{user_region} HQ", user_region}:
+        reg_stations = REGIONAL_HIERARCHY.get(user_region, [])
+        if any(_normalize_station_name(st) == a_clean for st in reg_stations):
+            return True
+
+    return False
+
 def check_global_view(user):
     user_role = str(user.role).strip().upper() if user.role else ""
     user_pos = str(user.position).strip().upper() if user.position else ""
     user_reg = str(user.region).strip().upper() if user.region else ""
+    perms = _parse_permissions(user)
 
-    perms = user.permissions or {}
-    if isinstance(perms, str):
-        try: perms = json.loads(perms)
-        except Exception: perms = {}
+    has_kmp_affix = (
+        user_role.startswith("KMP") or user_role.endswith("KMP") or
+        user_pos.startswith("KMP") or user_pos.endswith("KMP") or
+        " KMP" in user_pos or "KMP " in user_pos
+    )
 
     return (
         user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY COMMANDER"] or
         "KMP COMMANDER" in user_pos or
         "DEPUTY KMP COMMANDER" in user_pos or
+        "COMD KMP" in user_pos or
+        "KMP ADMIN" in user_pos or
+        "ADMIN KMP" in user_pos or
+        has_kmp_affix or
         user_reg in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"] or
         perms.get("view_global_roster") is True or
-        perms.get("global_observer") is True
+        perms.get("global_observer") is True or
+        perms.get("global_open") is True or
+        perms.get("bypass_jurisdiction") is True
     )
+
+def can_user_view_compliance_alert(user, target_region: Optional[str], target_fnum: Optional[str]) -> bool:
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    user_reg = str(getattr(user, "region", "") or "").strip().upper()
+    user_stn = str(getattr(user, "station", "") or "").strip().upper()
+    perms = _parse_permissions(user)
+
+    if role == "SUPER_ADMIN":
+        return True
+
+    if _is_clearance_revoked(user, "ANY"):
+        return False
+
+    # 1. KMP-wide command / prefix-or-suffix KMP / global clearance sees all KMP defaulters
+    has_kmp_affix = (
+        role.startswith("KMP") or role.endswith("KMP") or
+        pos.startswith("KMP") or pos.endswith("KMP") or
+        " KMP" in pos or "KMP " in pos
+    )
+    is_kmp_command = (
+        role in ["ADMIN", "ASSISTANT_SUPER_ADMIN", "KMP_ADMIN", "ADMIN_KMP", "COMD_KMP", "DEPUTY_COMD_KMP"] or
+        has_kmp_affix or
+        user_reg in ["KMP HEADQUARTERS", "POLICE HEADQUARTERS"] or
+        perms.get("view_global_roster") is True or
+        perms.get("global_observer") is True or
+        perms.get("global_open") is True or
+        perms.get("bypass_jurisdiction") is True or
+        perms.get("kmp_compliance_clearance") is True
+    )
+    if is_kmp_command:
+        return not _is_clearance_revoked(user, "KMP_WIDE")
+
+    alert_region = str(target_region or "").strip().upper()
+    alert_stations = _extract_alert_stations(target_fnum)
+
+    # 2. Regional user sees all stations/divisions in their region
+    is_regional_user = (
+        role in [
+            "RPC", "DEPUTY_RPC", "DEPUTY COMMANDER",
+            "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN",
+            "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER"
+        ] or
+        "RPC" in pos or
+        perms.get("regional_compliance_clearance") is True
+    )
+    if is_regional_user and user_reg:
+        if _is_clearance_revoked(user, "REGIONAL"):
+            return False
+        if alert_region == user_reg:
+            return True
+        reg_stations = {_normalize_station_name(s) for s in REGIONAL_HIERARCHY.get(user_reg, [])}
+        if any(_normalize_station_name(st) in reg_stations for st in alert_stations):
+            return True
+        return False
+
+    # 3. Station / Division user sees own station/division and smaller stations under it
+    if _is_clearance_revoked(user, "STATION"):
+        return False
+    if any(_station_matches_jurisdiction(st, user_stn, user_reg) for st in alert_stations):
+        return True
+
+    return False
 
 def is_regional_admin_or_above(user):
     role = str(user.role or "").strip().upper()
@@ -98,13 +278,11 @@ async def send_command_briefing(email_to: List[str], subject: str, html_body: st
     except Exception as e:
         print(f"❌ Failed to dispatch command email via SMTP: {e}")
 
-# 🟢 FIX: ISOLATED DAEMON DISPATCHER (100% Crash-Proof against Thread Deadlocks)
 def fire_and_forget_email(email_to: List[str], subject: str, html_body: str):
     """Safely executes an async email task in a totally isolated background thread."""
     def runner():
         try:
             import asyncio
-            # We instantiate the coroutine INSIDE the new thread to avoid loop conflicts
             asyncio.run(send_command_briefing(email_to, subject, html_body))
         except Exception as e:
             print(f"❌ Background Email Thread Failed: {e}")
@@ -123,7 +301,6 @@ class GlitchTelemetryPayload(BaseModel):
 
 
 def process_and_diagnose_client_glitch_bg(payload: GlitchTelemetryPayload, current_user_dict: dict):
-    # 1. PROCESS AI NETWORK CALLS FIRST (BEFORE TOUCHING THE DATABASE)
     captured_logs = payload.console_logs or []
     if payload.auto_probe and not captured_logs:
         captured_logs.append(f"Runtime telemetry probe active for user {current_user_dict['fnum']} at state: {payload.current_page}")
@@ -159,7 +336,6 @@ def process_and_diagnose_client_glitch_bg(payload: GlitchTelemetryPayload, curre
         except Exception as ai_err:
             print(f"AI Auto-Diagnosis skipped: {ai_err}")
 
-    # 2. OPEN DATABASE CONNECTIONS ONLY AFTER AI HAS RESPONDED
     db_gen = get_db()
     logs_db_gen = get_logs_db()
     db = next(db_gen)
@@ -225,7 +401,6 @@ def process_and_diagnose_client_glitch_bg(payload: GlitchTelemetryPayload, curre
         
         db.commit()
 
-        # 🟢 Dispatch email securely with Daemon Threading
         high_command_emails = [
             email[0] for email in db.query(models.Users.email).filter(
                 models.Users.is_approved == True,
@@ -349,10 +524,7 @@ def create_admin_communication(
             target_fnums = [f.strip().upper() for f in str(target_fnum_val).split(',') if f.strip()]
             target_users = db.query(models.Users).filter(func.upper(models.Users.fnum).in_(target_fnums)).all()
             for tu in target_users:
-                t_perms = tu.permissions or {}
-                if isinstance(t_perms, str):
-                    try: t_perms = json.loads(t_perms)
-                    except: t_perms = {}
+                t_perms = _parse_permissions(tu)
                 if t_perms.get("manual_delegation"):
                     reason = t_perms.get("absence_reason", "On Official Leave")
                     absence_notices.append(f"Notice: {tu.rank} {tu.name} ({tu.fnum}) is currently away ({reason}). Communication routed to acting delegate.")
@@ -413,7 +585,6 @@ def create_admin_communication(
             changes_summary=f"{formatted_sender_name} dispatched official command memo ref [{generated_msg_ref}] of type [{comm.message_type}] to audience [{comm.target_audience}]. Subject: '{comm.subject}'."
         )
 
-        # 🟢 THE FIX: Enforced SMTP delivery to Super Admins & Original Sender
         if comm.send_email or is_glitch_alert:
             query = db.query(models.Users.email).filter(
                 models.Users.email.isnot(None),
@@ -439,10 +610,8 @@ def create_admin_communication(
                 target_fnums = [f.strip().upper() for f in str(target_fnum_val).split(',') if f.strip()]
                 query = query.filter(func.upper(models.Users.fnum).in_(target_fnums))
              
-            # 1. Extract standard emails from the target audience
             raw_emails = [u[0] for u in query.all() if u[0] and "@" in u[0]]
             
-            # 2. Force BCC to all Super Admins for system oversight
             super_admins = db.query(models.Users.email).filter(
                 models.Users.role == 'SUPER_ADMIN',
                 models.Users.is_approved == True,
@@ -452,11 +621,9 @@ def create_admin_communication(
                 if sa[0] and "@" in sa[0]:
                     raw_emails.append(sa[0])
             
-            # 3. Force CC to Original Sender for non-repudiation (proof of dispatch)
             if current_user.email and "@" in current_user.email:
                 raw_emails.append(current_user.email)
             
-            # 4. Deduplicate the list using a Set so no one gets double emails
             emails = list(set(raw_emails))
              
             if emails:
@@ -475,8 +642,6 @@ def create_admin_communication(
                     </p>
                 </div>
                 """
-                 
-                # Fire the isolated daemon thread for immediate dispatch
                 fire_and_forget_email(emails, comm.subject, html_body)
 
         assigned_id = getattr(db_comm, 'id', getattr(db_comm, 'sn', 1))
@@ -489,21 +654,8 @@ def create_admin_communication(
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to post communication: {str(e)}")
 
-@router.get("/Admin_Communication")
-@router.get("/communications")
-def get_admin_communications(
-    search: Optional[str] = Query(default=None),
-    start_date: Optional[str] = None, 
-    end_date: Optional[str] = None,
-    db: Session = Depends(get_db), 
-    logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
-):
-    CommModel = get_comm_model()
-    ReadsModel = get_reads_model()
-    read_fnum_col = get_fnum_col(ReadsModel)
-     
-    query = db.query(CommModel)
+
+def _build_base_visibility_conditions(CommModel, current_user):
     clean_user_fnum = (current_user.fnum or "").strip().upper()
     user_region = (current_user.region or "").strip().upper()
     user_role = (current_user.role or "").strip().upper()
@@ -516,6 +668,7 @@ def get_admin_communications(
 
     visibility_conditions = [
         CommModel.sender_fnum == current_user.fnum,
+        CommModel.message_type == "COMPLIANCE_ALERT",
         and_(
             CommModel.target_audience == "SPECIFIC_USER",
             or_(*individual_match_conditions)
@@ -523,16 +676,17 @@ def get_admin_communications(
     ]
 
     if check_global_view(current_user):
-        visibility_conditions.extend([
+        visibility_conditions.append(
             or_(
                 CommModel.target_audience == "ALL",
                 CommModel.target_audience == "ALL_USERS",
                 CommModel.target_audience == "ALL_REGIONS",
                 CommModel.target_audience == "ADMINS_ONLY",
                 CommModel.target_audience == "RPC_ONLY",
-                CommModel.target_audience == "REGIONAL_BROADCAST"
+                CommModel.target_audience == "REGIONAL_BROADCAST",
+                CommModel.target_audience == "SPECIFIC_REGION"
             )
-        ])
+        )
     else:
         visibility_conditions.extend([
             or_(
@@ -554,6 +708,26 @@ def get_admin_communications(
         if user_role in ["RPC", "DEPUTY COMMANDER"]:
             visibility_conditions.append(CommModel.target_audience.in_(["RPC_ONLY", "ADMINS_ONLY"]))
 
+    return visibility_conditions
+
+
+@router.get("/Admin_Communication")
+@router.get("/communications")
+def get_admin_communications(
+    search: Optional[str] = Query(default=None),
+    start_date: Optional[str] = None, 
+    end_date: Optional[str] = None,
+    db: Session = Depends(get_db), 
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user)
+):
+    CommModel = get_comm_model()
+    ReadsModel = get_reads_model()
+    read_fnum_col = get_fnum_col(ReadsModel)
+     
+    query = db.query(CommModel)
+    clean_user_fnum = (current_user.fnum or "").strip().upper()
+    visibility_conditions = _build_base_visibility_conditions(CommModel, current_user)
     query = query.filter(or_(*visibility_conditions))
 
     if search:
@@ -581,6 +755,13 @@ def get_admin_communications(
             pass  
 
     comms = query.order_by(CommModel.created_at.desc()).all()
+
+    # Enforce hierarchical jurisdictional clearance & Clearance Panel revocations for COMPLIANCE_ALERT
+    comms = [
+        c for c in comms
+        if str(getattr(c, "message_type", "") or "").strip().upper() != "COMPLIANCE_ALERT"
+        or can_user_view_compliance_alert(current_user, getattr(c, "target_region", None), getattr(c, "target_fnum", None))
+    ]
  
     read_records = db.query(ReadsModel.comm_id).filter(
         func.trim(func.upper(read_fnum_col)) == clean_user_fnum
@@ -590,20 +771,10 @@ def get_admin_communications(
      
     eat_tz = pytz.timezone("Africa/Nairobi")
     clean_comms = []
-     
-    user_created_at = getattr(current_user, 'created_at', None)
 
     for c in comms:
         sender_clean = (c.sender_fnum or "").strip().upper()
         comm_id = getattr(c, 'id', getattr(c, 'sn', 1))
-         
-        is_older_than_user = False
-        if user_created_at and c.created_at and isinstance(c.created_at, datetime):
-            msg_dt = c.created_at.replace(tzinfo=None) if c.created_at.tzinfo else c.created_at
-            usr_dt = user_created_at.replace(tzinfo=None) if user_created_at.tzinfo else user_created_at
-            if msg_dt < usr_dt:
-                is_older_than_user = True
-
         is_read = (comm_id in read_comm_ids) or (sender_clean == clean_user_fnum and comm_id in read_comm_ids)
         if comm_id in read_comm_ids:
             is_read = True
@@ -806,33 +977,17 @@ def acknowledge_all_communications(
     eat_tz = pytz.timezone("Africa/Nairobi")
     uganda_time = datetime.now(eat_tz).replace(tzinfo=None)
 
-    query = db.query(CommModel.id)
-    user_region = (current_user.region or "").strip().upper()
-    user_role = (current_user.role or "").strip().upper()
+    query = db.query(CommModel.id, CommModel.message_type, CommModel.target_region, CommModel.target_fnum)
+    visibility_conditions = _build_base_visibility_conditions(CommModel, current_user)
+    query = query.filter(or_(*visibility_conditions))
 
-    if not check_global_view(current_user):
-        target_fnums_list = [f.strip().upper() for f in clean_user_fnum.split(',')]
-        individual_match_conditions = [CommModel.target_fnum == clean_user_fnum]
-        for fnum_item in target_fnums_list:
-            if fnum_item:
-                individual_match_conditions.append(CommModel.target_fnum.ilike(f"%{fnum_item}%"))
+    visible_rows = query.all()
+    all_comm_ids = {
+        c_id for c_id, m_type, t_reg, t_fnum in visible_rows
+        if str(m_type or "").strip().upper() != "COMPLIANCE_ALERT"
+        or can_user_view_compliance_alert(current_user, t_reg, t_fnum)
+    }
 
-        visibility_conditions = [
-            or_(
-                CommModel.target_audience == "ALL",
-                CommModel.target_audience == "ALL_USERS",
-                CommModel.target_audience == "ALL_REGIONS"
-            ),
-            CommModel.sender_fnum == current_user.fnum,
-            and_(CommModel.target_audience == "SPECIFIC_USER", or_(*individual_match_conditions)),
-            and_(CommModel.target_audience == "SPECIFIC_REGION", func.upper(CommModel.target_region) == user_region),
-            and_(CommModel.target_audience == "REGIONAL_BROADCAST", func.upper(CommModel.target_region) == user_region)
-        ]
-        if user_role in ["ADMIN", "SYSTEM_ADMIN"]: visibility_conditions.append(CommModel.target_audience == "ADMINS_ONLY")
-        if user_role in ["RPC", "DEPUTY COMMANDER"]: visibility_conditions.append(CommModel.target_audience.in_(["RPC_ONLY", "ADMINS_ONLY"]))
-        query = query.filter(or_(*visibility_conditions))
-
-    all_comm_ids = {c[0] for c in query.all()}
     read_comm_ids = {r[0] for r in db.query(ReadsModel.comm_id).filter(func.trim(func.upper(read_fnum_col)) == clean_user_fnum).all()}
      
     unread_ids = all_comm_ids - read_comm_ids
@@ -863,58 +1018,19 @@ def ping_unread_communications(db: Session = Depends(get_db), current_user: mode
     ReadsModel = get_reads_model()
     read_fnum_col = get_fnum_col(ReadsModel)
      
-    query = db.query(CommModel.id, CommModel.sender_fnum, CommModel.created_at, CommModel.target_audience, CommModel.target_fnum)
+    query = db.query(
+        CommModel.id,
+        CommModel.sender_fnum,
+        CommModel.created_at,
+        CommModel.target_audience,
+        CommModel.target_fnum,
+        CommModel.message_type,
+        CommModel.target_region
+    )
     clean_user_fnum = (current_user.fnum or "").strip().upper()
-    user_region = (current_user.region or "").strip().upper()
-    user_role = (current_user.role or "").strip().upper()
-
-    target_fnums_list = [f.strip().upper() for f in clean_user_fnum.split(',')]
-    individual_match_conditions = [CommModel.target_fnum == clean_user_fnum]
-    for fnum_item in target_fnums_list:
-        if fnum_item:
-            individual_match_conditions.append(CommModel.target_fnum.ilike(f"%{fnum_item}%"))
-
-    visibility_conditions = [
-        CommModel.sender_fnum == current_user.fnum,
-        and_(
-            CommModel.target_audience == "SPECIFIC_USER",
-            or_(*individual_match_conditions)
-        )
-    ]
-
-    if check_global_view(current_user):
-        visibility_conditions.append(
-            or_(
-                CommModel.target_audience == "ALL",
-                CommModel.target_audience == "ALL_USERS",
-                CommModel.target_audience == "ALL_REGIONS",
-                CommModel.target_audience == "ADMINS_ONLY",
-                CommModel.target_audience == "RPC_ONLY",
-                CommModel.target_audience == "REGIONAL_BROADCAST"
-            )
-        )
-    else:
-        visibility_conditions.extend([
-            or_(
-                CommModel.target_audience == "ALL",
-                CommModel.target_audience == "ALL_USERS",
-                CommModel.target_audience == "ALL_REGIONS"
-            ),
-            and_(
-                CommModel.target_audience == "SPECIFIC_REGION", 
-                func.upper(CommModel.target_region) == user_region
-            ),
-            and_(
-                CommModel.target_audience == "REGIONAL_BROADCAST",
-                func.upper(CommModel.target_region) == user_region
-            )
-        ])
-        if user_role in ["ADMIN", "SYSTEM_ADMIN"]:
-            visibility_conditions.append(CommModel.target_audience == "ADMINS_ONLY")
-        if user_role in ["RPC", "DEPUTY COMMANDER"]:
-            visibility_conditions.append(CommModel.target_audience.in_(["RPC_ONLY", "ADMINS_ONLY"]))
-
+    visibility_conditions = _build_base_visibility_conditions(CommModel, current_user)
     query = query.filter(or_(*visibility_conditions))
+
     comms = query.order_by(CommModel.created_at.desc()).limit(100).all()
      
     read_records = db.query(ReadsModel.comm_id).filter(func.trim(func.upper(read_fnum_col)) == clean_user_fnum).all()
@@ -923,7 +1039,11 @@ def ping_unread_communications(db: Session = Depends(get_db), current_user: mode
     unread_count = 0
     user_created_at = getattr(current_user, 'created_at', None)
 
-    for c_id, c_sender, c_created, c_audience, c_target_fnum in comms:
+    for c_id, c_sender, c_created, c_audience, c_target_fnum, c_msg_type, c_target_region in comms:
+        if str(c_msg_type or "").strip().upper() == "COMPLIANCE_ALERT":
+            if not can_user_view_compliance_alert(current_user, c_target_region, c_target_fnum):
+                continue
+
         if c_id in read_comm_ids:
             continue
         
