@@ -32,7 +32,7 @@ const CASE_STATUS_OPTIONS = [
   "BAIL",
   "ACQUITTED",
   "CLOSED / CONVICTED",
-  "ADR",
+  "COURT RECOMMENDED ADR",
   "PARTIES SOUGHT ADR",
   "FILE PUT AWAY",
   "COMPLAINANT WITHDREW INTEREST"
@@ -1496,7 +1496,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       }
 
       if (formData.status === 'FILE SANCTIONED' && !String(formData.court_hearing_date || '').trim()) {
-        return setNotification("⚠️ Error: Please select the Date of Court Hearing when marking a file as FILE SANCTIONED.");
+        return setNotification("⚠️ Error: Please select the Date of First Court Hearing when marking a file as FILE SANCTIONED.");
       }
 
       const isDuplicate = serverReports.some(r => stripHtmlTags(r.station) === stripHtmlTags(formData.station) && ((stripHtmlTags(r.sdRef || r.sd_ref || '')).trim().toLowerCase() === final_reference.toLowerCase() || extractPlainText(r.narrative || '').trim().toLowerCase() === plainTextForDuplicate.toLowerCase()));
@@ -1544,7 +1544,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       if (!formData.sn) return setNotification("Error: Please select a case first.");
 
       if (formData.status === 'FILE SANCTIONED' && !String(formData.court_hearing_date || '').trim()) {
-        return setNotification("⚠️ Error: Please select the Date of Court Hearing when marking a file as FILE SANCTIONED.");
+        return setNotification("⚠️ Error: Please select the Date of First Court Hearing when marking a file as FILE SANCTIONED.");
       }
 
       const plainUpdateText = extractPlainText(formData.updateText || '').trim();
@@ -2356,7 +2356,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                       <option value="BAIL">BAIL</option>
                       <option value="ACQUITTED">ACQUITTED</option>
                       <option value="CLOSED / CONVICTED">CLOSED / CONVICTED</option>
-                      <option value="ADR">ADR</option>
+                      <option value="COURT RECOMMENDED ADR">COURT RECOMMENDED ADR</option>
                       <option value="PARTIES SOUGHT ADR">PARTIES SOUGHT ADR</option>
                       <option value="FILE PUT AWAY">FILE PUT AWAY</option>
                       <option value="COMPLAINANT WITHDREW INTEREST">COMPLAINANT WITHDREW INTEREST</option>
@@ -2380,7 +2380,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                 {formData.status === 'FILE SANCTIONED' && (
                   <div className="bg-purple-50 dark:bg-purple-950/30 border border-purple-300 dark:border-purple-800 rounded-lg p-3 space-y-1.5">
                     <label className="block text-[11px] font-extrabold text-purple-900 dark:text-purple-300 uppercase">
-                      ⚖️ Date of Court Hearing (Sent to Complainant via SMS) *
+                      ⚖️ Date of First Court Hearing (Sent to Complainant via SMS) *
                     </label>
                     <input
                       type="date"

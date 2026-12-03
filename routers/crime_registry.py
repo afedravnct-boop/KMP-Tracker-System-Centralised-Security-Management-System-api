@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 
 import asyncio
 from app import models
-from app.database import get_db, get_logs_db
+from app.database import SessionLocal, get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
 from services.case_logging_notifier import (
