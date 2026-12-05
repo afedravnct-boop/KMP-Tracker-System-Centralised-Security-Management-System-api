@@ -1,3 +1,4 @@
+# routers/nominal_roll.py
 import io
 import os
 import math
@@ -27,8 +28,10 @@ from auth import get_current_user
 from routers.activity_logger import record_neon_activity
 from pydantic import BaseModel
 from services.nominal_roll_notifier import (
+    NOMINAL_FIELD_LABELS,
     dispatch_nominal_roll_reminders,
     send_nominal_roll_complete_notice,
+    send_nominal_roll_update_notice,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["Nominal Roll & HR"])
@@ -62,6 +65,11 @@ REGIONAL_HIERARCHY = {
     "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "FLYING SQUAD", "CRIME INTELLIGENCE"],
     "POLICE HEADQUARTERS": ["NAGURU"]
 }
+
+REQUIRED_ENTRANT_FIELDS = [
+    "f_num", "rank", "name", "sex", "position",
+    "dob", "doe", "contact", "ipps", "nin", "station", "region",
+]
 
 def clean_str(val) -> str:
     if not val: return ''
@@ -101,17 +109,47 @@ def _run_entrant_check_in_background(fnum: str, fields_to_check: list[str]) -> N
     async def _runner():
         bg_db = SessionLocal()
         try:
-            await send_nominal_roll_complete_notice(
+            res_complete = await send_nominal_roll_complete_notice(
                 db=bg_db,
                 fnum=fnum,
                 fields_to_check=fields_to_check,
             )
-            await dispatch_nominal_roll_reminders(
+            res_missing = await dispatch_nominal_roll_reminders(
                 db=bg_db,
                 fnums=[fnum],
                 fields_to_check=fields_to_check,
                 dry_run=False,
+                force_resend=True,
             )
+            print(f"[NominalNotifier:NEW_ENTRY] fnum={fnum} complete={res_complete.get('status')} missing_dispatched={res_missing.get('dispatched')}")
+        except Exception as e:
+            print(f"❌ [NominalNotifier:NEW_ENTRY] Failed for {fnum}: {e}")
+        finally:
+            bg_db.close()
+
+    asyncio.run(_runner())
+
+
+def _run_update_notice_in_background(
+    fnum: str,
+    changed_items: list[tuple[str, str, str]],
+    updated_by_sig: str,
+) -> None:
+    import asyncio
+    from app.database import SessionLocal
+
+    async def _runner():
+        bg_db = SessionLocal()
+        try:
+            res_update = await send_nominal_roll_update_notice(
+                db=bg_db,
+                fnum=fnum,
+                changed_items=changed_items,
+                updated_by_sig=updated_by_sig,
+            )
+            print(f"[NominalNotifier:UPDATE_BG] fnum={fnum} result={res_update}")
+        except Exception as e:
+            print(f"❌ [NominalNotifier:UPDATE_BG] Failed for {fnum}: {e}")
         finally:
             bg_db.close()
 
@@ -320,11 +358,13 @@ def format_phone_number(val):
     for part in parts:
         cleaned = re.sub(r'[^\d]', '', part)
         if not cleaned: continue
-        if cleaned.startswith('256'):
-            cleaned = '0' + cleaned[3:]
-        elif cleaned.startswith('7') and len(cleaned) == 9:
-            cleaned = '0' + cleaned
-        if len(cleaned) >= 10:
+        if cleaned.startswith('256') and len(cleaned) == 12:
+            cleaned = '+256' + cleaned[3:]
+        elif cleaned.startswith('0') and len(cleaned) == 10:
+            cleaned = '+256' + cleaned[1:]
+        elif cleaned.startswith(('7', '3', '4')) and len(cleaned) == 9:
+            cleaned = '+256' + cleaned
+        if len(re.sub(r'\D', '', cleaned)) >= 10:
             valid_numbers.append(cleaned)
     if not valid_numbers: return None
     return ' / '.join(valid_numbers)
@@ -1128,13 +1168,13 @@ def create_Nominal_Roll(
             db.refresh(new_record)
 
             required_entrant_fields = [
-    "f_num", "rank", "name", "sex", "position",
-    "dob", "doe", "contact", "ipps", "nin", "station", "region",
-]
+                "f_num", "rank", "name", "sex", "position",
+                "dob", "doe", "contact", "ipps", "nin", "station", "region",
+            ]
             background_tasks.add_task(
                 _run_entrant_check_in_background,
                 clean_fnum,
-                REQUIRED_ENTRANT_FIELDS,
+                required_entrant_fields,
             )
             
             background_tasks.add_task(
@@ -1166,6 +1206,12 @@ def create_Nominal_Roll(
         db.add(new_record)
         db.commit()
         db.refresh(new_record)
+
+        background_tasks.add_task(
+            _run_entrant_check_in_background,
+            clean_fnum,
+            REQUIRED_ENTRANT_FIELDS,
+        )
         
         assigned_id = getattr(new_record, 'id', getattr(new_record, 'sn', 1))
 
@@ -1271,6 +1317,7 @@ def archive_personnel(
 def update_Nominal_Roll(
     identifier: str, 
     data: dict, 
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db), 
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
@@ -1344,15 +1391,43 @@ def update_Nominal_Roll(
         data.pop('region', None)
         data.pop('station', None)
 
+    label_map = dict(NOMINAL_FIELD_LABELS)
+    tracked_keys = [k for k, _ in NOMINAL_FIELD_LABELS if hasattr(officer, k)]
+    before_snapshot = {k: getattr(officer, k, None) for k in tracked_keys}
+
     for key, value in data.items():
         if hasattr(officer, key):
             setattr(officer, key, value if value != "" else None)
 
-    officer.last_updated_by = get_officer_signature(current_user)
+    officer_sig = get_officer_signature(current_user)
+    officer.last_updated_by = officer_sig
     
     try:
         db.commit()
         db.refresh(officer)
+
+        changed_items: list[tuple[str, str, str]] = []
+        for k in tracked_keys:
+            old_v = before_snapshot.get(k)
+            new_v = getattr(officer, k, None)
+            old_str = "" if old_v is None else str(old_v).strip()
+            new_str = "" if new_v is None else str(new_v).strip()
+            if old_str != new_str:
+                changed_items.append((label_map.get(k, k.upper()), old_str, new_str))
+
+        resolved_fnum = (
+            getattr(officer, "f_num", None)
+            or getattr(officer, "fnum", None)
+            or clean_id
+        ).strip().upper()
+
+        if changed_items:
+            background_tasks.add_task(
+                _run_update_notice_in_background,
+                resolved_fnum,
+                changed_items,
+                officer_sig,
+            )
 
         record_neon_activity(
             logs_db=logs_db,
@@ -1363,7 +1438,7 @@ def update_Nominal_Roll(
             changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} updated personnel record for officer {clean_id}."
         )
 
-        return {"status": "success", "message": f"Officer record updated successfully."}
+        return {"status": "success", "message": "Officer record updated successfully."}
     except Exception as e:
         db.rollback()
         logs_db.rollback()
@@ -2260,7 +2335,7 @@ def audit_missing_preview(
             if region_clean not in ["ALL REGIONS", "ALL"] and r_reg != region_clean: continue
             if station_clean not in ["ALL STATIONS", "ALL STATIONS / POSTS", "ALL"] and r_stn != station_clean: continue
 
-            rank = str(getattr(r, 'rank', '')).strip().upper()
+            rank = str(getattr(r, 'rank', '') or '').strip().upper()
             is_constable_tier = rank in ['PC', 'DC', 'D/C', 'CONSTABLE', 'C/DRV', 'DRV'] or 'DRV' in rank
 
             dob = getattr(r, 'dob', None)
