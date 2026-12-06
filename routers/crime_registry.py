@@ -1680,9 +1680,14 @@ async def parse_handwritten_statement(
             "Preserve all facts, names, plate numbers, and dates accurately. Do not wrap in markdown."
         )
 
-        candidate_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+        candidate_models = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
         response = None
         last_err = None
+
+        gen_config = types.GenerateContentConfig(
+            temperature=0.1,
+            response_mime_type="application/json",
+        )
 
         for m in candidate_models:
             try:
@@ -1690,23 +1695,35 @@ async def parse_handwritten_statement(
                     model=m,
                     contents=[
                         prompt,
-                        types.Part.from_bytes(data=file_bytes, mime_type=file.content_type)
-                    ]
+                        types.Part.from_bytes(data=file_bytes, mime_type=file.content_type),
+                    ],
+                    config=gen_config,
                 )
-                if response:
+                if response and getattr(response, "text", None):
                     break
+                response = None
             except Exception as mod_err:
                 last_err = mod_err
+                response = None
                 continue
 
         if not response:
             raise Exception(f"All Gemini models failed: {last_err}")
 
         raw_text = (response.text or "").strip()
-        raw_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', raw_text, flags=re.IGNORECASE)
-        parsed = json.loads(raw_text)
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE | re.DOTALL)
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
+            # Fallback for unescaped control characters/newlines inside long handwritten narratives
+            parsed = json.loads(raw_text, strict=False)
+
+        if not isinstance(parsed, dict):
+            raise ValueError("Model returned non-object JSON payload.")
 
         return {"status": "success", "parsed": parsed}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Handwritten statement parsing failed: {str(e)}")
 

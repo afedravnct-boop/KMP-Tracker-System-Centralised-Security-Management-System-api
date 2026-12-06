@@ -355,7 +355,7 @@ async def send_case_logging_notification(
     clean_statement = (statement_text or "").strip()
     ts = recorded_at or datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT")
 
-    sms_enabled = _env_bool("ENABLE_CLIENT_SMS", default=False)
+    sms_enabled = _env_bool("ENABLE_CLIENT_SMS", default=True)
     email_enabled = _env_bool("ENABLE_CLIENT_EMAIL", default=True)
 
     normalized_phone = normalize_international_phone(client_phone)
@@ -397,23 +397,29 @@ async def send_case_logging_notification(
     elif not normalized_phone:
         results["sms"] = "SKIPPED (missing or invalid phone)"
     else:
-        sms_msg = format_notification_message(
-            case_ref=clean_ref,
-            station=clean_station,
-            region=clean_region,
-            client_name=clean_name,
-            client_phone=normalized_phone,
-            client_email=clean_email,
-            recorded_by=clean_officer,
-            offence=clean_offence,
-            stage=stage,
-            next_step=next_step,
-            recorded_at=ts,
-            pdf_password=pdf_password,
-            has_pdf_attachment=False,
-        )
-        if pdf_password:
-            sms_msg += f"\nStatement PDF Password (sent to email): {pdf_password}"
+        if stage == "STATEMENT_RECORDED":
+            sms_msg = (
+                f"UPF {clean_station}: Dear {clean_name}, your statement under Ref {full_case_ref} "
+                f"was recorded on {ts}. Ref: {clean_ref}."
+            )
+        else:
+            sms_msg = format_notification_message(
+                case_ref=clean_ref,
+                station=clean_station,
+                region=clean_region,
+                client_name=clean_name,
+                client_phone=normalized_phone,
+                client_email=clean_email,
+                recorded_by=clean_officer,
+                offence=clean_offence,
+                stage=stage,
+                next_step=next_step,
+                recorded_at=ts,
+                pdf_password=pdf_password,
+                has_pdf_attachment=False,
+            )
+            if pdf_password:
+                sms_msg += f"\nStatement PDF Password (sent to email): {pdf_password}"
         try:
             results["sms"] = await _send_africas_talking_sms(normalized_phone, sms_msg)
         except Exception as sms_err:
@@ -456,6 +462,7 @@ async def send_case_logging_notification(
     print(f"📬 [CaseNotifier:{stage}] Ref={full_case_ref} | SMS={results['sms']} | Email={results['email']}")
     return results
 
+
 async def send_case_status_notification(
     case_ref: str,
     station: str,
@@ -481,7 +488,7 @@ async def send_case_status_notification(
     clean_hearing = (court_hearing_date or "").strip() or None
     ts = recorded_at or datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT")
 
-    sms_enabled = _env_bool("ENABLE_CLIENT_SMS", default=False)
+    sms_enabled = _env_bool("ENABLE_CLIENT_SMS", default=True)
     email_enabled = _env_bool("ENABLE_CLIENT_EMAIL", default=True)
 
     normalized_phone = normalize_international_phone(client_phone)
