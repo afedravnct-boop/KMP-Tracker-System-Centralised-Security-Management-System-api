@@ -1,4 +1,5 @@
 # routers/nominal_roll.py
+import warnings
 import io
 import os
 import math
@@ -458,17 +459,34 @@ def parse_safe_date(val) -> Optional[date]:
                         res_date = date(y, month_val, day_val)
                         if 1900 <= res_date.year <= 2100: return res_date
                     except Exception: continue
-    for fmt in ('%Y-%m-%d', '%d-%m-%Y', '%d/%m/%Y', '%Y/%m/%d', '%d.%m.%Y', '%m/%d/%Y', '%m-%d-%Y'):
+    for fmt in (
+        "%Y-%m-%d",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+        "%Y/%m/%d",
+        "%d.%m.%Y",
+        "%m.%d.%Y",
+        "%Y.%m.%d",
+        "%m/%d/%Y",
+        "%m-%d-%Y",
+    ):
         try:
             d = datetime.strptime(val_str, fmt).date()
-            if 1900 <= d.year <= 2100: return d
-        except Exception: continue
+            if 1900 <= d.year <= 2100:
+                return d
+        except Exception:
+            continue
+
     try:
-        parsed = pd.to_datetime(val_str, dayfirst=True, errors='coerce')
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            parsed = pd.to_datetime(val_str, dayfirst=True, errors="coerce")
         if pd.notna(parsed):
             py_dt = parsed.to_pydatetime()
-            if 1900 <= py_dt.year <= 2100: return py_dt.date()
-    except Exception: pass
+            if 1900 <= py_dt.year <= 2100:
+                return py_dt.date()
+    except Exception:
+        pass
     return None
 
 def get_officer_signature(user):

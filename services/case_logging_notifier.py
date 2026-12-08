@@ -89,7 +89,7 @@ def format_notification_message(
     normalized_phone = normalize_international_phone(client_phone)
     clean_email = (client_email or "").strip()
 
-    complainant_details = [f"Name: {clean_name}"]
+    complainant_details = []
     if normalized_phone:
         complainant_details.append(f"Phone: {normalized_phone}")
     if clean_email:
@@ -432,7 +432,7 @@ async def send_case_logging_notification(
         results["email"] = "SKIPPED (missing client_email)"
     else:
         stage_label = "Statement Recorded Receipt" if stage == "STATEMENT_RECORDED" else "Case Logging Receipt"
-        subject = f"UGANDA POLICE FORCE — {clean_station} | {stage_label}: {full_case_ref}"
+        subject = f"UPF ONLINE SD — {clean_station} | {stage_label}: {full_case_ref}"
         body_text = format_notification_message(
             case_ref=clean_ref,
             station=clean_station,
