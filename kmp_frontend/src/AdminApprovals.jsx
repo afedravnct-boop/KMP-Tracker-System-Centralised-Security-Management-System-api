@@ -365,6 +365,110 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
   );
 };
 
+const CreateChargeOfficeModal = ({ isOpen, onClose, onCreated }) => {
+  const [region, setRegion] = useState('KMP NORTH');
+  const [station, setStation] = useState(REGIONAL_HIERARCHY['KMP NORTH'][0]);
+  const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  if (!isOpen) return null;
+
+  const previewFnum = `CO-${station.replace(/[^A-Z0-9]+/gi, '-').replace(/^-|-$/g, '').toUpperCase()}`;
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (password.length < 8) return alert('Password must be at least 8 characters.');
+    setSubmitting(true);
+    try {
+      const res = await authFetch('/api/v1/admin/create-charge-office', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ region, station, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Failed to create Charge Office account.');
+      alert(`✅ ${data.message}`);
+      setPassword('');
+      onCreated();
+      onClose();
+    } catch (err) {
+      alert(`❌ ${err.message}`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/80 z-[999999] flex items-center justify-center p-4">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-md p-6 space-y-4 text-white shadow-2xl">
+        <div className="flex justify-between items-center border-b border-slate-800 pb-3">
+          <h3 className="text-sm font-extrabold uppercase flex items-center gap-2">
+            <Shield className="w-4 h-4 text-amber-400" /> Provision Charge Office Desk
+          </h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-white cursor-pointer"><X size={18} /></button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-3 text-xs">
+          <div className="bg-slate-950 border border-amber-500/40 rounded-lg p-3">
+            <span className="text-[10px] uppercase font-bold text-slate-400 block">Generated Desk Login ID</span>
+            <span className="font-mono font-black text-sm text-amber-400">{previewFnum}</span>
+          </div>
+
+          <div>
+            <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Region *</label>
+            <select
+              value={region}
+              onChange={(e) => {
+                const nextReg = e.target.value;
+                setRegion(nextReg);
+                setStation(REGIONAL_HIERARCHY[nextReg]?.[0] || '');
+              }}
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-bold text-white"
+            >
+              {Object.keys(REGIONAL_HIERARCHY).map((r) => (
+                <option key={r} value={r}>{r}</option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Station *</label>
+            <select
+              value={station}
+              onChange={(e) => setStation(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-bold text-white"
+            >
+              {(REGIONAL_HIERARCHY[region] || []).map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Desk Security Key (Password) *</label>
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Min. 8 characters"
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={onClose} className="px-4 py-2 bg-slate-800 rounded-xl font-bold cursor-pointer">Cancel</button>
+            <button type="submit" disabled={submitting} className="px-4 py-2 bg-amber-600 hover:bg-amber-500 rounded-xl font-extrabold uppercase cursor-pointer">
+              {submitting ? 'Creating...' : 'Create Desk Account'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
 const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, initialTab }) => {
   const [activeTab, setActiveTab] = useState(initialTab ? initialTab.toLowerCase() : null);
   const [matrixView, setMatrixView] = useState('ACTIVE');
@@ -388,6 +492,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
  
   const [isTriggeringBriefs, setIsTriggeringBriefs] = useState(false);
   const [showBriefingModal, setShowBriefingModal] = useState(false);
+  const [showCreateChargeOfficeModal, setShowCreateChargeOfficeModal] = useState(false);
 
   const [isDbKillActive, setIsDbKillActive] = useState(false);
   const [loadingKillSwitch, setLoadingKillSwitch] = useState(false);
@@ -1095,6 +1200,15 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
           )}
 
           {isTopCommand && !isReadOnlyObserver && (
+            <button
+              onClick={() => setShowCreateChargeOfficeModal(true)}
+              className="bg-amber-600 hover:bg-amber-500 text-white font-extrabold px-4 py-2 rounded-xl text-xs flex items-center shadow-md transition cursor-pointer"
+            >
+              <Shield size={14} className="mr-2" /> Provision Charge Office Desk
+            </button>
+          )}
+
+          {isTopCommand && !isReadOnlyObserver && (
             <button 
               onClick={() => { setDelegationSearchTerm(''); setShowDelegationModal(true); }}
               className="bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold px-4 py-2 rounded-xl text-xs flex items-center shadow-md transition cursor-pointer"
@@ -1296,6 +1410,8 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                           <td className="p-2.5 text-center md:sticky md:left-[240px] z-10 bg-white dark:bg-slate-900 w-[120px] min-w-[120px]">
                             <select value={u.role || 'USER'} onChange={(e) => handleRoleTierChange(u.fnum, e.target.value)} disabled={isSelf || !canModifyThisUser || isReadOnlyObserver} className="border border-slate-300 dark:border-slate-700 rounded-md px-1.5 py-1 font-bold outline-none uppercase text-[10px] w-full truncate bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 disabled:opacity-50">
                               <option value="USER">USER</option>
+                               
+                              <option value="CHARGE_OFFICE">CHARGE OFFICE</option>
                               <option value="STATION_USER">STATION USER</option>
                               <option value="STATION_ADMIN">STN ADMIN</option>
                               <option value="DIVISION_USER">DIV USER</option>
@@ -1844,6 +1960,15 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
       <LockdownMatrixModal isOpen={showLockdownModal} onClose={() => setShowLockdownModal(false)} activeLockdownSummary={activeLockdownSummary} lockdownData={lockdownData} handleToggleLockdown={handleToggleLockdown} lockdownRegionFilter={lockdownRegionFilter} setLockdownRegionFilter={setLockdownRegionFilter} />
       <RevocationModal prompt={revokePrompt} setPrompt={setRevokePrompt} executeRoleChange={() => {}} executePermissionChange={() => {}} />
       <BriefingPreviewModal isOpen={showBriefingModal} onClose={() => setShowBriefingModal(false)} onDispatch={handleManualBriefDispatch} isDispatching={isTriggeringBriefs} />
+
+      <CreateChargeOfficeModal
+        isOpen={showCreateChargeOfficeModal}
+        onClose={() => setShowCreateChargeOfficeModal(false)}
+        onCreated={() => {
+          fetchAllSystemUsers();
+          fetchAuditLogs();
+        }}
+      />
 
       {viewingPhotoModal && (
         <div className="fixed inset-0 bg-black/90 z-[400] flex justify-center items-center p-4" onClick={() => setViewingPhotoModal(null)}>

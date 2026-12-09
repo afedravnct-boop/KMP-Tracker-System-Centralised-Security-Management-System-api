@@ -1195,39 +1195,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   useEffect(() => {
     fetchAutoNextReference();
   }, [fetchAutoNextReference]);
-
-      const { start, end } = getDateRangeParams(dateFilter);
-      if (start) params.append('start_date', start);
-      if (end) params.append('end_date', end);
-      
-      params.append('limit', '300');
-
-      const response = await authFetch(`/api/v1/reports?${params.toString()}`);
-      if (response.ok) {
-        const data = await response.json();
-        setServerReports(data);
-        if (setReportsRef.current) setReportsRef.current(data);
-        
-        const activeCase = selectedCaseRef.current;
-        if (activeCase) {
-            const updatedCase = data.find(r => (r.id || r.sn) === (activeCase.id || activeCase.sn));
-            if (updatedCase && JSON.stringify(updatedCase) !== JSON.stringify(activeCase)) {
-                setSelectedCase(updatedCase);
-            }
-        }
-      }
-    } catch (err) {
-      console.error("Failed to execute SQL fetch:", err);
-    } finally {
-      reportsFetchInFlightRef.current = false;
-      setIsFetchingReports(false);
-    }
-  }, [filterRegion, filterStation, filterOffence, showAgriculturalOnly, showAccidentsOnly, showFiresOnly, dateFilter, debouncedSearch, canViewGlobalActive]);
-
-  useEffect(() => {
-    fetchFilteredDatabaseReports();
-  }, [fetchFilteredDatabaseReports]);
-
+     
   const resetFormToBlank = () => {
     setRefMode('AUTO');
     setFormData({

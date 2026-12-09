@@ -1,7 +1,7 @@
 // src/Login.jsx
 import React, { useState, useEffect, useRef } from 'react';
 import { User, Lock, X, HelpCircle, AlertTriangle, Globe, Camera, Bug, Eye, EyeOff } from 'lucide-react';
-import { setAuthSession, authFetch } from './api';
+import { setAuthSession } from './api';
 import SystemAssistant from './SystemAssistant';
 
 // ====================================================================
@@ -60,6 +60,14 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   
   // 🟢 Password Visibility State
   const [showPassword, setShowPassword] = useState(false);
+
+  // Charge Office Shift State (active when Force Number starts with CO-)
+  const isChargeOfficeInput = fnum.trim().toUpperCase().startsWith('CO-');
+  const [dutyOfficerFnum, setDutyOfficerFnum] = useState('');
+  const [dutyOfficerName, setDutyOfficerName] = useState('');
+  const [dutyCadence, setDutyCadence] = useState('DAILY');
+  const [sdConstableFnum, setSdConstableFnum] = useState('');
+  const [sdConstableName, setSdConstableName] = useState('');
   
   // 🟢 Glitch Reporter State & Secure Telemetry Buffer
   const [showGlitchModal, setShowGlitchModal] = useState(false);
@@ -281,7 +289,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
       uploadData.append("fnum", signupData.fnum || "NEW_USER"); 
       uploadData.append("category", "user_profile");
       try {
-        const response = await authFetch('/api/v1/users/upload-profile', { method: "POST", body: uploadData });
+        const response = await fetch(`${API_URL}/api/v1/users/upload-profile`, { method: "POST", body: uploadData });
         if (!response.ok) throw new Error("Upload failed on server.");
         const data = await response.json();
         setSignupData(prev => ({ ...prev, profile_photo_path: data.full_s3_url || data.cloud_storage_path }));
@@ -323,7 +331,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
       formData.set("role", derivedRole);
       if (photoFile && signupData.profile_photo_path.startsWith('blob:')) formData.set("file", photoFile);
 
-      const response = await authFetch('/api/v1/auth/signup', { method: 'POST', body: formData });
+      const response = await fetch(`${API_URL}/api/v1/auth/signup`, { method: 'POST', body: formData });
       const data = await response.json();
 
       if (response.ok) {
@@ -344,10 +352,22 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
 
     if (mode === 'login') {
       try {
+        const loginPayload = {
+          username: fnum.trim(),
+          password: password.trim(),
+          ...(isChargeOfficeInput && {
+            duty_officer_fnum: dutyOfficerFnum.trim().toUpperCase() || undefined,
+            duty_officer_name: dutyOfficerName.trim().toUpperCase() || undefined,
+            duty_cadence: dutyCadence,
+            sd_constable_fnum: sdConstableFnum.trim().toUpperCase() || undefined,
+            sd_constable_name: sdConstableName.trim().toUpperCase() || undefined,
+          }),
+        };
+
         const response = await fetch(`${API_URL}/api/auth/login`, { 
           method: 'POST', 
           headers: { 'Content-Type': 'application/json' }, 
-          body: JSON.stringify({ username: fnum.trim(), password: password.trim() }) 
+          body: JSON.stringify(loginPayload) 
         });
 
         const data = await response.json().catch(() => ({}));
@@ -370,7 +390,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
       try {
         const formData = new URLSearchParams(); 
         formData.append('fnum', fnum.trim());
-        const response = await authFetch('/api/v1/auth/request-reset', { method: 'POST', body: formData });
+        const response = await fetch(`${API_URL}/api/v1/auth/request-reset`, { method: 'POST', body: formData });
         const data = await response.json();
         if (response.ok) { 
           setMode('login'); 
@@ -673,7 +693,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                     <label htmlFor="login-fnum" className="block text-sm font-bold text-gray-700 mb-1">Force Number</label>
                     <div className="relative">
                       <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400"/>
-                      <input id="login-fnum" name="username" type="text" required value={fnum} onChange={(e) => setfnum(e.target.value)} className="w-full pl-10 pr-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none uppercase text-sm" placeholder="e.g. A/2408 or 63034" />
+                      <input id="login-fnum" name="username" type="text" required value={fnum} onChange={(e) => setfnum(e.target.value)} className="w-full pl-10 pr-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none uppercase text-sm" placeholder="e.g. A/2408, 63034, or CO-STATION" />
                     </div>
                   </div>
                   {mode === 'login' && (
@@ -700,6 +720,55 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                         >
                           {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                         </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {mode === 'login' && isChargeOfficeInput && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2.5 text-xs">
+                      <div className="font-extrabold text-amber-900 uppercase tracking-wider text-[11px]">
+                        Charge Office Shift Details (Optional — Uses Last Signed Shift If Blank)
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={dutyOfficerFnum}
+                          onChange={(e) => setDutyOfficerFnum(e.target.value.toUpperCase())}
+                          placeholder="Duty Officer F/No"
+                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                        />
+                        <input
+                          type="text"
+                          value={dutyOfficerName}
+                          onChange={(e) => setDutyOfficerName(e.target.value.toUpperCase())}
+                          placeholder="Duty Officer Name"
+                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                        />
+                        <select
+                          value={dutyCadence}
+                          onChange={(e) => setDutyCadence(e.target.value)}
+                          className="p-2 border border-amber-300 rounded bg-white text-xs font-bold"
+                        >
+                          <option value="DAILY">DAILY</option>
+                          <option value="DAY">DAY SHIFT</option>
+                          <option value="NIGHT">NIGHT SHIFT</option>
+                        </select>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={sdConstableFnum}
+                          onChange={(e) => setSdConstableFnum(e.target.value.toUpperCase())}
+                          placeholder="SD Constable F/No"
+                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                        />
+                        <input
+                          type="text"
+                          value={sdConstableName}
+                          onChange={(e) => setSdConstableName(e.target.value.toUpperCase())}
+                          placeholder="SD Constable Name"
+                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                        />
                       </div>
                     </div>
                   )}
@@ -824,7 +893,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                 <h4 className="font-black text-slate-950 uppercase text-base border-b border-slate-200 pb-2">Login Screen Navigation & Input Guide</h4>
                 <p><strong>1. Main Sign-In Mode (Existing Users):</strong></p>
                 <ul className="list-disc pl-6 space-y-2 text-slate-700">
-                  <li><strong>Force Number Input:</strong> Enter your official Force or File Number in uppercase format (e.g., <code>A/2408</code> or numeric IDs like <code>63034</code>).</li>
+                  <li><strong>Force Number Input:</strong> Enter your official Force or File Number in uppercase format (e.g., <code>A/2408</code>, <code>63034</code>, or Charge Office IDs like <code>CO-STATION</code>).</li>
                   <li><strong>Security Key (Password):</strong> Enter your assigned secure password. Note that entering incorrect credentials 3 times triggers a mandatory 30-second security lockout.</li>
                   <li><strong>Authorization Action:</strong> Click the "Authorize Access" button to verify credentials against the central NeonDB database and launch your session.</li>
                 </ul>

@@ -5,6 +5,7 @@ from urllib.parse import unquote
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Body, BackgroundTasks
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy import func, or_, and_
 from datetime import datetime, timedelta
 import pytz
@@ -1241,19 +1242,21 @@ def trigger_tactical_briefs(
 # ==========================================================
 def automated_monday_dispatch_job():
     """This function is executed by the internal scheduler, fulfilling the system's duty autonomously."""
-    # Note: Adjust SessionLocal below if your import from app.database is named differently (e.g., Session)
-    from app.database import SessionLocal, SessionLocalLogs
-    
+    from app import database as db_module
+
+    SessionLocal = db_module.SessionLocal
+    LogsSessionLocal = getattr(db_module, "SessionLocalLogs", SessionLocal)
+
     db = SessionLocal()
-    logs_db = SessionLocalLogs() if 'SessionLocalLogs' in globals() else SessionLocal()
-    
+    logs_db = LogsSessionLocal()
+
     try:
         # APScheduler runs synchronously, so we must invoke the async event loop to run the dispatch
         asyncio.run(execute_core_dispatch(
-            brief_type="ALL", 
-            origin_note="Automated System Duty: Weekly Monday Dispatch", 
-            actor_fnum="SYSTEM_CRON", 
-            db=db, 
+            brief_type="ALL",
+            origin_note="Automated System Duty: Weekly Monday Dispatch",
+            actor_fnum="SYSTEM_CRON",
+            db=db,
             logs_db=logs_db
         ))
     finally:
@@ -1400,4 +1403,95 @@ def set_commander_status(
         "absence_reason": perms.get("absence_reason"),
         "delegatee_fnum": delegatee_fnum,
         "message": f"Command status broadcast updated successfully: {status_text}."
+    }
+@router.post("/create-charge-office", status_code=status.HTTP_201_CREATED)
+def create_charge_office_desk_account(
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    enforce_mutation_clearance(current_user)
+    delegation = verify_admin_delegation(current_user, db)
+    user_role = (current_user.role or "").strip().upper()
+    if user_role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "REGIONAL_ADMIN"] and not delegation["is_global"]:
+        raise HTTPException(status_code=403, detail="Clearance Denied: Only Super Admins or Regional Commanders can provision Charge Office desk accounts.")
+
+    region = str(payload.get("region") or "").strip().upper()
+    station = str(payload.get("station") or "").strip().upper()
+    password = str(payload.get("password") or "").strip()
+
+    if not region or not station:
+        raise HTTPException(status_code=400, detail="Region and Station are required.")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Charge Office desk password must be at least 8 characters.")
+
+    if not delegation["is_global"] and current_user.region and region != current_user.region.strip().upper():
+        raise HTTPException(status_code=403, detail="Jurisdiction Denied: Station belongs outside your regional command.")
+
+    clean_stn_slug = "".join(ch if ch.isalnum() else "-" for ch in station).strip("-")
+    desk_fnum = f"CO-{clean_stn_slug}"
+
+    existing = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == desk_fnum).first()
+    if existing:
+        raise HTTPException(status_code=400, detail=f"Charge Office desk account '{desk_fnum}' already exists for {station}.")
+
+    from app.core import security
+    new_desk = models.Users(
+        fnum=desk_fnum,
+        ipps=None,
+        nin=None,
+        name=f"{station} CHARGE OFFICE",
+        rank="DESK",
+        sex="MALE",
+        region=region,
+        division=station,
+        station=station,
+        position="CHARGE OFFICE",
+        email=str(payload.get("email") or "").strip() or None,
+        phone=str(payload.get("phone") or "").strip() or None,
+        role="CHARGE_OFFICE",
+        hashed_password=security.get_password_hash(password),
+        profile_photo_path="",
+        is_approved=True,
+        policy_accepted=True,
+        policy_accepted_at=datetime.utcnow(),
+        permissions={
+            "acc_home": True,
+            "acc_comms": True,
+            "acc_crime": True,
+            "log_crime": True,
+            "acc_lockup": True,
+            "log_lockup": True,
+            "log_daily_lockup": True,
+            "acc_exhibits": True,
+            "log_exhibits": True,
+        },
+    )
+    append_user_audit_event(
+        new_desk,
+        "CHARGE_OFFICE_PROVISIONED",
+        current_user.fnum,
+        f"Dedicated Charge Office desk account {desk_fnum} created for {station} ({region}).",
+    )
+
+    db.add(new_desk)
+    db.commit()
+    db.refresh(new_desk)
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="CREATE",
+        module="USER_ACCOUNTS",
+        target_id=desk_fnum,
+        changes_summary=f"Provisioned dedicated Charge Office desk account {desk_fnum} for {station} ({region}).",
+    )
+
+    return {
+        "status": "success",
+        "fnum": desk_fnum,
+        "station": station,
+        "region": region,
+        "message": f"Dedicated Charge Office account '{desk_fnum}' created and active.",
     }
