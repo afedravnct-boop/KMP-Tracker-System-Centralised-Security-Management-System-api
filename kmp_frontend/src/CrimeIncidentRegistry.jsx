@@ -1197,10 +1197,15 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   }, [fetchAutoNextReference]);
      
   const resetFormToBlank = () => {
+    const nextRegion = isSuperAdmin ? (formData.region || 'KMP NORTH') : userRegClean;
+    const nextStation = isSuperAdmin
+      ? (formData.station || REGIONAL_HIERARCHY[nextRegion]?.[0] || '')
+      : stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || '');
+
     setRefMode('AUTO');
     setFormData({
       sn: null, sd_ref: '', ref_type: 'SD Ref:', ref_number: '',
-      region: userRegClean, station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
+      region: nextRegion, station: nextStation,
       date: getTodayString(), time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs',
       offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: '',
       complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true, notify_complainant_on_update: true
