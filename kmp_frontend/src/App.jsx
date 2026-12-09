@@ -36,6 +36,7 @@ import ExhibitsRegistry from './ExhibitsRegistry';
 import LockupMatrixLedger from './LockupMatrixLedger';
 import ErrorBoundary from './ErrorBoundary';
 import LoginScreen from './Login';
+import ChargeOfficeHandover from './ChargeOfficeHandover';
 import { isStationEquivalent, checkClearance, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
 
 // ====================================================================
@@ -190,6 +191,64 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
   );
 };
 
+const canAccessChargeOfficeHandover = (user) => {
+  if (!user) return false;
+  const role = String(user.role || '').trim().toUpperCase();
+  const pos = String(user.position || '').trim().toUpperCase();
+  const fnum = String(user.fnum || '').trim().toUpperCase();
+  const station = String(user.station || '').trim().toUpperCase();
+
+  // 1. Super Admin & Assistant Super Admin (God Mode)
+  if (['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role)) return true;
+
+  // 2. Regional Command (RPC & Deputy RPC)
+  if (
+    ['RPC', 'DEPUTY_RPC', 'D_RPC'].includes(role) ||
+    pos.includes('RPC') ||
+    pos.includes('D/RPC') ||
+    pos.includes('DEP RPC') ||
+    pos.includes('DEPUTY RPC') ||
+    pos.includes('REGIONAL COMMANDER')
+  ) {
+    return true;
+  }
+
+  // 3. Division Commanders & Station OCs
+  if (
+    ['STATION_ADMIN', 'DIVISION_ADMIN', 'DPC'].includes(role) ||
+    pos.includes('OC STATION') ||
+    pos.includes('OC STN') ||
+    pos.includes('OC DIV') ||
+    pos.includes('DIVISION COMMANDER') ||
+    pos.includes('DIV COMDR') ||
+    pos.includes('DPC')
+  ) {
+    return true;
+  }
+
+  // 4. Dedicated Charge Office Desk Accounts
+  if (
+    ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(role) ||
+    pos.includes('CHARGE OFFICE') ||
+    fnum.startsWith('CO-')
+  ) {
+    return true;
+  }
+
+  // 5. Station-level operational users (excluding HQ/Regional staff)
+  const isHqUnit =
+    !station ||
+    station === 'HQ' ||
+    station.includes('HEADQUARTERS') ||
+    ['KMP CID', 'KMP TRAFFIC', 'KMP ICT', 'KMP FLYING SQUAD', 'KMP CRIME INTELLIGENCE', 'NAGURU'].includes(station);
+
+  if (role === 'USER' && !isHqUnit) {
+    return true;
+  }
+
+  return false;
+};
+
 const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], onMasterExport, onViewConsolidated, adminCommsData, onAcknowledgeComm, onOpenInbox }) => {
   const isAdmin = ['ADMIN', 'SUPER_ADMIN'].includes(currentUser?.role);
   const isRPC = ['ADMIN', 'SUPER_ADMIN', 'RPC', 'Deputy Commander'].includes(currentUser?.role);
@@ -211,6 +270,8 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
   const canViewApprovals = checkClearance(currentUser, 'acc_approvals', isAdmin || ['RPC', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser?.role));
   const canViewConsolidated = checkClearance(currentUser, 'acc_consolidated', isAdmin || currentUser?.permissions?.consolidated);
   const canExportData = checkClearance(currentUser, 'export_data', isRPC || currentUser?.permissions?.export_data);
+
+  const canViewChargeOffice = canAccessChargeOfficeHandover(currentUser);
 
   const hasUnread = adminCommsData?.hasUnread === true;
 
@@ -407,6 +468,18 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
             </div>
           </div>
         )}
+
+        {canViewChargeOffice && (
+  <div onClick={() => setCurrentPage('charge_office_handover')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
+    <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-3 group-hover:bg-amber-600 group-hover:text-white transition-all shrink-0">
+      <Shield size={18} />
+    </div>
+    <div>
+      <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Charge Office Handover</h3>
+      <p className="text-[11px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug">SD shift handover & takeover log.</p>
+    </div>
+  </div>
+)} 
 
         {canExportData && (
           <div onClick={() => onMasterExport('all', 'all')} className="bg-blue-900 dark:bg-blue-950 rounded-xl shadow-sm border border-blue-800 dark:border-blue-900 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-blue-400 dark:hover:border-blue-700 group lg:col-span-2">
@@ -1401,6 +1474,11 @@ const DashboardLayout = ({
       name: 'AI Command Console', 
       id: 'ai_console', 
       icon: <Sparkles size={20} className="text-amber-400" /> 
+    } : null,
+    canAccessChargeOfficeHandover(currentUser) ? {
+      name: 'Charge Office Handover',
+      id: 'charge_office_handover',
+      icon: <Shield size={20} className="text-amber-400" />
     } : null
   ].filter(Boolean);
 
@@ -2597,6 +2675,27 @@ const App = () => {
             adminCommsData={adminCommsData} 
             onAcknowledgeComm={handleAcknowledgeComm} 
             onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }} 
+          />
+        );
+
+      case 'charge_office_handover':
+        return canAccessChargeOfficeHandover(currentUser) ? (
+          <ErrorBoundary>
+            <ChargeOfficeHandover
+              currentUser={currentUser}
+              setCurrentPage={handlePageChange}
+              isReadOnlyObserver={isReadOnlyObserver}
+            />
+          </ErrorBoundary>
+        ) : (
+          <HomeDashboard
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
+            onMasterExport={handleMasterExport}
+            onViewConsolidated={handleViewConsolidated}
+            adminCommsData={adminCommsData}
+            onAcknowledgeComm={handleAcknowledgeComm}
+            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
           />
         );
 

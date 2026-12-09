@@ -919,6 +919,16 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     
   const isRegionalCommand = ['RPC', 'DEPUTY_RPC', 'SYSTEM_MANAGER', 'ASSISTANT_SYSTEM_MANAGER', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN'].includes(userRoleClean) && !canViewGlobalLevel;
 
+
+  const isChargeOfficeDesk =
+    ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(userRoleClean) ||
+    userPosClean.includes('CHARGE OFFICE') ||
+    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO-');
+
+  const [refMode, setRefMode] = useState('AUTO'); // 'AUTO' | 'MANUAL'
+  const [isLoadingNextRef, setIsLoadingNextRef] = useState(false);
+
+
   const [filterRegion, setFilterRegion] = useState(canViewGlobalActive ? 'ALL REGIONS' : userRegClean);
   const [filterStation, setFilterStation] = useState((canViewGlobalActive || isRegionalCommand) ? 'ALL STATIONS' : stripHtmlTags(currentUser?.station || '').toUpperCase());
 
@@ -1119,7 +1129,73 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       if (debouncedSearch) {
         params.append('search', debouncedSearch);
       }
+
+      const { start, end } = getDateRangeParams(dateFilter);
+      if (start) params.append('start_date', start);
+      if (end) params.append('end_date', end);
       
+      params.append('limit', '300');
+
+      const response = await authFetch(`/api/v1/reports?${params.toString()}`);
+      if (response.ok) {
+        const data = await response.json();
+        setServerReports(data);
+        if (setReportsRef.current) setReportsRef.current(data);
+        
+        const activeCase = selectedCaseRef.current;
+        if (activeCase) {
+            const updatedCase = data.find(r => (r.id || r.sn) === (activeCase.id || activeCase.sn));
+            if (updatedCase && JSON.stringify(updatedCase) !== JSON.stringify(activeCase)) {
+                setSelectedCase(updatedCase);
+            }
+        }
+      }
+    } catch (err) {
+      console.error("Failed to execute SQL fetch:", err);
+    } finally {
+      reportsFetchInFlightRef.current = false;
+      setIsFetchingReports(false);
+    }
+  }, [filterRegion, filterStation, filterOffence, showAgriculturalOnly, showAccidentsOnly, showFiresOnly, dateFilter, debouncedSearch, canViewGlobalActive]);
+
+  useEffect(() => {
+    fetchFilteredDatabaseReports();
+  }, [fetchFilteredDatabaseReports]);
+
+  const fetchAutoNextReference = useCallback(async () => {
+    if (!hasValidSession() || operation !== 'new' || refMode !== 'AUTO') return;
+    const targetStn = stripHtmlTags(formData.station || currentUser?.station || '').trim();
+    if (!targetStn) return;
+
+    setIsLoadingNextRef(true);
+    try {
+      const params = new URLSearchParams({
+        station: targetStn,
+        ref_type: formData.ref_type || 'SD Ref:',
+        date: formData.date || getTodayString(),
+      });
+      const res = await authFetch(`/api/v1/reports/next-reference?${params.toString()}`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.ref_number) {
+          setFormData((prev) => ({
+            ...prev,
+            ref_number: data.ref_number,
+            sd_ref: data.full_ref,
+          }));
+        }
+      }
+    } catch (err) {
+      console.error('Failed to fetch next auto reference:', err);
+    } finally {
+      setIsLoadingNextRef(false);
+    }
+  }, [operation, refMode, formData.station, formData.ref_type, formData.date, currentUser?.station]);
+
+  useEffect(() => {
+    fetchAutoNextReference();
+  }, [fetchAutoNextReference]);
+
       const { start, end } = getDateRangeParams(dateFilter);
       if (start) params.append('start_date', start);
       if (end) params.append('end_date', end);
@@ -1153,6 +1229,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   }, [fetchFilteredDatabaseReports]);
 
   const resetFormToBlank = () => {
+    setRefMode('AUTO');
     setFormData({
       sn: null, sd_ref: '', ref_type: 'SD Ref:', ref_number: '',
       region: userRegClean, station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
@@ -1508,19 +1585,21 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         : getOfficialRegionForStation(formData.station, formData.region);
 
       const apiPayload = {
-        sd_ref: final_reference, 
-        region: activeSubmissionRegion, 
+        sd_ref: final_reference,
+        ref_mode: isChargeOfficeDesk ? 'AUTO' : refMode,
+        ref_type: cleanRefType,
+        region: activeSubmissionRegion,
         station: stripHtmlTags(formData.station),
-        date: stripHtmlTags(formData.date), 
-        time: formattedTime, 
-        offence: formData.offence === 'Other' ? stripHtmlTags(formData.customOffence).toUpperCase() : stripHtmlTags(formData.offence), 
+        date: stripHtmlTags(formData.date),
+        time: formattedTime,
+        offence: formData.offence === 'Other' ? stripHtmlTags(formData.customOffence).toUpperCase() : stripHtmlTags(formData.offence),
         category: formData.category,
-        narrative: plainNarrative, 
-        status: stripHtmlTags(formData.status), 
-        suspects: formData.suspectDetails.length, 
-        last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`, 
+        narrative: plainNarrative,
+        status: stripHtmlTags(formData.status),
+        suspects: formData.suspectDetails.length,
+        last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`,
         suspectDetails: formData.suspectDetails,
-        exhibitDetails: formData.exhibitDetails, 
+        exhibitDetails: formData.exhibitDetails,
         daily_lock_up: 0,
         complainant_name: stripHtmlTags(formData.complainant_name || '').trim() || 'COMPLAINANT',
         client_phone: stripHtmlTags(formData.client_phone || '').trim() || null,
@@ -1534,8 +1613,9 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         if (!response.ok) throw new Error(stripHtmlTags(resData.detail) || "Database rejected the entry.");
               
         fetchFilteredDatabaseReports();
-        setNotification(`✅ Case SN ${resData.sn} (Ref: ${apiPayload.sd_ref}) & Exhibits successfully registered!`);
+        setNotification(`✅ Case SN ${resData.sn} (Ref: ${resData.sd_ref || apiPayload.sd_ref}) & Exhibits successfully registered!`);
         resetFormToBlank();
+        fetchAutoNextReference();
         setTimeout(() => setNotification(null), 5000);
       } catch (err) { 
         setNotification(`❌ Action Failed: ${stripHtmlTags(err.message || "Could not register the case.")}`); 
@@ -2190,18 +2270,73 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                 </div>
 
                 <div className="grid grid-cols-2 gap-3">
-                  <div className="col-span-2">
-                    <label className="block text-[11px] font-bold text-gray-700 dark:text-slate-300 mb-0.5">File Reference Prefix & Number *</label>
+                  <div className="col-span-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-[11px] font-bold text-gray-700 dark:text-slate-300">
+                        File Reference Prefix & Number *
+                      </label>
+
+                      {operation === 'new' && !isChargeOfficeDesk && (
+                        <div className="inline-flex rounded-md bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-300 dark:border-slate-700">
+                          <button
+                            type="button"
+                            onClick={() => setRefMode('AUTO')}
+                            className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded transition cursor-pointer ${
+                              refMode === 'AUTO'
+                                ? 'bg-blue-600 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                            }`}
+                          >
+                            Auto
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRefMode('MANUAL');
+                              setFormData((prev) => ({ ...prev, ref_number: '' }));
+                            }}
+                            className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded transition cursor-pointer ${
+                              refMode === 'MANUAL'
+                                ? 'bg-amber-600 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                            }`}
+                          >
+                            Manual
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
                     {operation === 'update' ? (
                       <input type="text" name="sd_ref" value={stripHtmlTags(formData.sd_ref)} disabled required className="w-full text-xs border-gray-300 dark:border-slate-700 rounded shadow-sm border p-1.5 font-bold text-blue-700 dark:text-blue-400 bg-gray-100 dark:bg-slate-900 disabled:text-gray-500" />
                     ) : (
-                      <div className="flex shadow-sm rounded w-full">
-                        <select name="ref_type" value={formData.ref_type || 'SD Ref:'} onChange={handleInputChange} className="bg-gray-100 dark:bg-slate-900 border border-gray-300 dark:border-slate-700 text-gray-800 dark:text-slate-200 text-xs rounded-l px-2.5 py-1.5 font-bold focus:ring-blue-500 outline-none cursor-pointer">
-                          <option value="SD Ref:">SD Ref:</option><option value="CRB:">CRB:</option><option value="CRR:">CRR:</option><option value="DEF:">DEF:</option>
-                          <option value="GEF:">GEF:</option><option value="TAR:">TAR:</option><option value="CID:">CID:</option>
-                        </select>
-                        <input type="text" name="ref_number" value={stripHtmlTags(formData.ref_number || '')} onChange={handleInputChange} required className="flex-1 text-xs border-gray-300 dark:border-slate-700 border-y border-r rounded-r p-1.5 focus:ring-blue-500 font-bold text-blue-700 dark:text-blue-400 uppercase outline-none bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100" placeholder="e.g. 01/01/01/2026 or 001/2026" />
-                      </div>
+                      <>
+                        <div className="flex shadow-sm rounded w-full">
+                          <select name="ref_type" value={formData.ref_type || 'SD Ref:'} onChange={handleInputChange} className="bg-gray-100 dark:bg-slate-900 border border-gray-300 dark:border-slate-700 text-gray-800 dark:text-slate-200 text-xs rounded-l px-2.5 py-1.5 font-bold focus:ring-blue-500 outline-none cursor-pointer">
+                            <option value="SD Ref:">SD Ref:</option><option value="CRB:">CRB:</option><option value="CRR:">CRR:</option><option value="DEF:">DEF:</option>
+                            <option value="GEF:">GEF:</option><option value="TAR:">TAR:</option><option value="CID:">CID:</option>
+                          </select>
+                          <input
+                            type="text"
+                            name="ref_number"
+                            value={isLoadingNextRef && refMode === 'AUTO' ? 'SYNCING...' : stripHtmlTags(formData.ref_number || '')}
+                            onChange={handleInputChange}
+                            readOnly={refMode === 'AUTO' || isChargeOfficeDesk}
+                            required
+                            className={`flex-1 text-xs border-gray-300 dark:border-slate-700 border-y border-r rounded-r p-1.5 font-bold uppercase outline-none ${
+                              refMode === 'AUTO' || isChargeOfficeDesk
+                                ? 'bg-blue-50/70 dark:bg-slate-900 text-blue-800 dark:text-blue-300 cursor-not-allowed'
+                                : 'bg-white dark:bg-slate-800 text-blue-700 dark:text-blue-400 focus:ring-blue-500'
+                            }`}
+                            placeholder={refMode === 'AUTO' ? 'Auto-synced with station sequence' : 'e.g. 01/01/01/2026 or 001/2026'}
+                          />
+                        </div>
+                        <div className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          {refMode === 'AUTO' || isChargeOfficeDesk
+                            ? `Auto-continuing ${formData.station || 'station'} sequence in sync with Charge Office.`
+                            : 'Manual entry active — enter historical/backlog reference number and date.'}
+                        </div>
+                      </>
                     )}
                   </div>
                 </div>

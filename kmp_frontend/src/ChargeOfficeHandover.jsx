@@ -1,0 +1,704 @@
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Shield, Clock, FileText, RadioReceiver, RefreshCw,
+  Send, CheckCircle, AlertTriangle, Lock, Home, Plus, X
+} from 'lucide-react';
+import { authFetch } from './api';
+
+const HANDOVER_DISTINCTIONS = [
+  'DUTY HANDOVER',
+  'DUTY TAKEOVER',
+  'PROPERTY/ITEM HANDOVER'
+];
+
+const CHARGE_OFFICE_ITEM_TAGS = ['WEAPONS', 'KEYS', 'MONEY', 'ARTICLES'];
+
+const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver = false }) => {
+  const role = String(currentUser?.role || '').trim().toUpperCase();
+  const pos = String(currentUser?.position || '').trim().toUpperCase();
+  const isGodMode = ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role);
+  const isRegionalCommand =
+    ['RPC', 'DEPUTY_RPC', 'D_RPC'].includes(role) ||
+    pos.includes('RPC') ||
+    pos.includes('D/RPC') ||
+    pos.includes('DEP RPC') ||
+    pos.includes('DEPUTY RPC') ||
+    pos.includes('REGIONAL COMMANDER');
+  const isChargeOffice =
+    ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(role) ||
+    pos.includes('CHARGE OFFICE') ||
+    String(currentUser?.fnum || '').toUpperCase().startsWith('CO-');
+
+  const todayEAT = () => {
+    const d = new Date();
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const yyyy = d.getFullYear();
+    return `${dd}/${mm}/${yyyy}`;
+  };
+
+  const nowEAT = () => {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const min = String(d.getMinutes()).padStart(2, '0');
+    return `${hh}${min}Hrs`;
+  };
+
+  const [formData, setFormData] = useState({
+    sd_ref: '',
+    station: (currentUser?.station || '').toUpperCase(),
+    region: (currentUser?.region || 'KMP HEADQUARTERS').toUpperCase(),
+    division: (currentUser?.division || currentUser?.station || '').toUpperCase(),
+    date_recorded: todayEAT(),
+    time_recorded: nowEAT(),
+    shift_label: 'DUTY HANDOVER',
+    handover_narrative: ''
+  });
+
+  const [selectedTags, setSelectedTags] = useState([]);
+  const [customTags, setCustomTags] = useState([]);
+  const [showCustomInput, setShowCustomInput] = useState(false);
+  const [customTagDraft, setCustomTagDraft] = useState('');
+
+  const [handovers, setHandovers] = useState([]);
+  const [coContext, setCoContext] = useState(null);
+  const [activeStationsGodView, setActiveStationsGodView] = useState([]);
+  const [filterRegion, setFilterRegion] = useState('ALL REGIONS');
+  const [filterStation, setFilterStation] = useState('ALL STATIONS');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+
+  useEffect(() => {
+    setFormData((prev) => ({
+      ...prev,
+      station: (currentUser?.station || prev.station || '').toUpperCase(),
+      region: (currentUser?.region || prev.region || 'KMP HEADQUARTERS').toUpperCase(),
+      division: (currentUser?.division || currentUser?.station || prev.division || '').toUpperCase()
+    }));
+  }, [currentUser?.station, currentUser?.region, currentUser?.division]);
+
+  const computeDerivedSdRef = useMemo(() => {
+    const cleanDate = (formData.date_recorded || todayEAT()).trim();
+    const cleanStn = (currentUser?.station || formData.station || '').trim().toUpperCase();
+    const matchingToday = (Array.isArray(handovers) ? handovers : []).filter(
+      (h) =>
+        String(h.date_recorded || '').trim() === cleanDate &&
+        (!cleanStn || String(h.station || '').trim().toUpperCase() === cleanStn)
+    );
+    const serial = String(matchingToday.length + 1).padStart(2, '0');
+    return `${serial}/${cleanDate}`;
+  }, [handovers, formData.date_recorded, formData.station, currentUser?.station]);
+
+  useEffect(() => {
+    setFormData((prev) => ({ ...prev, sd_ref: computeDerivedSdRef }));
+  }, [computeDerivedSdRef]);
+
+  const toggleTag = (tag) => {
+    setSelectedTags((prev) =>
+      prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]
+    );
+  };
+
+  const handleAddCustomTag = () => {
+    const clean = customTagDraft.trim().toUpperCase();
+    if (!clean) return;
+    if (!CHARGE_OFFICE_ITEM_TAGS.includes(clean) && !customTags.includes(clean)) {
+      setCustomTags((prev) => [...prev, clean]);
+    }
+    if (!selectedTags.includes(clean)) {
+      setSelectedTags((prev) => [...prev, clean]);
+    }
+    setCustomTagDraft('');
+  };
+
+  const handleRemoveCustomTag = (tag) => {
+    setCustomTags((prev) => prev.filter((item) => item !== tag));
+    setSelectedTags((prev) => prev.filter((item) => item !== tag));
+  };
+
+  const loadHandoverData = async () => {
+    setLoading(true);
+    try {
+      const promises = [
+        authFetch('/api/v1/charge-office/handovers').catch(() => null),
+        isChargeOffice
+          ? authFetch('/api/v1/auth/charge-office/context').catch(() => null)
+          : Promise.resolve(null),
+        isGodMode
+          ? authFetch('/api/v1/charge-office/active-stations').catch(() => null)
+          : Promise.resolve(null)
+      ];
+
+      const [resHandovers, resContext, resGod] = await Promise.all(promises);
+
+      if (resHandovers && resHandovers.ok) {
+        const list = await resHandovers.json();
+        setHandovers(Array.isArray(list) ? list : (list.items || list.data || []));
+      }
+
+      if (resContext && resContext.ok) {
+        const ctx = await resContext.json();
+        setCoContext(ctx);
+      }
+
+      if (resGod && resGod.ok) {
+        const activeData = await resGod.json();
+        setActiveStationsGodView(Array.isArray(activeData) ? activeData : (activeData.stations || []));
+      }
+    } catch (err) {
+      console.error('Charge Office Handover load error:', err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadHandoverData();
+  }, [currentUser?.fnum]);
+
+  const handleSubmitHandover = async (e) => {
+    e.preventDefault();
+    if (isReadOnlyObserver) return;
+
+    if (!formData.handover_narrative.trim()) {
+      setFeedback({
+        type: 'error',
+        text: 'Please provide detailed facts of what is handed over, taken over, or recorded at the Charge Office.'
+      });
+      return;
+    }
+
+    setSubmitting(true);
+    setFeedback(null);
+    try {
+      const pendingCustom = customTagDraft.trim().toUpperCase();
+      const finalTags = [...selectedTags];
+      if (pendingCustom && !finalTags.includes(pendingCustom)) {
+        finalTags.push(pendingCustom);
+      }
+
+      const tagHeader =
+        finalTags.length > 0 ? `[RECORD TAGS: ${finalTags.join(', ')}]\n` : '';
+      const composedNarrative = `${tagHeader}${formData.handover_narrative.trim()}`.trim();
+      const derivedRef = formData.sd_ref.trim().toUpperCase() || computeDerivedSdRef;
+
+      const payload = {
+        sd_ref: derivedRef,
+        station: (currentUser?.station || formData.station).toUpperCase(),
+        region: (currentUser?.region || formData.region).toUpperCase(),
+        division: (currentUser?.division || currentUser?.station || formData.division).toUpperCase(),
+        date_recorded: formData.date_recorded,
+        time_recorded: formData.time_recorded,
+        shift_label: formData.shift_label,
+        handover_narrative: composedNarrative,
+        created_by_account: currentUser?.fnum || ''
+      };
+
+      const res = await authFetch('/api/v1/charge-office/handovers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Failed to record Charge Office handover.');
+      }
+
+      setFeedback({
+        type: 'success',
+        text: `SD Ref ${payload.sd_ref} (${payload.shift_label}) recorded cleanly.`
+      });
+      setSelectedTags([]);
+      setCustomTags([]);
+      setCustomTagDraft('');
+      setShowCustomInput(false);
+      setFormData((prev) => ({
+        ...prev,
+        date_recorded: todayEAT(),
+        time_recorded: nowEAT(),
+        handover_narrative: ''
+      }));
+      await loadHandoverData();
+    } catch (err) {
+      setFeedback({ type: 'error', text: err.message });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const filteredHandovers = useMemo(() => {
+    return (Array.isArray(handovers) ? handovers : []).filter((item) => {
+      if (isGodMode) {
+        if (filterRegion !== 'ALL REGIONS' && (item.region || '').toUpperCase() !== filterRegion) {
+          return false;
+        }
+        if (filterStation !== 'ALL STATIONS' && (item.station || '').toUpperCase() !== filterStation) {
+          return false;
+        }
+      } else if (isRegionalCommand && currentUser?.region) {
+        if ((item.region || '').toUpperCase() !== String(currentUser.region).trim().toUpperCase()) {
+          return false;
+        }
+      }
+      if (searchTerm.trim()) {
+        const q = searchTerm.trim().toUpperCase();
+        const hay = `${item.sd_ref || ''} ${item.station || ''} ${item.region || ''} ${item.shift_label || ''} ${item.handover_narrative || ''} ${item.created_by_account || ''}`.toUpperCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [handovers, isGodMode, isRegionalCommand, currentUser?.region, filterRegion, filterStation, searchTerm]);
+
+  const distinctRegions = useMemo(() => {
+    const set = new Set(handovers.map((h) => (h.region || '').toUpperCase()).filter(Boolean));
+    return ['ALL REGIONS', ...Array.from(set)];
+  }, [handovers]);
+
+  const distinctStations = useMemo(() => {
+    const set = new Set(
+      handovers
+        .filter((h) => filterRegion === 'ALL REGIONS' || (h.region || '').toUpperCase() === filterRegion)
+        .map((h) => (h.station || '').toUpperCase())
+        .filter(Boolean)
+    );
+    return ['ALL STATIONS', ...Array.from(set)];
+  }, [handovers, filterRegion]);
+
+  return (
+    <div className="p-4 md:p-6 max-w-[1550px] mx-auto space-y-6 relative z-10 animate-in fade-in duration-300">
+      {/* Header Bar */}
+      <div className="bg-slate-900 text-white rounded-2xl p-5 shadow-lg border border-slate-700 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <Shield className="text-amber-400" size={22} />
+            <h1 className="text-lg md:text-xl font-extrabold tracking-wide uppercase">
+              Charge Office Handover (Station Diary)
+            </h1>
+            {isGodMode && (
+              <span className="bg-amber-500/20 text-amber-300 border border-amber-400/50 text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider">
+                Super Admin God Mode
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-slate-300 mt-1">
+            Station Diary Charge Office ledger for Duty Handover, Duty Takeover, and Property/Item Handover — independent of Crime Registry.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={loadHandoverData}
+            className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold border border-slate-600 flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
+          </button>
+          {setCurrentPage && (
+            <button
+              type="button"
+              onClick={() => setCurrentPage('home')}
+              className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              <Home size={14} /> Dashboard
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* SUPER ADMIN GOD MODE: LIVE ACTIVE CHARGE OFFICE STATIONS MONITOR */}
+      {isGodMode && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-amber-300 dark:border-amber-700/60 shadow-sm overflow-hidden">
+          <div className="bg-amber-50 dark:bg-amber-950/50 px-5 py-3.5 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <RadioReceiver className="text-amber-600 dark:text-amber-400 animate-pulse" size={18} />
+              <h2 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-amber-200">
+                Global Command Monitor — Active Station Charge Offices ({activeStationsGodView.length})
+              </h2>
+            </div>
+            <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
+              Live visibility across active Charge Office desks & entries
+            </span>
+          </div>
+
+          <div className="p-4">
+            {activeStationsGodView.length === 0 ? (
+              <p className="text-xs text-slate-500 text-center py-4">
+                No active Charge Office sessions currently reported.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {activeStationsGodView.map((st, idx) => (
+                  <div
+                    key={`${st.station}-${idx}`}
+                    className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-black text-slate-900 dark:text-white uppercase">
+                        {st.station}
+                      </span>
+                      <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                        {st.active_sessions_count || 1} / {st.max_concurrent_sessions || 5} Active
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
+                      Region: {st.region} • OC: {st.oc_station?.rank} {st.oc_station?.name || 'N/A'}
+                    </div>
+                    <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                      <span className="font-bold">Duty Officer:</span> {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}
+                    </div>
+                    <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                      <span className="font-bold">SD Constable:</span> {st.sd_constable?.fnum} {st.sd_constable?.rank} {st.sd_constable?.name || 'N/A'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Main Split: Charge Office Handover Form (Left) + Charge Office Handover Ledger (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left Form */}
+        <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden h-fit">
+          <div className="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between">
+            <span className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-2">
+              <FileText size={16} className="text-amber-400" /> Charge Office SD Entry
+            </span>
+            <span className="text-[10px] font-bold bg-blue-600 px-2.5 py-0.5 rounded">
+              Auto SD Ref
+            </span>
+          </div>
+
+          <form onSubmit={handleSubmitHandover} className="p-5 space-y-4">
+            {feedback && (
+              <div
+                className={`p-3 rounded-lg text-xs font-bold flex items-center gap-2 ${
+                  feedback.type === 'error'
+                    ? 'bg-red-50 text-red-700 border border-red-200'
+                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                }`}
+              >
+                {feedback.type === 'error' ? <AlertTriangle size={16} /> : <CheckCircle size={16} />}
+                <span>{feedback.text}</span>
+              </div>
+            )}
+
+            {coContext?.oc_station && (
+              <div className="bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl p-3 text-xs">
+                <div className="flex items-center justify-between text-[10px] font-extrabold uppercase text-slate-500">
+                  <span className="flex items-center gap-1">
+                    <Lock size={12} /> OC Station (Auto-Imprinted from Nominal Roll)
+                  </span>
+                  <span>Locked</span>
+                </div>
+                <div className="font-black text-slate-700 dark:text-slate-200 mt-1">
+                  {coContext.oc_station.fnum ? `${coContext.oc_station.fnum} • ` : ''}
+                  {coContext.oc_station.rank} {coContext.oc_station.name}
+                </div>
+              </div>
+            )}
+
+            {/* Derived SD Ref & Entry Distinction */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                  SD Reference (Serial / Date)
+                </label>
+                <input
+                  type="text"
+                  readOnly
+                  value={formData.sd_ref}
+                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-800 text-xs font-black cursor-not-allowed"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                  Handover Distinction
+                </label>
+                <select
+                  value={formData.shift_label}
+                  onChange={(e) => setFormData({ ...formData, shift_label: e.target.value })}
+                  className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
+                >
+                  {HANDOVER_DISTINCTIONS.map((dist) => (
+                    <option key={dist} value={dist}>{dist}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Autofilled & Locked Jurisdiction */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1">
+                  Region (Autofilled)
+                </label>
+                <input
+                  type="text"
+                  value={formData.region}
+                  disabled
+                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-600 text-xs font-bold cursor-not-allowed"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1">
+                  Division (Autofilled)
+                </label>
+                <input
+                  type="text"
+                  value={formData.division}
+                  disabled
+                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-600 text-xs font-bold cursor-not-allowed"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-extrabold text-slate-500 uppercase mb-1">
+                  Station (Autofilled)
+                </label>
+                <input
+                  type="text"
+                  value={formData.station}
+                  disabled
+                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-600 text-xs font-bold cursor-not-allowed"
+                />
+              </div>
+            </div>
+
+            {/* Date & Time */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                  Date Recorded
+                </label>
+                <input
+                  type="text"
+                  value={formData.date_recorded}
+                  onChange={(e) => setFormData({ ...formData, date_recorded: e.target.value })}
+                  className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                  Time Recorded
+                </label>
+                <input
+                  type="text"
+                  value={formData.time_recorded}
+                  onChange={(e) => setFormData({ ...formData, time_recorded: e.target.value })}
+                  className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
+                />
+              </div>
+            </div>
+
+            {/* Record Tags + Custom Category */}
+            <div className="space-y-2">
+              <label className="block text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase">
+                For-Record Item Tags (Optional — Not Formal Exhibits)
+              </label>
+
+              <div className="flex flex-wrap gap-1.5">
+                {CHARGE_OFFICE_ITEM_TAGS.map((tag) => {
+                  const active = selectedTags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => toggleTag(tag)}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase border transition cursor-pointer ${
+                        active
+                          ? 'bg-amber-500 text-slate-950 border-amber-400'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {active ? `✓ ${tag}` : `+ ${tag}`}
+                    </button>
+                  );
+                })}
+
+                {customTags.map((tag) => {
+                  const active = selectedTags.includes(tag);
+                  return (
+                    <span
+                      key={tag}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase border ${
+                        active
+                          ? 'bg-blue-600 text-white border-blue-500'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600'
+                      }`}
+                    >
+                      <button type="button" onClick={() => toggleTag(tag)} className="cursor-pointer">
+                        {active ? `✓ ${tag}` : `+ ${tag}`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveCustomTag(tag)}
+                        title="Remove custom category"
+                        className="hover:text-red-300 cursor-pointer"
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  onClick={() => setShowCustomInput((prev) => !prev)}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase border transition cursor-pointer flex items-center gap-1 ${
+                    showCustomInput
+                      ? 'bg-slate-900 text-amber-400 border-slate-700'
+                      : 'bg-white dark:bg-slate-800 text-blue-700 dark:text-blue-400 border-blue-300 dark:border-blue-700 hover:bg-blue-50'
+                  }`}
+                >
+                  <Plus size={11} /> Others / Custom
+                </button>
+              </div>
+
+              {showCustomInput && (
+                <div className="flex items-center gap-2 pt-1">
+                  <input
+                    type="text"
+                    placeholder="Custom category (e.g. RADIOS, REGISTERS, VEHICLE)..."
+                    value={customTagDraft}
+                    onChange={(e) => setCustomTagDraft(e.target.value.toUpperCase())}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCustomTag();
+                      }
+                    }}
+                    className="flex-1 p-2 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCustomTag}
+                    className="px-3 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-[11px] font-extrabold uppercase cursor-pointer shrink-0"
+                  >
+                    + Add
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Detailed Narrative */}
+            <div>
+              <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                Detailed Charge Office Facts (Handover / Takeover / Property or Item) *
+              </label>
+              <textarea
+                rows={6}
+                required
+                placeholder="Write full facts of the duty handover, duty takeover, or property/item handed over or received at the Charge Office, including officers involved, descriptions, quantities/serials, and SD remarks..."
+                value={formData.handover_narrative}
+                onChange={(e) => setFormData({ ...formData, handover_narrative: e.target.value })}
+                className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-medium text-slate-900 dark:text-white leading-relaxed"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting || isReadOnlyObserver}
+              className="w-full py-3 bg-blue-700 hover:bg-blue-800 disabled:bg-slate-400 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl shadow-md flex items-center justify-center gap-2 transition cursor-pointer"
+            >
+              <Send size={15} />
+              {submitting ? 'Recording Entry...' : `Record ${formData.shift_label}`}
+            </button>
+          </form>
+        </div>
+
+        {/* Right Ledger */}
+        <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col">
+          <div className="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-2">
+              <Clock size={16} className="text-amber-400" />
+              Charge Office Handover Ledger ({filteredHandovers.length})
+            </span>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {isGodMode && (
+                <>
+                  <select
+                    value={filterRegion}
+                    onChange={(e) => {
+                      setFilterRegion(e.target.value);
+                      setFilterStation('ALL STATIONS');
+                    }}
+                    className="bg-slate-800 text-white text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-slate-600"
+                  >
+                    {distinctRegions.map((r) => (
+                      <option key={r} value={r}>{r}</option>
+                    ))}
+                  </select>
+                  <select
+                    value={filterStation}
+                    onChange={(e) => setFilterStation(e.target.value)}
+                    className="bg-slate-800 text-white text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-slate-600"
+                  >
+                    {distinctStations.map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </>
+              )}
+              <input
+                type="text"
+                placeholder="Search SD Ref, type, details..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="bg-slate-800 text-white placeholder-slate-400 text-[11px] px-3 py-1.5 rounded-lg border border-slate-600"
+              />
+            </div>
+          </div>
+
+          <div className="overflow-auto max-h-[640px] divide-y divide-slate-200 dark:divide-slate-800">
+            {filteredHandovers.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500">
+                No Charge Office handover records found for this scope.
+              </div>
+            ) : (
+              filteredHandovers.map((entry, idx) => (
+                <div
+                  key={entry.id || idx}
+                  className="p-4 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className="font-black text-xs text-blue-700 dark:text-blue-400">
+                        SD Ref: {entry.sd_ref}
+                      </span>
+                      <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300">
+                        {entry.shift_label || 'DUTY HANDOVER'}
+                      </span>
+                      <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase">
+                        {entry.station} ({entry.region})
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-semibold text-slate-500">
+                      {entry.date_recorded} • {entry.time_recorded}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed bg-slate-50 dark:bg-slate-800/80 p-3 rounded-lg border border-slate-200 dark:border-slate-700">
+                    {entry.handover_narrative}
+                  </p>
+
+                  <div className="text-[10px] font-bold text-slate-400 flex justify-between">
+                    <span>Desk Account: {entry.created_by_account || 'CHARGE_OFFICE'}</span>
+                    <span>Division: {entry.division || entry.station}</span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default ChargeOfficeHandover;

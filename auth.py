@@ -8,7 +8,7 @@ import json
 import boto3
 import pytz
 import threading
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
 from jose import jwt, JWTError
 from passlib.context import CryptContext
@@ -27,6 +27,16 @@ from google.genai import types
 from app.core import security
 from app import database, models, schemas
 from app.database import get_logs_db
+from services.charge_office_shifts import (
+    CHARGE_OFFICE_SHIFT_HOURS,
+    apply_charge_office_handover,
+    close_charge_office_session,
+    get_charge_office_context_payload,
+    is_charge_office_user,
+    open_charge_office_session,
+    resolve_station_oc_from_nominal_roll,
+    validate_active_charge_office_session,
+)
 
 router = APIRouter()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
@@ -129,19 +139,33 @@ def log_independent_activity(logs_db: Session, fnum: str, action: str, module: s
         logs_db.rollback()
         print(f"⚠️ Neon Activity Log Failure [{action}]: {str(e)}")
 
+class ChargeOfficeHandoverRequest(BaseModel):
+    use_last_duty_officer: Optional[bool] = None
+    duty_officer_fnum: Optional[str] = None
+    duty_officer_rank: Optional[str] = None
+    duty_officer_name: Optional[str] = None
+    duty_cadence: Optional[str] = "DAILY"
+    use_last_sd_constable: Optional[bool] = None
+    sd_constable_fnum: Optional[str] = None
+    sd_constable_rank: Optional[str] = None
+    sd_constable_name: Optional[str] = None
+    assigned_constable_tags: Optional[Any] = None
+    reason: Optional[str] = "SHIFT_HANDOVER"
+
 # ====================================================================
 # AUTHENTICATION DEPENDENCY (WITH UNIVERSAL MUTATION GUARD)
 # ====================================================================
 def get_current_user(
-    request: Request, 
-    token: Optional[str] = Depends(oauth2_scheme), 
-    db: Session = Depends(database.get_db)
+    request: Request,
+    token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
 ):
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
     )
-    
+
     if token is not None and not isinstance(token, str):
         token = None
 
@@ -161,14 +185,6 @@ def get_current_user(
         if fnum is None:
             raise credentials_exception
     except JWTError:
-        raise credentials_exception
-
-    try:
-        payload = jwt.decode(token, security.SECRET_KEY, algorithms=[security.ALGORITHM])
-        fnum: str = payload.get("sub")
-        if fnum is None:
-            raise credentials_exception
-    except JWTError:
         try:
             unverified_payload = jwt.get_unverified_claims(token)
             expired_fnum = unverified_payload.get("sub")
@@ -178,7 +194,7 @@ def get_current_user(
                     fnum=expired_fnum,
                     action="TIMEOUT",
                     module="SESSION",
-                    details=f"Officer {expired_fnum} session expired due to inactivity or laptop sleep."
+                    details=f"Officer {expired_fnum} session expired due to inactivity or laptop sleep.",
                 )
         except Exception:
             pass
@@ -204,6 +220,17 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access Denied: Account is revoked or pending approval."
         )
+
+    if is_charge_office_user(user):
+        co_jti = payload.get("co_jti")
+        matched = validate_active_charge_office_session(db, user, co_jti)
+        if co_jti and not matched:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Charge Office 12-hour shift window completed or shift handed over. Please sign in to start a shift."
+            )
+        setattr(user, "_charge_office_session", matched)
+        setattr(user, "_charge_office_oc", resolve_station_oc_from_nominal_roll(db, user.station, user.region))
 
     # ================================================================
     # 🟢 THE UNIVERSAL READ-ONLY MUTATION GUARD
@@ -320,6 +347,7 @@ async def login(
 ):
     username = None
     password = None
+    body: Dict[str, Any] = {}
 
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -328,6 +356,7 @@ async def login(
         password = body.get("password")
     else:
         form_data = await request.form()
+        body = dict(form_data)
         username = form_data.get("username") or form_data.get("fnum")
         password = form_data.get("password")
 
@@ -371,6 +400,62 @@ async def login(
             detail="Incorrect Force Number or password"
         )
 
+    if is_charge_office_user(user):
+        co_session = open_charge_office_session(db, user, body)
+        if not co_session.get("allowed"):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=co_session.get("detail", "Maximum concurrent Charge Office sessions reached."),
+            )
+
+        oc_info = co_session["oc_station"]
+        duty_officer = co_session["duty_officer"]
+        sd_constable = co_session["sd_constable"]
+
+        log_independent_activity(
+            logs_db=logs_db,
+            fnum=user.fnum,
+            action="CHARGE_OFFICE_SHIFT_START",
+            module="USER_AUTHENTICATION",
+            details=(
+                f"Charge Office [{user.fnum}] slot {co_session['slot']}/{co_session['max_concurrent_sessions']} "
+                f"started at {user.station} ({user.region}) | 12h shift window | SD Constable: {sd_constable.get('fnum')} "
+                f"{sd_constable.get('rank')} {sd_constable.get('name')} | Duty Officer: {duty_officer.get('fnum')} "
+                f"{duty_officer.get('rank')} {duty_officer.get('name')} | OC Station: {oc_info.get('fnum')} "
+                f"{oc_info.get('rank')} {oc_info.get('name')}."
+            ),
+        )
+
+        access_token = security.create_access_token(
+            data={"sub": user.fnum, "co_jti": co_session["jti"], "account_type": "CHARGE_OFFICE"},
+            expires_delta=timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS),
+        )
+
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "account_type": "CHARGE_OFFICE",
+            "fnum": user.fnum,
+            "rank": user.rank or "PC",
+            "role": user.role or "CHARGE_OFFICE",
+            "name": user.name or "CHARGE OFFICE",
+            "sex": user.sex or "MALE",
+            "ipps": user.ipps or "",
+            "nin": getattr(user, "nin", "") or "",
+            "region": user.region or "KMP HEADQUARTERS",
+            "division": user.division or user.station or "HQ",
+            "station": user.station or "HQ",
+            "position": user.position or "CHARGE OFFICE",
+            "email": user.email or "",
+            "phone": user.phone or "",
+            "permissions": user.permissions or {},
+            "profile_photo_path": getattr(user, "profile_photo_path", "") or "",
+            "policy_accepted": getattr(user, "policy_accepted", True),
+            "charge_office": {
+                k: v for k, v in co_session.items() if k not in {"allowed", "jti"}
+            },
+        }
+
     log_independent_activity(
         logs_db=logs_db,
         fnum=user.fnum,
@@ -403,6 +488,54 @@ async def login(
         "permissions": user.permissions or {},
         "profile_photo_path": getattr(user, 'profile_photo_path', '') or '',
         "policy_accepted": getattr(user, 'policy_accepted', True)
+    }
+
+@router.get("/charge-office/context")
+@router.get("/api/auth/charge-office/context")
+@router.get("/api/v1/auth/charge-office/context")
+def get_charge_office_context(
+    db: Session = Depends(database.get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    if not is_charge_office_user(current_user):
+        raise HTTPException(status_code=403, detail="Charge Office context applies only to station Charge Office accounts.")
+    return get_charge_office_context_payload(db, current_user, getattr(current_user, "_charge_office_session", None))
+
+@router.post("/charge-office/handover")
+@router.post("/api/auth/charge-office/handover")
+@router.post("/api/v1/auth/charge-office/handover")
+def handover_charge_office_shift(
+    payload: ChargeOfficeHandoverRequest,
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    if not is_charge_office_user(current_user):
+        raise HTTPException(status_code=403, detail="Shift handover applies only to station Charge Office accounts.")
+
+    current_sess = getattr(current_user, "_charge_office_session", None)
+    updated = apply_charge_office_handover(db, current_user, current_sess, payload.model_dump())
+    oc_info = updated["oc_station"]
+    duty_officer = updated["duty_officer"]
+    sd_constable = updated["sd_constable"]
+
+    log_independent_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action="CHARGE_OFFICE_SHIFT_HANDOVER",
+        module="USER_AUTHENTICATION",
+        details=(
+            f"Shift handover at {current_user.station} ({payload.reason or 'SHIFT_HANDOVER'}) | "
+            f"SD Constable: {sd_constable.get('fnum')} {sd_constable.get('rank')} {sd_constable.get('name')} | "
+            f"Duty Officer: {duty_officer.get('fnum')} {duty_officer.get('rank')} {duty_officer.get('name')} | "
+            f"OC Station: {oc_info.get('fnum')} {oc_info.get('rank')} {oc_info.get('name')}."
+        ),
+    )
+
+    return {
+        "status": "success",
+        "message": "Charge Office shift handed over cleanly.",
+        **updated,
     }
 
 # ====================================================================
@@ -458,7 +591,7 @@ async def signup(
         func.trim(func.upper(models.Users.fnum)) == clean_fnum
     ]
     if clean_ipps:
-        duplicate_filters.append(func.trim(models.Users.ipps) == clean_ipps)
+        duplicate_filters.append(func.trim(func.upper(models.Users.ipps)) == clean_ipps)
     if clean_nin:
         duplicate_filters.append(func.trim(func.upper(models.Users.nin)) == clean_nin)
 
@@ -1096,9 +1229,20 @@ def log_frontend_session_activity(
 @router.post("/api/auth/log-logout")
 @router.post("/api/v1/auth/log-logout")
 def log_user_logout(
+    request: Request,
+    token: Optional[str] = Depends(oauth2_scheme),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
+    if is_charge_office_user(current_user):
+        co_jti = None
+        if token:
+            try:
+                co_jti = jwt.decode(token, security.SECRET_KEY, algorithms=[security.ALGORITHM]).get("co_jti")
+            except Exception:
+                co_jti = None
+        close_charge_office_session(current_user, co_jti, reason="LOGOUT")
+
     log_independent_activity(
         logs_db=logs_db,
         fnum=current_user.fnum,

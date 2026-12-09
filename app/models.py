@@ -628,6 +628,25 @@ class Impounded_Exhibits(Base):
     entered_by = Column(String, nullable=True)
     created_at = Column(DateTime, default=get_eat_time)
 
+# ==========================================
+# 17. STATION CHARGE OFFICE SHIFT HANDOVERS
+# ==========================================
+class ChargeOfficeShiftHandover(Base):
+    __tablename__ = "charge_office_shift_handovers"
+    __table_args__ = {'extend_existing': True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    sd_ref = Column(String(100), nullable=False, index=True)
+    station = Column(String(120), nullable=False, index=True)
+    region = Column(String(120), nullable=False, index=True)
+    division = Column(String(120), nullable=True)
+    date_recorded = Column(String(30), nullable=False)
+    time_recorded = Column(String(30), nullable=False)
+    shift_label = Column(String(50), nullable=True)  # e.g., DAY / NIGHT
+    handover_narrative = Column(Text, nullable=False)
+    created_by_account = Column(String(80), nullable=True)
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+
 # =====================================================================
 # CROSS-ROUTER COMPATIBILITY ALIASES (COMPREHENSIVE)
 # =====================================================================
@@ -680,3 +699,6 @@ Exhibits = Impounded_Exhibits
 
 CaseStatements = Case_Statements
 case_statements = Case_Statements
+
+ChargeOfficeShiftHandovers = ChargeOfficeShiftHandover
+charge_office_shift_handovers = ChargeOfficeShiftHandover

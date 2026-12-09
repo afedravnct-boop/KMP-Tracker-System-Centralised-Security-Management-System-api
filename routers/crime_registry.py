@@ -89,6 +89,122 @@ class ReferenceUpgradePayload(BaseModel):
 # ====================================================================
 # HELPERS
 # ====================================================================
+# Add near the top of routers/crime_registry.py alongside your existing helpers
+def _is_charge_office_desk_user(user) -> bool:
+    if not user:
+        return False
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    return (
+        role in ["CHARGE_OFFICE", "STATION_CHARGE_OFFICE", "CO_DESK"]
+        or "CHARGE OFFICE" in pos
+        or fnum.startswith("CO-")
+    )
+
+
+def compute_next_station_reference(
+    db: Session,
+    station: str,
+    ref_type: str,
+    date_iso: Optional[str] = None,
+) -> str:
+    """
+    Computes the next sequential reference for a station by inspecting both
+    Crime_Reports and ChargeOfficeShiftHandover (for SD Ref:) so Charge Office
+    entries and Crime Registry entries share one unbroken daily sequence.
+    """
+    CrimeModel = get_model_safe("Crime_Reports", "CrimeReports", "crime_reports", "Reports", "reports")
+    HandoverModel = get_model_safe("ChargeOfficeShiftHandover", "ChargeOfficeShiftHandovers")
+
+    clean_stn = (station or "").strip().upper()
+    base_stn = re.sub(r"(\s+HEADQUARTERS|\s+HQ)$", "", clean_stn)
+    stn_variants = {clean_stn, base_stn, f"{base_stn} HEADQUARTERS"} if base_stn else {clean_stn}
+
+    clean_prefix = (ref_type or "SD Ref:").strip()
+    prefix_upper = clean_prefix.upper()
+
+    # Parse YYYY-MM-DD (or DD/MM/YYYY) into DD/MM/YYYY and YYYY
+    now_eat = datetime.now(EAT_TZ)
+    day_str, month_str, year_str = now_eat.strftime("%d"), now_eat.strftime("%m"), now_eat.strftime("%Y")
+    if date_iso:
+        raw_d = str(date_iso).strip()
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", raw_d):
+            year_str, month_str, day_str = raw_d.split("-")
+        elif re.match(r"^\d{2}/\d{2}/\d{4}$", raw_d):
+            day_str, month_str, year_str = raw_d.split("/")
+
+    dd_mm_yyyy = f"{day_str}/{month_str}/{year_str}"
+    max_serial = 0
+    pad_width = 2
+
+    if prefix_upper == "SD REF:":
+        # 1. Check Charge Office Shift Handover ledger for the same station & DD/MM/YYYY
+        if HandoverModel:
+            co_rows = (
+                db.query(HandoverModel.sd_ref)
+                .filter(
+                    func.upper(HandoverModel.station).in_(list(stn_variants)),
+                    HandoverModel.date_recorded == dd_mm_yyyy,
+                )
+                .all()
+            )
+            for (ref_val,) in co_rows:
+                txt = str(ref_val or "").strip().upper()
+                txt = re.sub(r"^SD\s*REF\s*:\s*", "", txt)
+                m = re.match(rf"^(\d{{1,4}})/{re.escape(dd_mm_yyyy)}$", txt)
+                if m:
+                    num = int(m.group(1))
+                    if num > max_serial:
+                        max_serial = num
+                    pad_width = max(pad_width, len(m.group(1)))
+
+        # 2. Check Crime Registry for the same station & DD/MM/YYYY
+        if CrimeModel and hasattr(CrimeModel, "sd_ref"):
+            cr_rows = (
+                db.query(CrimeModel.sd_ref)
+                .filter(
+                    func.upper(CrimeModel.station).in_(list(stn_variants)),
+                    func.upper(CrimeModel.sd_ref).like(f"%/{dd_mm_yyyy}"),
+                )
+                .all()
+            )
+            for (ref_val,) in cr_rows:
+                txt = str(ref_val or "").strip().upper()
+                txt = re.sub(r"^SD\s*REF\s*:\s*", "", txt)
+                m = re.match(rf"^(\d{{1,4}})/{re.escape(dd_mm_yyyy)}$", txt)
+                if m:
+                    num = int(m.group(1))
+                    if num > max_serial:
+                        max_serial = num
+                    pad_width = max(pad_width, len(m.group(1)))
+
+        next_num = str(max_serial + 1).zfill(pad_width)
+        return f"SD Ref: {next_num}/{dd_mm_yyyy}"
+
+    # Prefix-specific yearly sequences: CRB:, CRR:, DEF:, GEF:, TAR:, CID:
+    if CrimeModel and hasattr(CrimeModel, "sd_ref"):
+        cr_rows = (
+            db.query(CrimeModel.sd_ref)
+            .filter(
+                func.upper(CrimeModel.station).in_(list(stn_variants)),
+                func.upper(CrimeModel.sd_ref).like(f"{prefix_upper}%/{year_str}"),
+            )
+            .all()
+        )
+        for (ref_val,) in cr_rows:
+            txt = str(ref_val or "").strip().upper()
+            stripped = re.sub(rf"^{re.escape(prefix_upper)}\s*", "", txt)
+            m = re.match(rf"^(\d{{1,4}})/{re.escape(year_str)}$", stripped)
+            if m:
+                num = int(m.group(1))
+                if num > max_serial:
+                    max_serial = num
+                pad_width = max(pad_width, len(m.group(1)))
+
+    next_num = str(max_serial + 1).zfill(pad_width)
+    return f"{clean_prefix} {next_num}/{year_str}"
+
 def strip_html_tags(text_str: str) -> str:
     if not text_str:
         return ""
@@ -876,6 +992,30 @@ def upload_investigation_file(
 # ====================================================================
 # 3. CREATE CRIME REPORT
 # ====================================================================
+@router.get("/reports/next-reference")
+def preview_next_reference(
+    station: Optional[str] = Query(default=None),
+    ref_type: str = Query(default="SD Ref:"),
+    date: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    target_station = (station or current_user.station or "HQ").strip().upper()
+    next_full_ref = compute_next_station_reference(
+        db=db,
+        station=target_station,
+        ref_type=ref_type,
+        date_iso=date,
+    )
+    clean_prefix = (ref_type or "SD Ref:").strip()
+    number_only = re.sub(rf"^{re.escape(clean_prefix)}\s*", "", next_full_ref, flags=re.IGNORECASE).strip()
+    return {
+        "full_ref": next_full_ref,
+        "ref_type": clean_prefix,
+        "ref_number": number_only,
+        "station": target_station,
+    }
+
 @router.post("/reports")
 def create_report(
     data: dict,
@@ -941,6 +1081,27 @@ def create_report(
             if not can_override_station:
                 data["region"] = current_user.region
                 data["station"] = current_user.station
+
+        ref_mode = str(data.pop("ref_mode", "AUTO") or "AUTO").strip().upper()
+        req_ref_type = str(data.pop("ref_type", "SD Ref:") or "SD Ref:").strip()
+
+        # Charge Office desk users are locked to AUTO sequential numbering
+        if _is_charge_office_desk_user(current_user):
+            ref_mode = "AUTO"
+
+        if ref_mode == "AUTO":
+            # Infer prefix from sd_ref if ref_type wasn't explicitly passed
+            raw_incoming = str(data.get("sd_ref") or "").strip()
+            for pfx in ["SD Ref:", "CRB:", "CRR:", "DEF:", "GEF:", "TAR:", "CID:"]:
+                if raw_incoming.upper().startswith(pfx.upper()):
+                    req_ref_type = pfx
+                    break
+            data["sd_ref"] = compute_next_station_reference(
+                db=db,
+                station=data.get("station", current_user.station),
+                ref_type=req_ref_type,
+                date_iso=data.get("date"),
+            )
 
         if not data.get("category") or str(data.get("category")).strip() == "":
             raise HTTPException(status_code=400, detail="Category selection is mandatory.")
@@ -1079,7 +1240,12 @@ def create_report(
             changes_summary=f"New crime report registered with {len(suspects_data)} suspects and {len(exhibits_data)} exhibits. SD Ref: [{data.get('sd_ref', 'N/A')}]."
         )
 
-        return {"status": "success", "id": assigned_id, "sn": assigned_id}
+        return {
+            "status": "success",
+            "id": assigned_id,
+            "sn": assigned_id,
+            "sd_ref": getattr(new_record, "sd_ref", data.get("sd_ref")),
+        }
     except HTTPException as he:
         db.rollback()
         logs_db.rollback()
