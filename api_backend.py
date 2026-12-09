@@ -81,7 +81,8 @@ from routers import (
     exhibits,
     hr_router,
     consolidated_ledger,
-    admin_users
+    admin_users,
+    charge_office_handover
 )
 
 # ==========================================
@@ -105,6 +106,7 @@ app.include_router(exhibits.router)
 app.include_router(hr_router.router)
 app.include_router(consolidated_ledger.router)
 app.include_router(admin_users.router)
+app.include_router(charge_office_handover.router)
 
 # ==========================================
 # GLOBAL EXCEPTION HANDLER
@@ -389,6 +391,7 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173", 
         "http://127.0.0.1:5173",
+        "https://kmp-tracker-system-csdms.vercel.app",
         "https://kmp-tracker-system-centralised-secu.vercel.app",
         "https://kmp-tracker-system-centralised-security-management-adj4h23x4.vercel.app",
         "https://kmp-tracker-system-centralised-security-management-od0odfzxy.vercel.app",
