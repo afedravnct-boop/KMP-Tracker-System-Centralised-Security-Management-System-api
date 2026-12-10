@@ -37,7 +37,8 @@ import LockupMatrixLedger from './LockupMatrixLedger';
 import ErrorBoundary from './ErrorBoundary';
 import LoginScreen from './Login';
 import ChargeOfficeHandover from './ChargeOfficeHandover';
-import { isStationEquivalent, checkClearance, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
+import { isStationEquivalent, checkClearance, isChargeOfficeAccount, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
+
 
 // ====================================================================
 // 1. CONSTANTS & CONFIGURATION
@@ -1367,7 +1368,7 @@ const DashboardLayout = ({
           return;
         }
 
-        if (hb.ok) {
+                if (hb.ok) {
           const hbData = await hb.json();
           if (hbData.new_token && currentUser?.fnum) {
             setAuthSession(hbData.new_token, currentUser.fnum);
@@ -1456,7 +1457,6 @@ const DashboardLayout = ({
     } : null,
     checkClearance(currentUser, 'acc_crime', true) ? { name: 'Crime/Incident Registry', id: 'reports', icon: <LayoutDashboard size={20} /> } : null,
     
-    // 🟢 Ensure the comma is present here right after the closing brace
     checkClearance(currentUser, 'acc_lockup', true) ? { 
       name: 'Daily Lock-up Matrix', 
       id: 'lockup-matrix', 
@@ -1482,7 +1482,7 @@ const DashboardLayout = ({
     } : null
   ].filter(Boolean);
 
-const handleExportLogs = async () => {
+  const handleExportLogs = async () => {
     try {
       const response = await authFetch('/api/v1/audit-logs/export', {
         method: 'GET'
@@ -1515,6 +1515,8 @@ const handleExportLogs = async () => {
       alert(`Failed to export Audit Logs: ${error.message}`);
     }
   };
+
+  const canOpenProfile = checkClearance(currentUser, 'acc_profile', true);
 
   return (
     <>
@@ -1660,7 +1662,10 @@ const handleExportLogs = async () => {
           </div>
 
           <div className={`p-4 border-t border-slate-700 bg-slate-950 shrink-0 flex flex-col transition-all ${sidebarOpen ? '' : 'items-center'}`}>
-            <div className={`flex items-center cursor-pointer hover:bg-slate-800 rounded transition-colors ${sidebarOpen ? 'mb-4 px-2 p-2' : 'justify-center p-2 mb-3'}`} onClick={() => setCurrentPage('profile')}>
+            <div
+              className={`flex items-center rounded transition-colors ${canOpenProfile ? 'cursor-pointer hover:bg-slate-800' : 'cursor-default'} ${sidebarOpen ? 'mb-4 px-2 p-2' : 'justify-center p-2 mb-3'}`}
+              onClick={() => { if (canOpenProfile) setCurrentPage('profile'); }}
+            >
                <div className="w-8 h-8 bg-blue-600 rounded-full flex items-center justify-center text-white font-bold text-sm shadow overflow-hidden shrink-0">
                  {currentUser?.profile_photo_path ? (
                    <img src={currentUser.profile_photo_path} alt="" className="w-full h-full object-cover" onError={(e) => { e.target.style.display='none'; }} />
@@ -1916,6 +1921,22 @@ const App = () => {
     return perms.global_observer === true && perms.global_open !== true && role !== 'SUPER_ADMIN';
   }, [currentUser]);
 
+  // 🟢 HARD ROUTE GUARD FOR CHARGE OFFICE DESK ACCOUNTS
+  useEffect(() => {
+    if (!currentUser || !isChargeOfficeAccount(currentUser)) return;
+    const allowedMap = {
+      home: checkClearance(currentUser, 'acc_home', false),
+      Admin_Communication: checkClearance(currentUser, 'acc_comms', false),
+      reports: checkClearance(currentUser, 'acc_crime', false),
+      'lockup-matrix': checkClearance(currentUser, 'acc_lockup', false),
+      exhibits: checkClearance(currentUser, 'acc_exhibits', false),
+      charge_office_handover: canAccessChargeOfficeHandover(currentUser),
+    };
+    if (!allowedMap[currentPage]) {
+      setCurrentPage('home');
+    }
+  }, [currentUser, currentPage]);
+
   // 🟢 UNIVERSAL READ-ONLY GLOBAL OBSERVER LOCK (DOM + Event Level)
   useEffect(() => {
     if (!isReadOnlyObserver) {
@@ -2120,7 +2141,6 @@ const App = () => {
 
   useEffect(() => {
     // 🟢 SYSTEM-WIDE MOBILE VIEWPORT & LANDSCAPE FIX
-    // Dynamically forces all mobile devices to allow landscape scaling
     let viewportMeta = document.querySelector('meta[name="viewport"]');
     if (!viewportMeta) {
       viewportMeta = document.createElement('meta');
@@ -2177,15 +2197,16 @@ const App = () => {
 
       fetchInFlightRef.current = true;
       try {
+        const isCO = isChargeOfficeAccount(currentUser);
         const [resUsers, resStats, resStories, resEst, resNom, resArc, resCommsPing, resDocs] = await Promise.all([
           authFetch('/api/v1/users', { signal: controller.signal }).catch(() => null),
-          authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null),
-          authFetch('/api/v1/stories', { signal: controller.signal }).catch(() => null),
-          authFetch('/api/v1/establishments', { signal: controller.signal }).catch(() => null),
-          authFetch('/api/v1/nominal-roll', { signal: controller.signal }).catch(() => null),
-          authFetch('/api/v1/nominal-roll-archive', { signal: controller.signal }).catch(() => null),
+          isCO ? Promise.resolve(null) : authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null),
+          isCO ? Promise.resolve(null) : authFetch('/api/v1/stories', { signal: controller.signal }).catch(() => null),
+          isCO ? Promise.resolve(null) : authFetch('/api/v1/establishments', { signal: controller.signal }).catch(() => null),
+          isCO ? Promise.resolve(null) : authFetch('/api/v1/nominal-roll', { signal: controller.signal }).catch(() => null),
+          isCO ? Promise.resolve(null) : authFetch('/api/v1/nominal-roll-archive', { signal: controller.signal }).catch(() => null),
           authFetch('/api/v1/communications/ping-unread', { signal: controller.signal }).catch(() => null),
-          authFetch('/api/v1/general-documents', { signal: controller.signal }).catch(() => null)
+          isCO ? Promise.resolve(null) : authFetch('/api/v1/general-documents', { signal: controller.signal }).catch(() => null)
         ]);
 
         const allResponses = [resUsers, resStats, resStories, resEst, resNom, resArc, resCommsPing, resDocs];
@@ -2247,7 +2268,6 @@ const App = () => {
               const resolvedRole = isSuperAdmin ? 'SUPER_ADMIN' : (me.role || prev.role);
 
               // 🟢 SYNC HR TRANSFERS AND ELEVATIONS SEAMLESSLY
-              // This guarantees the UI actively mirrors their latest database Nominal Roll station/region/title
               const resolvedPosition = me.position || prev.position;
               const resolvedRegion = me.region || prev.region;
               const resolvedStation = me.station || prev.station;
@@ -2347,7 +2367,6 @@ const App = () => {
   };
 
   const handleMasterExport = async (scope, value) => {
-    // 🟢 Points directly to the full multi-sheet encrypted master download endpoint
     let url = `/api/v1/export-master`;
     if (scope && value && scope !== 'all') {
       url = `/api/v1/reports/export?timeframe=all&scope=${scope}&value=${encodeURIComponent(value)}`;
@@ -2403,7 +2422,7 @@ const App = () => {
             <CrimeIncidentRegistry 
               currentUser={currentUser} 
               canViewGlobal={canViewGlobal}
-              isReadOnlyObserver={isReadOnlyObserver} // 🟢 Enforces read-only lock
+              isReadOnlyObserver={isReadOnlyObserver}
             />
           </ErrorBoundary>
         ) : (
@@ -2426,7 +2445,7 @@ const App = () => {
               canViewGlobal={canViewGlobal} 
               stats={stats} 
               setStats={setStats}
-              isReadOnlyObserver={isReadOnlyObserver} // 🟢 Enforces read-only lock
+              isReadOnlyObserver={isReadOnlyObserver}
             />
           </ErrorBoundary>
         ) : (
@@ -2441,7 +2460,7 @@ const App = () => {
           />
         );
 
-      case 'success': // 🟢 Matches id: 'success' in navItems and home dashboard card
+      case 'success':
       case 'stories':  
         return checkClearance(currentUser, 'acc_stories', true) ? (
           <ErrorBoundary>
@@ -2473,7 +2492,7 @@ const App = () => {
               canViewGlobal={canViewGlobal} 
               establishments={establishments} 
               setEstablishments={setEstablishments}
-              isReadOnlyObserver={isReadOnlyObserver} // 🟢 Enforces read-only lock
+              isReadOnlyObserver={isReadOnlyObserver}
             />
           </ErrorBoundary>
         ) : (
@@ -2520,7 +2539,7 @@ const App = () => {
               setNominal_Rolls={setNominal_Rolls} 
               Nominal_Roll_archives={Nominal_Roll_archives} 
               setNominal_Roll_archives={setNominal_Roll_archives} 
-              isReadOnlyObserver={isReadOnlyObserver} // 🟢 Enforces read-only lock
+              isReadOnlyObserver={isReadOnlyObserver}
             />
           </ErrorBoundary>
         ) : (
@@ -2542,8 +2561,8 @@ const App = () => {
               currentUser={currentUser} 
               generalDocs={generalDocs}
               setGeneralDocs={setGeneralDocs}
-              isReadOnlyObserver={isReadOnlyObserver} // 🟢 Enforces read-only lock
-              setCurrentPage={handlePageChange} // 🟢 ADD THIS LINE TO FIX THE BACK BUTTON
+              isReadOnlyObserver={isReadOnlyObserver}
+              setCurrentPage={handlePageChange}
             />
           </ErrorBoundary>
         ) : (
@@ -2597,7 +2616,7 @@ const App = () => {
               currentUser={currentUser} 
               canViewGlobal={canViewGlobal}
               canViewGlobalActive={canViewGlobal}
-              setCurrentPage={handlePageChange} // 🟢 Passes the dashboard navigation handler correctly
+              setCurrentPage={handlePageChange}
             />
           </ErrorBoundary>
         ) : (
@@ -2741,7 +2760,6 @@ const App = () => {
       }
       const result = await response.json(); 
       
-      // Store the new aggregated data structure
       setConsolidatedData(result.data || {});
       setIsViewingConsolidated(true);
     } catch (err) { 
@@ -2839,14 +2857,13 @@ const App = () => {
     }
   };
 
-
   return (
     <>
       <DashboardLayout 
         currentUser={currentUser} 
         currentPage={currentPage} 
         setCurrentPage={handlePageChange} 
-        onLogout={handleSecureLogout} // 🟢 Points to the async function that logs out and records to Neon
+        onLogout={handleSecureLogout}
         onUpdateUserRole={handleUpdateUserRole} 
         onRevokeUser={handleRevokeUser} 
         users={users} 
