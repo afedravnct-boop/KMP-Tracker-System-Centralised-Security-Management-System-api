@@ -1,6 +1,5 @@
 # auth.py
 import os
-import re
 import io
 import re
 import traceback
@@ -91,15 +90,15 @@ def validate_and_normalize_nin(nin_str: Optional[str]) -> Optional[str]:
     """Validates that NIN starts with CM or CF and consists of exactly 14 characters."""
     if not nin_str or str(nin_str).strip().lower() in ['nan', 'none', 'null', '', 'n/a']:
         return None
-    
+
     clean_nin = str(nin_str).strip().upper()
-    
+
     if len(clean_nin) != 14:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid NIN: Must be exactly 14 characters long. You entered {len(clean_nin)} characters."
         )
-        
+
     if not re.match(r"^C[MF][A-Z0-9]{12}$", clean_nin):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -111,9 +110,9 @@ def validate_and_normalize_phone(phone_str: Optional[str]) -> Optional[str]:
     """Validates that the phone number contains exactly 10 digits."""
     if not phone_str or str(phone_str).strip().lower() in ['nan', 'none', 'null', '', 'n/a']:
         return None
-        
+
     clean_phone = re.sub(r'\D', '', str(phone_str))
-    
+
     if len(clean_phone) != 10:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -203,7 +202,7 @@ def get_current_user(
 
     clean_fnum = normalize_fnum(fnum)
     alt_fnum = clean_fnum.replace("/", "")
-    
+
     user = db.query(models.Users).filter(
         or_(
             func.trim(func.upper(models.Users.fnum)) == clean_fnum,
@@ -211,11 +210,14 @@ def get_current_user(
         )
     ).first()
 
+    if user is None and _is_charge_office_login_id(clean_fnum):
+        user = _find_charge_office_user(db, clean_fnum)
+
     if user is None:
         raise credentials_exception
-        
+
     user_role = str(user.role).strip().upper()
-    
+
     if user_role == "REVOKED" or not user.is_approved:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -237,29 +239,31 @@ def get_current_user(
     # 🟢 THE UNIVERSAL READ-ONLY MUTATION GUARD
     # ================================================================
     if request.method in ["POST", "PUT", "PATCH", "DELETE"]:
-        
+
         safe_paths = [
-            "/heartbeat",           
-            "/acknowledge",         
-            "/diagnose-glitch",     
-            "/login",               
+            "/heartbeat",
+            "/acknowledge",
+            "/diagnose-glitch",
+            "/login",
             "/toggle-my-delegation",
             "/log-session",
             "/activity-logs"
         ]
-        
+
         if not any(safe_path in request.url.path for safe_path in safe_paths):
             perms = user.permissions or {}
             if isinstance(perms, str):
-                try: perms = json.loads(perms)
-                except Exception: perms = {}
-                
+                try:
+                    perms = json.loads(perms)
+                except Exception:
+                    perms = {}
+
             is_readonly = (
-                perms.get("global_observer") is True and 
-                perms.get("global_open") is not True and 
+                perms.get("global_observer") is True and
+                perms.get("global_open") is not True and
                 user_role != "SUPER_ADMIN"
             )
-            
+
             if is_readonly:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -272,14 +276,14 @@ def get_current_user(
             return False
         role = str(u.role or "").strip().upper()
         pos = str(u.position or "").strip().upper()
-        
+
         if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
             return True
-        
+
         exempt_positions = [
-            "KMP COMMANDER", 
-            "DEPUTY KMP COMMANDER", 
-            "KMP ADMIN", 
+            "KMP COMMANDER",
+            "DEPUTY KMP COMMANDER",
+            "KMP ADMIN",
             "KMP ADMIN OFFICER",
             "PRINCIPAL SUPER ADMIN"
         ]
@@ -316,7 +320,7 @@ def require_admin(current_user: models.Users = Depends(get_current_user)):
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
     if "ADMIN" not in user_role and "RPC" not in user_role:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, 
+            status_code=status.HTTP_403_FORBIDDEN,
             detail="Clearance Denied: Administrator clearance required."
         )
     return current_user
@@ -324,32 +328,167 @@ def require_admin(current_user: models.Users = Depends(get_current_user)):
 def require_export_privilege(current_user: models.Users = Depends(get_current_user)):
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
     perms = current_user.permissions or {}
-    
+
     if (
-        user_role not in ["ADMIN", "SUPER_ADMIN", "RPC"] 
+        user_role not in ["ADMIN", "SUPER_ADMIN", "RPC"]
         and not perms.get("export_data", False)
     ):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, 
+            status_code=status.HTTP_403_FORBIDDEN,
             detail="Clearance Denied: Forensic Data Export privileges required."
         )
     return current_user
 
 # ====================================================================
-# 1. LOGIN ENDPOINT
+# 1. LOGIN ENDPOINTS (STANDARD OFFICERS + DEDICATED CHARGE OFFICE PATH)
 # ====================================================================
-@router.post("/login")
-@router.post("/api/auth/login")
-@router.post("/api/v1/auth/login")
-async def login(
-    request: Request,
-    db: Session = Depends(database.get_db),
-    logs_db: Session = Depends(get_logs_db)
-):
-    username = None
-    password = None
-    body: Dict[str, Any] = {}
+def _is_charge_office_login_id(raw_username: str) -> bool:
+    return bool(re.match(r"^CO[\s_\-]", str(raw_username or "").strip().upper()))
 
+
+def _find_charge_office_user(db: Session, raw_username: str) -> Optional[models.Users]:
+    clean_input = str(raw_username or "").strip().upper()
+    if not clean_input:
+        return None
+
+    normalized_prefix = re.sub(r"^CO[\s_\-]+", "CO-", clean_input)
+    co_hyphen = re.sub(r"[\s_]+", "-", normalized_prefix)
+    co_space = re.sub(r"[\-_]+", " ", normalized_prefix).replace("CO ", "CO-", 1)
+    co_compact = re.sub(r"[\s_\-]+", "", co_hyphen)
+    station_compact = re.sub(r"^CO", "", co_compact)
+
+    db_fnum_compact = func.replace(
+        func.replace(
+            func.replace(func.trim(func.upper(models.Users.fnum)), " ", ""),
+            "-",
+            "",
+        ),
+        "_",
+        "",
+    )
+
+    user = db.query(models.Users).filter(
+        or_(
+            func.trim(func.upper(models.Users.fnum)) == clean_input,
+            func.trim(func.upper(models.Users.fnum)) == co_hyphen,
+            func.trim(func.upper(models.Users.fnum)) == co_space,
+            db_fnum_compact == co_compact,
+        )
+    ).first()
+
+    if user:
+        return user
+
+    # Fallback: match Charge Office desk account by station name if formatted as CO-<STATION>
+    if station_compact:
+        candidates = db.query(models.Users).filter(
+            or_(
+                func.upper(func.trim(models.Users.fnum)).like("CO%"),
+                func.upper(func.trim(models.Users.role)).in_(["CHARGE_OFFICE", "STATION_CHARGE_OFFICE", "CO_DESK"]),
+            )
+        ).all()
+        for candidate in candidates:
+            if not is_charge_office_user(candidate):
+                continue
+            cand_fnum = re.sub(r"[\s_\-]+", "", str(candidate.fnum or "").strip().upper())
+            cand_stn = re.sub(r"[\s_\-]+", "", str(candidate.station or "").strip().upper())
+            if cand_fnum == co_compact or cand_stn == station_compact:
+                return candidate
+
+    return None
+
+
+def _authenticate_charge_office_desk(
+    db: Session,
+    logs_db: Session,
+    username: str,
+    password: str,
+    body: Dict[str, Any],
+):
+    user = _find_charge_office_user(db, username)
+
+    if not user or not is_charge_office_user(user):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect Charge Office Desk ID or Security Key",
+        )
+
+    if str(user.role).strip().upper() == "REVOKED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ACCESS DENIED: This Charge Office desk account has been revoked by Command.",
+        )
+
+    if not user.is_approved:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Charge Office desk account is pending Command approval.",
+        )
+
+    if not security.verify_password(password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect Charge Office Desk ID or Security Key",
+        )
+
+    co_session = open_charge_office_session(db, user, body)
+    if not co_session.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=co_session.get("detail", "Maximum concurrent Charge Office sessions reached."),
+        )
+
+    oc_info = co_session["oc_station"]
+    duty_officer = co_session["duty_officer"]
+    sd_constable = co_session["sd_constable"]
+
+    log_independent_activity(
+        logs_db=logs_db,
+        fnum=user.fnum,
+        action="CHARGE_OFFICE_SHIFT_START",
+        module="USER_AUTHENTICATION",
+        details=(
+            f"Charge Office [{user.fnum}] slot {co_session['slot']}/{co_session['max_concurrent_sessions']} "
+            f"started at {user.station} ({user.region}) | 12h shift window | SD Constable: {sd_constable.get('fnum')} "
+            f"{sd_constable.get('rank')} {sd_constable.get('name')} | Duty Officer: {duty_officer.get('fnum')} "
+            f"{duty_officer.get('rank')} {duty_officer.get('name')} | OC Station: {oc_info.get('fnum')} "
+            f"{oc_info.get('rank')} {oc_info.get('name')}."
+        ),
+    )
+
+    access_token = security.create_access_token(
+        data={"sub": user.fnum, "co_jti": co_session["jti"], "account_type": "CHARGE_OFFICE"},
+        expires_delta=timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS),
+    )
+
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "account_type": "CHARGE_OFFICE",
+        "fnum": user.fnum,
+        "rank": user.rank or "PC",
+        "role": user.role or "CHARGE_OFFICE",
+        "name": user.name or "CHARGE OFFICE",
+        "sex": user.sex or "MALE",
+        "ipps": user.ipps or "",
+        "nin": getattr(user, "nin", "") or "",
+        "region": user.region or "KMP HEADQUARTERS",
+        "division": user.division or user.station or "HQ",
+        "station": user.station or "HQ",
+        "position": user.position or "CHARGE OFFICE",
+        "email": user.email or "",
+        "phone": user.phone or "",
+        "permissions": user.permissions or {},
+        "profile_photo_path": getattr(user, "profile_photo_path", "") or "",
+        "policy_accepted": getattr(user, "policy_accepted", True),
+        "charge_office": {
+            k: v for k, v in co_session.items() if k not in {"allowed", "jti"}
+        },
+    }
+
+
+async def _parse_login_request(request: Request):
+    body: Dict[str, Any] = {}
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
         body = await request.json()
@@ -360,6 +499,35 @@ async def login(
         body = dict(form_data)
         username = form_data.get("username") or form_data.get("fnum")
         password = form_data.get("password")
+    return username, password, body
+
+
+@router.post("/charge-office/login")
+@router.post("/api/auth/charge-office/login")
+@router.post("/api/v1/auth/charge-office/login")
+async def charge_office_login(
+    request: Request,
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
+):
+    username, password, body = await _parse_login_request(request)
+    if not username or not password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Charge Office Desk ID and Security Key are required.",
+        )
+    return _authenticate_charge_office_desk(db, logs_db, username, password, body)
+
+
+@router.post("/login")
+@router.post("/api/auth/login")
+@router.post("/api/v1/auth/login")
+async def login(
+    request: Request,
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db)
+):
+    username, password, body = await _parse_login_request(request)
 
     if not username or not password:
         raise HTTPException(
@@ -367,27 +535,28 @@ async def login(
             detail="Force Number and Password are required."
         )
 
+    # Delegate special CO- station desk usernames directly to the Charge Office auth path
+    if _is_charge_office_login_id(username):
+        return _authenticate_charge_office_desk(db, logs_db, username, password, body)
+
     clean_username = normalize_fnum(username)
     alt_username = clean_username.replace("/", "")
-
-    # Selective normalization for Charge Office desk accounts only
-    co_normalized = re.sub(r"[\s_]+", "-", clean_username) if clean_username.startswith("CO-") else clean_username
 
     user = db.query(models.Users).filter(
         or_(
             func.trim(func.upper(models.Users.fnum)) == clean_username,
             func.trim(func.upper(models.Users.fnum)) == alt_username,
-            func.trim(func.upper(models.Users.fnum)) == co_normalized,
         )
     ).first()
-
-
 
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect Force Number or password"
         )
+
+    if is_charge_office_user(user):
+        return _authenticate_charge_office_desk(db, logs_db, username, password, body)
 
     if str(user.role).strip().upper() == "REVOKED":
         raise HTTPException(
@@ -406,62 +575,6 @@ async def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect Force Number or password"
         )
-
-    if is_charge_office_user(user):
-        co_session = open_charge_office_session(db, user, body)
-        if not co_session.get("allowed"):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=co_session.get("detail", "Maximum concurrent Charge Office sessions reached."),
-            )
-
-        oc_info = co_session["oc_station"]
-        duty_officer = co_session["duty_officer"]
-        sd_constable = co_session["sd_constable"]
-
-        log_independent_activity(
-            logs_db=logs_db,
-            fnum=user.fnum,
-            action="CHARGE_OFFICE_SHIFT_START",
-            module="USER_AUTHENTICATION",
-            details=(
-                f"Charge Office [{user.fnum}] slot {co_session['slot']}/{co_session['max_concurrent_sessions']} "
-                f"started at {user.station} ({user.region}) | 12h shift window | SD Constable: {sd_constable.get('fnum')} "
-                f"{sd_constable.get('rank')} {sd_constable.get('name')} | Duty Officer: {duty_officer.get('fnum')} "
-                f"{duty_officer.get('rank')} {duty_officer.get('name')} | OC Station: {oc_info.get('fnum')} "
-                f"{oc_info.get('rank')} {oc_info.get('name')}."
-            ),
-        )
-
-        access_token = security.create_access_token(
-            data={"sub": user.fnum, "co_jti": co_session["jti"], "account_type": "CHARGE_OFFICE"},
-            expires_delta=timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS),
-        )
-
-        return {
-            "access_token": access_token,
-            "token_type": "bearer",
-            "account_type": "CHARGE_OFFICE",
-            "fnum": user.fnum,
-            "rank": user.rank or "PC",
-            "role": user.role or "CHARGE_OFFICE",
-            "name": user.name or "CHARGE OFFICE",
-            "sex": user.sex or "MALE",
-            "ipps": user.ipps or "",
-            "nin": getattr(user, "nin", "") or "",
-            "region": user.region or "KMP HEADQUARTERS",
-            "division": user.division or user.station or "HQ",
-            "station": user.station or "HQ",
-            "position": user.position or "CHARGE OFFICE",
-            "email": user.email or "",
-            "phone": user.phone or "",
-            "permissions": user.permissions or {},
-            "profile_photo_path": getattr(user, "profile_photo_path", "") or "",
-            "policy_accepted": getattr(user, "policy_accepted", True),
-            "charge_office": {
-                k: v for k, v in co_session.items() if k not in {"allowed", "jti"}
-            },
-        }
 
     log_independent_activity(
         logs_db=logs_db,
@@ -628,7 +741,7 @@ async def signup(
     hashed_password = security.get_password_hash(password)
 
     new_user = models.Users(
-        fnum=clean_fnum, 
+        fnum=clean_fnum,
         ipps=clean_ipps,
         nin=clean_nin,
         name=str(name).strip().upper(),
@@ -701,9 +814,9 @@ async def signup(
                     asyncio.run(send_auth_notification(emails, sub, body))
                 except Exception as e:
                     print(f"❌ Threaded signup email failed: {e}")
-                    
+
             threading.Thread(
-                target=send_signup_email_thread, 
+                target=send_signup_email_thread,
                 args=(list(set(approver_emails)), subject, html_body),
                 daemon=True
             ).start()
@@ -773,9 +886,9 @@ def approve_user_account(
                 asyncio.run(send_auth_notification([email], sub, body))
             except Exception as e:
                 print(f"❌ Threaded approval email failed: {e}")
-                
+
         threading.Thread(
-            target=send_approval_email_thread, 
+            target=send_approval_email_thread,
             args=(target_user.email, subject, html_body),
             daemon=True
         ).start()
@@ -839,9 +952,13 @@ async def request_password_reset(
     logs_db: Session = Depends(get_logs_db)
 ):
     clean_fnum = normalize_fnum(fnum)
-    user = db.query(models.Users).filter(
-        func.trim(func.upper(models.Users.fnum)) == clean_fnum
-    ).first()
+    user = (
+        _find_charge_office_user(db, clean_fnum)
+        if _is_charge_office_login_id(clean_fnum)
+        else db.query(models.Users).filter(
+            func.trim(func.upper(models.Users.fnum)) == clean_fnum
+        ).first()
+    )
 
     if not user:
         raise HTTPException(
@@ -849,16 +966,17 @@ async def request_password_reset(
             detail=f"Officer with Force/File number '{clean_fnum}' is not registered."
         )
 
+    resolved_fnum = normalize_fnum(user.fnum)
     ResetModel = getattr(models, 'Password_Reset_Requests', getattr(models, 'PasswordResetRequests', None))
     if ResetModel:
         existing_req = db.query(ResetModel).filter(
-            func.trim(func.upper(ResetModel.fnum)) == clean_fnum,
+            func.trim(func.upper(ResetModel.fnum)) == resolved_fnum,
             ResetModel.status == "PENDING"
         ).first()
 
         if not existing_req:
             new_req = ResetModel(
-                fnum=clean_fnum,
+                fnum=resolved_fnum,
                 name=user.name,
                 rank=user.rank,
                 station=user.station,
@@ -870,7 +988,7 @@ async def request_password_reset(
 
             log_independent_activity(
                 logs_db=logs_db,
-                fnum=clean_fnum,
+                fnum=resolved_fnum,
                 action="PASSWORD_RESET_REQUEST",
                 module="PASSWORD_RESETS",
                 details="Password recovery requested."
@@ -894,15 +1012,15 @@ def change_password(
 
     if data.old_password == data.new_password:
         raise HTTPException(
-            status_code=400, 
+            status_code=400,
             detail="Security Error: Your new password cannot be the same as your current password. Please choose a unique key."
         )
 
     current_user.hashed_password = security.get_password_hash(data.new_password)
-    
+
     try:
         db.commit()
-        
+
         log_independent_activity(
             logs_db=logs_db,
             fnum=current_user.fnum,
@@ -910,7 +1028,7 @@ def change_password(
             module="SECURITY_VAULT",
             details="Security key (password) updated successfully."
         )
-        
+
         return {"status": "success", "message": "Security Key successfully updated. Previous password has been invalidated."}
     except Exception as e:
         db.rollback()
@@ -929,11 +1047,11 @@ def update_profile(
     if data.region: current_user.region = str(data.region).strip().upper()
     if data.station: current_user.station = str(data.station).strip().upper()
     if data.email: current_user.email = str(data.email).strip()
-    if data.phone: 
+    if data.phone:
         current_user.phone = validate_and_normalize_phone(data.phone)
-    if getattr(data, 'nin', None): 
+    if getattr(data, 'nin', None):
         current_user.nin = validate_and_normalize_nin(data.nin)
-    if getattr(data, 'sex', None): 
+    if getattr(data, 'sex', None):
         current_user.sex = str(data.sex).strip().upper()
     if data.profile_photo_path: current_user.profile_photo_path = data.profile_photo_path
 
@@ -1023,7 +1141,7 @@ def permanent_delete_user(
         raise HTTPException(status_code=500, detail=f"Database deletion error: {str(e)}")
 
 # ====================================================================
-# 7. PUBLIC UNSAUTHENTICATED FAULT / CRASH TELEMETRY ENDPOINT
+# 7. PUBLIC UNAUTHENTICATED FAULT / CRASH TELEMETRY ENDPOINT
 # ====================================================================
 class PublicGlitchTelemetryPayload(BaseModel):
     console_logs: Optional[List[str]] = []
@@ -1039,14 +1157,14 @@ def process_public_crash_bg(payload: PublicGlitchTelemetryPayload, user_identity
     logs_db_gen = get_logs_db()
     db = next(db_gen)
     logs_db = next(logs_db_gen)
-    
+
     try:
         captured_logs = payload.console_logs or []
         network_logs = payload.network_errors or []
-        
+
         ai_diagnosis = "Autonomous diagnosis unavailable (AI bypass or timeout)."
         api_key = os.getenv("GEMINI_API_KEY")
-        
+
         prompt_text = (
             f"Analyze this UI crash on page '{payload.current_page}'.\n"
             f"User Identity: {user_identity}\n"
@@ -1059,7 +1177,7 @@ def process_public_crash_bg(payload: PublicGlitchTelemetryPayload, user_identity
             "3. The User: Who experienced this?\n"
             "4. The Remedy: Actionable fix for the development/admin team."
         )
-        
+
         if api_key and (captured_logs or network_logs):
             try:
                 client = genai.Client(api_key=api_key)
@@ -1119,7 +1237,7 @@ def process_public_crash_bg(payload: PublicGlitchTelemetryPayload, user_identity
                 created_at=uganda_now
             )
             db.add(auto_dispatch)
-        
+
         db.commit()
 
         log_independent_activity(
@@ -1148,7 +1266,7 @@ async def report_public_client_crash(
     try:
         user_identity = payload.attempted_fnum.strip().upper() if payload.attempted_fnum else "PUBLIC_VISITOR"
         background_tasks.add_task(process_public_crash_bg, payload=payload, user_identity=user_identity)
-        
+
         return {"status": "success", "message": "Fault report securely transmitted to High Command IT Support."}
     except Exception as e:
         print(f"🚨 Public Telemetry Receiver Failed: {str(e)}")
@@ -1161,14 +1279,14 @@ async def report_public_client_crash(
 @router.get("/users")
 @router.get("/api/v1/users")
 def get_all_active_users_auth(
-    db: Session = Depends(database.get_db), 
+    db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(get_current_user)
 ):
     try:
         users = db.query(models.Users).filter(models.Users.is_approved == True).all()
         return [
             {
-                "fnum": u.fnum, "name": u.name, "rank": u.rank, "role": u.role, 
+                "fnum": u.fnum, "name": u.name, "rank": u.rank, "role": u.role,
                 "station": u.station, "region": u.region, "division": u.division,
                 "position": u.position, "email": u.email, "phone": u.phone,
                 "ipps": u.ipps, "sex": u.sex, "profile_photo_path": u.profile_photo_path,

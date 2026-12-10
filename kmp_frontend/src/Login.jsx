@@ -61,8 +61,8 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   // 🟢 Password Visibility State
   const [showPassword, setShowPassword] = useState(false);
 
-  // Charge Office Shift State (active when Force Number starts with CO-)
-  const isChargeOfficeInput = fnum.trim().toUpperCase().startsWith('CO-');
+  // Charge Office Shift State (active when username starts with CO-, CO_, or CO )
+  const isChargeOfficeInput = /^CO[\s_-]/i.test(fnum.trim());
   const [dutyOfficerFnum, setDutyOfficerFnum] = useState('');
   const [dutyOfficerName, setDutyOfficerName] = useState('');
   const [dutyCadence, setDutyCadence] = useState('DAILY');
@@ -352,9 +352,14 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
 
     if (mode === 'login') {
       try {
+        const cleanInput = fnum.trim().toUpperCase();
+        const loginEndpoint = isChargeOfficeInput
+          ? `${API_URL}/api/auth/charge-office/login`
+          : `${API_URL}/api/auth/login`;
+
         const loginPayload = {
-          username: fnum.trim(),
-          password: password.trim(),
+          username: cleanInput,
+          password: password,
           ...(isChargeOfficeInput && {
             duty_officer_fnum: dutyOfficerFnum.trim().toUpperCase() || undefined,
             duty_officer_name: dutyOfficerName.trim().toUpperCase() || undefined,
@@ -364,7 +369,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
           }),
         };
 
-        const response = await fetch(`${API_URL}/api/auth/login`, { 
+        const response = await fetch(loginEndpoint, { 
           method: 'POST', 
           headers: { 'Content-Type': 'application/json' }, 
           body: JSON.stringify(loginPayload) 
@@ -373,11 +378,16 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
         const data = await response.json().catch(() => ({}));
 
         if (response.ok) {
-          setAuthSession(data.access_token, data.fnum || fnum.trim());
-          onLogin({ ...data, fnum: data.fnum || fnum.trim() });
+          setAuthSession(data.access_token, data.fnum || cleanInput);
+          onLogin({ ...data, fnum: data.fnum || cleanInput });
         } else {
           setPassword(''); 
-          setAuthMessage(data.detail || "Incorrect Force Number or password");
+          setAuthMessage(
+            data.detail ||
+              (isChargeOfficeInput
+                ? "Incorrect Charge Office Desk ID or Security Key"
+                : "Incorrect Force Number or password")
+          );
           const newAttempts = attempts + 1; 
           setAttempts(newAttempts);
           if (newAttempts >= 3) setLockoutEnd(Date.now() + 30000);
@@ -526,84 +536,85 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                   )}
 
                   <div className="grid grid-cols-2 gap-4">
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">File/Force Number *</label>
-        <input 
-          type="text" name="fnum" required value={signupData.fnum} onChange={handleSignupChange} 
-          className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 uppercase text-sm" 
-          placeholder="e.g. A/2408 or 63034"
-        />
-      </div>
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">IPPS Number *</label>
-        <input 
-          type="text" name="ipps" required maxLength="6" value={signupData.ipps} onChange={handleSignupChange} 
-          className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm" 
-          placeholder="123456"
-        />
-      </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">File/Force Number *</label>
+                      <input 
+                        type="text" name="fnum" required value={signupData.fnum} onChange={handleSignupChange} 
+                        className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 uppercase text-sm" 
+                        placeholder="e.g. A/2408 or 63034"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">IPPS Number *</label>
+                      <input 
+                        type="text" name="ipps" required maxLength="6" value={signupData.ipps} onChange={handleSignupChange} 
+                        className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm" 
+                        placeholder="123456"
+                      />
+                    </div>
                         
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">National ID (NIN) *</label>
-        <input 
-          type="text" name="nin" required maxLength="14" value={signupData.nin} onChange={handleSignupChange} 
-          className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 uppercase text-sm font-mono" 
-          placeholder="e.g. CM900000000000"
-        />
-      </div>
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">Gender / Sex *</label>
-        <select name="sex" value={signupData.sex} onChange={handleSignupChange} required className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm cursor-pointer bg-white">
-          <option value="MALE">MALE</option>
-          <option value="FEMALE">FEMALE</option>
-        </select>
-      </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">National ID (NIN) *</label>
+                      <input 
+                        type="text" name="nin" required maxLength="14" value={signupData.nin} onChange={handleSignupChange} 
+                        className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 uppercase text-sm font-mono" 
+                        placeholder="e.g. CM900000000000"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">Gender / Sex *</label>
+                      <select name="sex" value={signupData.sex} onChange={handleSignupChange} required className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm cursor-pointer bg-white">
+                        <option value="MALE">MALE</option>
+                        <option value="FEMALE">FEMALE</option>
+                      </select>
+                    </div>
 
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">Full Name *</label>
-        <input type="text" name="name" required value={signupData.name} onChange={handleSignupChange} className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm uppercase bg-white" />
-      </div>
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">Rank *</label>
-        <input type="text" name="rank" required value={signupData.rank} onChange={handleSignupChange} className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm uppercase bg-white" placeholder="e.g. AIP, IP, ASP, PC" />
-      </div>
-      
-      {/* 🟢 FULLY EXPLICIT REGION DROPDOWN */}
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">Region *</label>
-        <select 
-          name="region" 
-          value={signupData.region} 
-          onChange={handleSignupChange} 
-          required 
-          className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm cursor-pointer bg-white"
-        >
-          {Object.keys(REGIONAL_HIERARCHY).map(regKey => (
-            <option key={regKey} value={regKey}>
-              {regKey}
-            </option>
-          ))}
-        </select>
-      </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">Full Name *</label>
+                      <input type="text" name="name" required value={signupData.name} onChange={handleSignupChange} className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm uppercase bg-white" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">Rank *</label>
+                      <input type="text" name="rank" required value={signupData.rank} onChange={handleSignupChange} className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm uppercase bg-white" placeholder="e.g. AIP, IP, ASP, PC" />
+                    </div>
+                    
+                    {/* 🟢 FULLY EXPLICIT REGION DROPDOWN */}
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">Region *</label>
+                      <select 
+                        name="region" 
+                        value={signupData.region} 
+                        onChange={handleSignupChange} 
+                        required 
+                        className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm cursor-pointer bg-white"
+                      >
+                        {Object.keys(REGIONAL_HIERARCHY).map(regKey => (
+                          <option key={regKey} value={regKey}>
+                            {regKey}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
 
-      {/* 🟢 FULLY EXPLICIT STATION DROPDOWN */}
-      <div>
-        <label className="block text-xs font-bold text-gray-700 mb-1">Station *</label>
-        <select 
-          name="station" 
-          value={signupData.station} 
-          onChange={handleSignupChange} 
-          required 
-          className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm cursor-pointer bg-white"
-        >
-          {(REGIONAL_HIERARCHY[signupData.region] || REGIONAL_HIERARCHY["KMP NORTH"]).map(stationName => (
-            <option key={stationName} value={stationName}>
-              {stationName}
-            </option>
-          ))}
-        </select>
-      </div>
-    </div>
+                    {/* 🟢 FULLY EXPLICIT STATION DROPDOWN */}
+                    <div>
+                      <label className="block text-xs font-bold text-gray-700 mb-1">Station *</label>
+                      <select 
+                        name="station" 
+                        value={signupData.station} 
+                        onChange={handleSignupChange} 
+                        required 
+                        className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm cursor-pointer bg-white"
+                      >
+                        {(REGIONAL_HIERARCHY[signupData.region] || REGIONAL_HIERARCHY["KMP NORTH"]).map(stationName => (
+                          <option key={stationName} value={stationName}>
+                            {stationName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
                   <div>
                     <label className="block text-xs font-bold text-gray-700 mb-1">Position / Title *</label>
                     <select name="position" value={signupData.position} onChange={handleSignupChange} required className="w-full p-2 border border-gray-300 rounded focus:ring-blue-500 text-sm cursor-pointer">
@@ -690,7 +701,16 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                     </div>
                   )}
                   <div>
-                    <label htmlFor="login-fnum" className="block text-sm font-bold text-gray-700 mb-1">Force Number</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label htmlFor="login-fnum" className="block text-sm font-bold text-gray-700">
+                        {isChargeOfficeInput ? 'Charge Office Desk ID' : 'Force Number'}
+                      </label>
+                      {mode === 'login' && isChargeOfficeInput && (
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider bg-amber-100 text-amber-800 border border-amber-300 px-2 py-0.5 rounded-full">
+                          Station Desk Login Path
+                        </span>
+                      )}
+                    </div>
                     <div className="relative">
                       <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400"/>
                       <input id="login-fnum" name="username" type="text" required value={fnum} onChange={(e) => setfnum(e.target.value)} className="w-full pl-10 pr-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none uppercase text-sm" placeholder="e.g. A/2408, 63034, or CO-STATION" />
@@ -775,7 +795,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                   )}
 
                   <button type="submit" className="w-full font-bold py-3 rounded-lg transition-colors cursor-pointer text-xs uppercase tracking-wider bg-blue-700 hover:bg-blue-800 text-white">
-                    {mode === 'login' ? 'Authorize Access' : 'Request Password Reset'}
+                    {mode === 'login' ? (isChargeOfficeInput ? 'Authorize Charge Office Desk' : 'Authorize Access') : 'Request Password Reset'}
                   </button>
                   <div className="text-center mt-4 flex justify-between px-4">
                     <button type="button" onClick={() => { setMode(mode === 'login' ? 'forgot' : 'login'); setAttempts(0); setShowPassword(false); }} className="text-sm text-slate-600 hover:text-blue-600 hover:underline font-medium cursor-pointer">
