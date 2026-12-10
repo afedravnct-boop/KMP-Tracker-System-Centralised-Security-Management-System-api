@@ -94,8 +94,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
 
   useEffect(() => {
     setFormData((prev) => ({ ...prev, sd_ref: serverSdRef || computeDerivedSdRef }));
-}, [serverSdRef, computeDerivedSdRef]);
-
+  }, [serverSdRef, computeDerivedSdRef]);
 
   const toggleTag = (tag) => {
     setSelectedTags((prev) =>
@@ -120,64 +119,80 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     setSelectedTags((prev) => prev.filter((item) => item !== tag));
   };
 
-    const loadHandoverData = async () => {
-  if (!currentUser) return;
-  setLoading(true);
-  try {
-    const promises = [
-      authFetch('/api/v1/charge-office/handovers').catch(() => null),
-      isChargeOffice
-        ? authFetch('/api/v1/auth/charge-office/context').catch(() => null)
-        : Promise.resolve(null),
-      isGodMode
-        ? authFetch('/api/v1/charge-office/active-stations').catch(() => null)
-        : Promise.resolve(null),
-      authFetch(
-        `/api/v1/charge-office/next-sd-ref?date_recorded=${encodeURIComponent(formData.date_recorded)}`
-      ).catch(() => null)
-    ];
+  const loadHandoverData = async () => {
+    if (!currentUser) return;
+    setLoading(true);
+    try {
+      const promises = [
+        authFetch('/api/v1/charge-office/handovers').catch(() => null),
+        isChargeOffice
+          ? authFetch('/api/v1/auth/charge-office/context').catch(() => null)
+          : Promise.resolve(null),
+        isGodMode
+          ? authFetch('/api/v1/charge-office/active-stations').catch(() => null)
+          : Promise.resolve(null)
+      ];
 
-    const [resHandovers, resContext, resGod, resNextRef] = await Promise.all(promises);
+      const [resHandovers, resContext, resGod] = await Promise.all(promises);
 
-    if (resHandovers && resHandovers.ok) {
-      const list = await resHandovers.json();
-      setHandovers(Array.isArray(list) ? list : (list.items || list.data || []));
-    } else if (resHandovers) {
-      const errData = await resHandovers.json().catch(() => ({}));
-      setFeedback({
-        type: 'error',
-        text: errData.detail || `Unable to load handover ledger (HTTP ${resHandovers.status}).`
-      });
-    }
-
-    if (resContext && resContext.ok) {
-      const ctx = await resContext.json();
-      setCoContext(ctx);
-    }
-
-    if (resGod && resGod.ok) {
-      const activeData = await resGod.json();
-      setActiveStationsGodView(Array.isArray(activeData) ? activeData : (activeData.stations || []));
-    }
-
-    if (resNextRef && resNextRef.ok) {
-      const refData = await resNextRef.json();
-      if (refData?.sd_ref) {
-        setServerSdRef(refData.sd_ref);
+      if (resHandovers && resHandovers.ok) {
+        const list = await resHandovers.json();
+        setHandovers(Array.isArray(list) ? list : (list.items || list.data || []));
+      } else if (resHandovers) {
+        const errData = await resHandovers.json().catch(() => ({}));
+        setFeedback({
+          type: 'error',
+          text: errData.detail || `Unable to load handover ledger (HTTP ${resHandovers.status}).`
+        });
       }
-    }
-  } catch {
-    // Handled quietly so transient network/proxy issues don't flood the console
-  } finally {
-    setLoading(false);
-  }
-};
 
+      if (resContext && resContext.ok) {
+        const ctx = await resContext.json();
+        setCoContext(ctx);
+      }
+
+      if (resGod && resGod.ok) {
+        const activeData = await resGod.json();
+        setActiveStationsGodView(Array.isArray(activeData) ? activeData : (activeData.stations || []));
+      }
+    } catch {
+      // Handled quietly so transient network/proxy issues don't flood the console
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     loadHandoverData();
   }, [currentUser?.fnum, isChargeOffice, isGodMode]);
 
+  useEffect(() => {
+    const cleanDate = (formData.date_recorded || '').trim();
+    if (!currentUser || !/^\d{2}\/\d{2}\/\d{4}$/.test(cleanDate)) {
+      setServerSdRef('');
+      return;
+    }
+
+    let cancelled = false;
+    const fetchNextRef = async () => {
+      setServerSdRef('');
+      const res = await authFetch(
+        `/api/v1/charge-office/next-sd-ref?date_recorded=${encodeURIComponent(cleanDate)}`
+      ).catch(() => null);
+
+      if (!cancelled && res && res.ok) {
+        const refData = await res.json().catch(() => null);
+        if (refData?.sd_ref) {
+          setServerSdRef(refData.sd_ref);
+        }
+      }
+    };
+
+    fetchNextRef();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.fnum, formData.date_recorded, handovers.length]);
 
   const handleSubmitHandover = async (e) => {
     e.preventDefault();
@@ -367,8 +382,16 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
                       Region: {st.region} • OC: {st.oc_station?.rank} {st.oc_station?.name || 'N/A'}
                     </div>
-                    <div className="text-[11px] text-slate-700 dark:text-slate-300">
-                      <span className="font-bold">Duty Officer:</span> {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}
+                    <div className="text-[11px] text-slate-700 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
+                      <span className="font-bold">Duty Officer:</span>
+                      <span>
+                        {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}
+                      </span>
+                      {st.duty_officer?.cadence && (
+                        <span className="bg-blue-100 text-blue-800 border border-blue-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
+                          {st.duty_officer.cadence}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-slate-700 dark:text-slate-300">
                       <span className="font-bold">SD Constable:</span> {st.sd_constable?.fnum} {st.sd_constable?.rank} {st.sd_constable?.name || 'N/A'}
@@ -423,6 +446,23 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             )}
 
+            {coContext?.active_session?.duty_officer?.name && (
+              <div className="bg-blue-50 dark:bg-slate-800 border border-blue-200 dark:border-slate-700 rounded-xl p-3 text-xs flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[10px] font-extrabold uppercase text-blue-600 dark:text-blue-400">
+                    Active Duty Officer
+                  </div>
+                  <div className="font-black text-slate-800 dark:text-slate-200 mt-0.5">
+                    {coContext.active_session.duty_officer.fnum ? `${coContext.active_session.duty_officer.fnum} • ` : ''}
+                    {coContext.active_session.duty_officer.rank} {coContext.active_session.duty_officer.name}
+                  </div>
+                </div>
+                <span className="bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase shrink-0">
+                  {coContext.active_session.duty_officer.cadence || 'DAILY'}
+                </span>
+              </div>
+            )}
+
             {/* Derived SD Ref & Entry Distinction */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -433,7 +473,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   type="text"
                   readOnly
                   value={formData.sd_ref}
-                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-800 text-xs font-black cursor-not-allowed"
+                  className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-black cursor-not-allowed"
                 />
               </div>
 
@@ -463,7 +503,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   type="text"
                   value={formData.region}
                   disabled
-                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-600 text-xs font-bold cursor-not-allowed"
+                  className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold cursor-not-allowed"
                 />
               </div>
               <div>
@@ -474,7 +514,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   type="text"
                   value={formData.division}
                   disabled
-                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-600 text-xs font-bold cursor-not-allowed"
+                  className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold cursor-not-allowed"
                 />
               </div>
               <div>
@@ -485,7 +525,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   type="text"
                   value={formData.station}
                   disabled
-                  className="w-full p-2.5 rounded-lg border border-slate-300 bg-slate-100 text-slate-600 text-xs font-bold cursor-not-allowed"
+                  className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-bold cursor-not-allowed"
                 />
               </div>
             </div>

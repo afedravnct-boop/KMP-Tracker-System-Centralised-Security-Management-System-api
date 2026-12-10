@@ -506,7 +506,8 @@ def get_audit_logs(
             "USER_ACCOUNTS", 
             "PASSWORD_RESETS", 
             "SECURITY_VAULT", 
-            "ACCESS_MATRIX"
+            "ACCESS_MATRIX",
+            "CHARGE_OFFICE_HANDOVER"  
         ]
         
         logs = logs_db.query(ActivityModel).filter(

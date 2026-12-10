@@ -1,5 +1,6 @@
 # auth.py
 import os
+import re
 import io
 import re
 import traceback
@@ -366,7 +367,7 @@ async def login(
             detail="Force Number and Password are required."
         )
 
-        clean_username = normalize_fnum(username)
+    clean_username = normalize_fnum(username)
     alt_username = clean_username.replace("/", "")
 
     # Selective normalization for Charge Office desk accounts only
@@ -379,6 +380,7 @@ async def login(
             func.trim(func.upper(models.Users.fnum)) == co_normalized,
         )
     ).first()
+
 
 
     if not user:
