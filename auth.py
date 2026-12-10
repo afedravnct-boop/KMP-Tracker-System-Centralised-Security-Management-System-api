@@ -139,6 +139,21 @@ def log_independent_activity(logs_db: Session, fnum: str, action: str, module: s
         logs_db.rollback()
         print(f"⚠️ Neon Activity Log Failure [{action}]: {str(e)}")
 
+def _format_additional_personnel_summary(additional_personnel: Optional[List[Dict[str, Any]]]) -> str:
+    if not additional_personnel or not isinstance(additional_personnel, list):
+        return ""
+    parts = []
+    for p in additional_personnel:
+        if not isinstance(p, dict):
+            continue
+        resp = str(p.get("responsibility") or "").strip().upper()
+        officer_label = " ".join(
+            str(p.get(k) or "").strip() for k in ("fnum", "rank", "name") if str(p.get(k) or "").strip()
+        )
+        if resp and officer_label:
+            parts.append(f"{resp}: {officer_label}")
+    return f" | Additional Shift: {', '.join(parts)}" if parts else ""
+
 class ChargeOfficeHandoverRequest(BaseModel):
     use_last_duty_officer: Optional[bool] = None
     duty_officer_fnum: Optional[str] = None
@@ -149,6 +164,7 @@ class ChargeOfficeHandoverRequest(BaseModel):
     sd_constable_fnum: Optional[str] = None
     sd_constable_rank: Optional[str] = None
     sd_constable_name: Optional[str] = None
+    additional_personnel: Optional[List[Dict[str, Any]]] = None
     assigned_constable_tags: Optional[Any] = None
     reason: Optional[str] = "SHIFT_HANDOVER"
 
@@ -441,6 +457,7 @@ def _authenticate_charge_office_desk(
     oc_info = co_session["oc_station"]
     duty_officer = co_session["duty_officer"]
     sd_constable = co_session["sd_constable"]
+    extra_shift_summary = _format_additional_personnel_summary(co_session.get("additional_personnel"))
 
     log_independent_activity(
         logs_db=logs_db,
@@ -452,7 +469,7 @@ def _authenticate_charge_office_desk(
             f"started at {user.station} ({user.region}) | 12h shift window | SD Constable: {sd_constable.get('fnum')} "
             f"{sd_constable.get('rank')} {sd_constable.get('name')} | Duty Officer: {duty_officer.get('fnum')} "
             f"{duty_officer.get('rank')} {duty_officer.get('name')} | OC Station: {oc_info.get('fnum')} "
-            f"{oc_info.get('rank')} {oc_info.get('name')}."
+            f"{oc_info.get('rank')} {oc_info.get('name')}{extra_shift_summary}."
         ),
     )
 
@@ -638,6 +655,7 @@ def handover_charge_office_shift(
     oc_info = updated["oc_station"]
     duty_officer = updated["duty_officer"]
     sd_constable = updated["sd_constable"]
+    extra_shift_summary = _format_additional_personnel_summary(updated.get("additional_personnel"))
 
     log_independent_activity(
         logs_db=logs_db,
@@ -648,7 +666,7 @@ def handover_charge_office_shift(
             f"Shift handover at {current_user.station} ({payload.reason or 'SHIFT_HANDOVER'}) | "
             f"SD Constable: {sd_constable.get('fnum')} {sd_constable.get('rank')} {sd_constable.get('name')} | "
             f"Duty Officer: {duty_officer.get('fnum')} {duty_officer.get('rank')} {duty_officer.get('name')} | "
-            f"OC Station: {oc_info.get('fnum')} {oc_info.get('rank')} {oc_info.get('name')}."
+            f"OC Station: {oc_info.get('fnum')} {oc_info.get('rank')} {oc_info.get('name')}{extra_shift_summary}."
         ),
     )
 

@@ -33,7 +33,7 @@ def _current_user_dep(
 ):
     import auth as auth_module
 
-    return auth_module.get_current_user(request=request, token=None, db=db)
+    return auth_module.get_current_user(request=request, token=None, db=db, logs_db=logs_db)
 
 
 def get_eat_now_naive() -> datetime:
@@ -76,7 +76,7 @@ def is_charge_office_user(user: Any) -> bool:
     return (
         role in ["CHARGE_OFFICE", "STATION_CHARGE_OFFICE", "CO_DESK"]
         or "CHARGE OFFICE" in pos
-        or fnum.startswith("CO-")
+        or bool(re.match(r"^CO[\s_\-]", fnum))
     )
 
 
@@ -277,6 +277,7 @@ def prune_and_get_active_sessions(s_key: str, now_dt: Optional[datetime] = None)
         _ACTIVE_CO_SESSIONS[s_key] = active
         return active
 
+
 def _to_optional_bool(val: Any) -> Optional[bool]:
     if isinstance(val, bool):
         return val
@@ -287,6 +288,47 @@ def _to_optional_bool(val: Any) -> Optional[bool]:
         if low in {"false", "0", "no"}:
             return False
     return None
+
+
+def normalize_additional_personnel(
+    db: Session,
+    station: str,
+    raw_entries: Any,
+    fallback_entries: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    if raw_entries is None:
+        return list(fallback_entries or [])
+
+    if isinstance(raw_entries, str):
+        try:
+            raw_entries = json.loads(raw_entries)
+        except Exception:
+            raw_entries = []
+
+    if not isinstance(raw_entries, list) or len(raw_entries) == 0:
+        return list(fallback_entries or [])
+
+    normalized: List[Dict[str, Any]] = []
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        responsibility = str(item.get("responsibility") or item.get("role") or "").strip().upper()
+        fnum = str(item.get("fnum") or "").strip().upper()
+        name = str(item.get("name") or "").strip().upper()
+        rank = str(item.get("rank") or "").strip().upper()
+        if not responsibility or (not fnum and not name):
+            continue
+
+        resolved = lookup_nominal_officer(db, station, fnum, rank, name)
+        normalized.append({
+            "responsibility": responsibility,
+            "fnum": resolved.get("fnum") or fnum,
+            "rank": resolved.get("rank") or rank,
+            "name": resolved.get("name") or name,
+        })
+
+    return normalized
+
 
 def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> Dict[str, Any]:
     now_dt = get_eat_now_naive()
@@ -309,6 +351,7 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         last_state = _LAST_CO_SHIFT_STATE.get(s_key, {})
         last_duty = last_state.get("duty_officer") or {}
         last_constable = last_state.get("sd_constable") or {}
+        last_additional = last_state.get("additional_personnel") or []
         stored_tags = _CO_ASSIGNED_TAGS.get(s_key, [])
 
     use_last_do = _to_optional_bool(body.get("use_last_duty_officer"))
@@ -369,35 +412,43 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             ),
         }
 
+    additional_personnel = normalize_additional_personnel(
+        db,
+        user.station,
+        body.get("additional_personnel"),
+        fallback_entries=last_additional,
+    )
+
     assigned_tags = normalize_constable_tags(
         body.get("assigned_constable_tags") if "assigned_constable_tags" in body else stored_tags,
         fallback_constable=sd_constable,
     )
 
-    slot_number = len(active_sessions) + 1
     session_jti = str(uuid.uuid4())
     shift_expires_at = now_dt + timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS)
 
-    session_record = {
-        "jti": session_jti,
-        "slot": slot_number,
-        "station": str(user.station or "HQ").strip().upper(),
-        "region": str(user.region or "KMP HEADQUARTERS").strip().upper(),
-        "oc_station": oc_info,
-        "duty_officer": duty_officer,
-        "sd_constable": sd_constable,
-        "assigned_constable_tags": assigned_tags,
-        "shift_started_at": now_dt,
-        "shift_expires_at": shift_expires_at,
-        "last_seen_at": now_dt,
-        "active": True,
-    }
-
     with _CHARGE_OFFICE_LOCK:
+        slot_number = len(_ACTIVE_CO_SESSIONS.get(s_key, [])) + 1
+        session_record = {
+            "jti": session_jti,
+            "slot": slot_number,
+            "station": str(user.station or "HQ").strip().upper(),
+            "region": str(user.region or "KMP HEADQUARTERS").strip().upper(),
+            "oc_station": oc_info,
+            "duty_officer": duty_officer,
+            "sd_constable": sd_constable,
+            "additional_personnel": additional_personnel,
+            "assigned_constable_tags": assigned_tags,
+            "shift_started_at": now_dt,
+            "shift_expires_at": shift_expires_at,
+            "last_seen_at": now_dt,
+            "active": True,
+        }
         _ACTIVE_CO_SESSIONS.setdefault(s_key, []).append(session_record)
         _LAST_CO_SHIFT_STATE[s_key] = {
             "duty_officer": duty_officer,
             "sd_constable": sd_constable,
+            "additional_personnel": additional_personnel,
             "updated_at": now_dt.isoformat(),
         }
         _CO_ASSIGNED_TAGS[s_key] = assigned_tags
@@ -414,8 +465,10 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         "oc_station": oc_info,
         "duty_officer": duty_officer,
         "sd_constable": sd_constable,
+        "additional_personnel": additional_personnel,
         "last_duty_officer": last_duty,
         "last_sd_constable": last_constable,
+        "last_additional_personnel": last_additional,
         "assigned_constable_tags": assigned_tags,
         "nominal_roll_candidates": candidates,
         "handover_prompts": {
@@ -460,6 +513,9 @@ def get_charge_office_context_payload(db: Session, user: Any, current_sess: Opti
         last_state = _LAST_CO_SHIFT_STATE.get(s_key, {})
         assigned_tags = _CO_ASSIGNED_TAGS.get(s_key, [])
 
+    last_additional = last_state.get("additional_personnel") or []
+    active_additional = (current_sess or {}).get("additional_personnel") or last_additional
+
     return {
         "station": str(user.station or "HQ").strip().upper(),
         "region": str(user.region or "KMP HEADQUARTERS").strip().upper(),
@@ -470,8 +526,10 @@ def get_charge_office_context_payload(db: Session, user: Any, current_sess: Opti
         "shift_due_for_handover": elapsed_hours >= CHARGE_OFFICE_SHIFT_HOURS,
         "oc_station": oc_info,
         "active_session": current_sess,
+        "additional_personnel": active_additional,
         "last_duty_officer": last_state.get("duty_officer") or {},
         "last_sd_constable": last_state.get("sd_constable") or {},
+        "last_additional_personnel": last_additional,
         "assigned_constable_tags": assigned_tags,
         "nominal_roll_candidates": get_station_nominal_candidates(db, user.station),
     }
@@ -491,6 +549,7 @@ def apply_charge_office_handover(
         last_state = _LAST_CO_SHIFT_STATE.get(s_key, {})
         last_duty = (current_sess or {}).get("duty_officer") or last_state.get("duty_officer") or {}
         last_constable = (current_sess or {}).get("sd_constable") or last_state.get("sd_constable") or {}
+        last_additional = (current_sess or {}).get("additional_personnel") or last_state.get("additional_personnel") or []
         stored_tags = _CO_ASSIGNED_TAGS.get(s_key, [])
 
     cadence = str(payload.get("duty_cadence") or last_duty.get("cadence") or "DAILY").upper()
@@ -523,6 +582,13 @@ def apply_charge_office_handover(
     else:
         next_constable = {**last_constable}
 
+    next_additional = normalize_additional_personnel(
+        db,
+        user.station,
+        payload.get("additional_personnel"),
+        fallback_entries=last_additional,
+    )
+
     next_tags = normalize_constable_tags(
         payload.get("assigned_constable_tags") if "assigned_constable_tags" in payload else stored_tags,
         fallback_constable=next_constable,
@@ -532,6 +598,7 @@ def apply_charge_office_handover(
         if current_sess:
             current_sess["duty_officer"] = next_duty
             current_sess["sd_constable"] = next_constable
+            current_sess["additional_personnel"] = next_additional
             current_sess["oc_station"] = oc_info
             current_sess["assigned_constable_tags"] = next_tags
             current_sess["shift_started_at"] = now_dt
@@ -541,6 +608,7 @@ def apply_charge_office_handover(
         _LAST_CO_SHIFT_STATE[s_key] = {
             "duty_officer": next_duty,
             "sd_constable": next_constable,
+            "additional_personnel": next_additional,
             "updated_at": now_dt.isoformat(),
         }
         _CO_ASSIGNED_TAGS[s_key] = next_tags
@@ -551,6 +619,7 @@ def apply_charge_office_handover(
         "oc_station": oc_info,
         "duty_officer": next_duty,
         "sd_constable": next_constable,
+        "additional_personnel": next_additional,
         "assigned_constable_tags": next_tags,
     }
 
@@ -582,6 +651,7 @@ def get_all_active_charge_office_stations(db: Session) -> List[Dict[str, Any]]:
                 "oc_station": oc_info,
                 "duty_officer": latest.get("duty_officer") or {},
                 "sd_constable": latest.get("sd_constable") or {},
+                "additional_personnel": latest.get("additional_personnel") or [],
                 "assigned_constable_tags": latest.get("assigned_constable_tags") or [],
                 "shift_started_at": (
                     latest["shift_started_at"].isoformat()
@@ -915,7 +985,18 @@ def get_active_charge_office_stations_god_mode(
             detail="Clearance Denied: Global active Charge Office monitor requires Super Admin clearance.",
         )
 
-    stations = get_all_active_charge_office_stations(db)
+    stations: List[Dict[str, Any]] = []
+    try:
+        from services import charge_office_handover as co_service
+
+        if hasattr(co_service, "get_all_active_charge_office_stations"):
+            stations = co_service.get_all_active_charge_office_stations(db)
+    except Exception:
+        pass
+
+    if not stations:
+        stations = get_all_active_charge_office_stations(db)
+
     return {
         "total_active_stations": len(stations),
         "stations": stations,

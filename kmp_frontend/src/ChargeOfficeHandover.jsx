@@ -27,7 +27,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const isChargeOffice =
     ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(role) ||
     pos.includes('CHARGE OFFICE') ||
-    String(currentUser?.fnum || '').toUpperCase().startsWith('CO-');
+    /^CO[\s_-]/.test(String(currentUser?.fnum || '').trim().toUpperCase());
 
   const todayEAT = () => {
     const d = new Date();
@@ -303,6 +303,12 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     return ['ALL STATIONS', ...Array.from(set)];
   }, [handovers, filterRegion]);
 
+  const activeAdditionalPersonnel =
+    coContext?.active_session?.additional_personnel ||
+    coContext?.additional_personnel ||
+    currentUser?.charge_office?.additional_personnel ||
+    [];
+
   return (
     <div className="p-4 md:p-6 max-w-[1550px] mx-auto space-y-6 relative z-10 animate-in fade-in duration-300">
       {/* Header Bar */}
@@ -396,6 +402,18 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                     <div className="text-[11px] text-slate-700 dark:text-slate-300">
                       <span className="font-bold">SD Constable:</span> {st.sd_constable?.fnum} {st.sd_constable?.rank} {st.sd_constable?.name || 'N/A'}
                     </div>
+                    {Array.isArray(st.additional_personnel) && st.additional_personnel.length > 0 && (
+                      <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-1">
+                        {st.additional_personnel.map((p, pIdx) => (
+                          <div key={pIdx} className="text-[11px] text-slate-700 dark:text-slate-300">
+                            <span className="font-bold uppercase text-amber-700 dark:text-amber-400">
+                              {p.responsibility}:
+                            </span>{' '}
+                            {p.fnum} {p.rank} {p.name}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -447,19 +465,48 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
             )}
 
             {coContext?.active_session?.duty_officer?.name && (
-              <div className="bg-blue-50 dark:bg-slate-800 border border-blue-200 dark:border-slate-700 rounded-xl p-3 text-xs flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-[10px] font-extrabold uppercase text-blue-600 dark:text-blue-400">
-                    Active Duty Officer
+              <div className="bg-blue-50 dark:bg-slate-800 border border-blue-200 dark:border-slate-700 rounded-xl p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-extrabold uppercase text-blue-600 dark:text-blue-400">
+                      Active Duty Officer
+                    </div>
+                    <div className="font-black text-slate-800 dark:text-slate-200 mt-0.5">
+                      {coContext.active_session.duty_officer.fnum ? `${coContext.active_session.duty_officer.fnum} • ` : ''}
+                      {coContext.active_session.duty_officer.rank} {coContext.active_session.duty_officer.name}
+                    </div>
                   </div>
-                  <div className="font-black text-slate-800 dark:text-slate-200 mt-0.5">
-                    {coContext.active_session.duty_officer.fnum ? `${coContext.active_session.duty_officer.fnum} • ` : ''}
-                    {coContext.active_session.duty_officer.rank} {coContext.active_session.duty_officer.name}
-                  </div>
+                  <span className="bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase shrink-0">
+                    {coContext.active_session.duty_officer.cadence || 'DAILY'}
+                  </span>
                 </div>
-                <span className="bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase shrink-0">
-                  {coContext.active_session.duty_officer.cadence || 'DAILY'}
-                </span>
+
+                {coContext?.active_session?.sd_constable?.name && (
+                  <div className="pt-1.5 border-t border-blue-200/70 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300">
+                    <span className="font-extrabold uppercase text-blue-700 dark:text-blue-400">SD Constable:</span>{' '}
+                    {coContext.active_session.sd_constable.fnum ? `${coContext.active_session.sd_constable.fnum} • ` : ''}
+                    {coContext.active_session.sd_constable.rank} {coContext.active_session.sd_constable.name}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {Array.isArray(activeAdditionalPersonnel) && activeAdditionalPersonnel.length > 0 && (
+              <div className="bg-amber-50 dark:bg-slate-800 border border-amber-200 dark:border-amber-700/60 rounded-xl p-3 text-xs space-y-1.5">
+                <div className="text-[10px] font-extrabold uppercase text-amber-800 dark:text-amber-400">
+                  Additional Shift Personnel ({activeAdditionalPersonnel.length})
+                </div>
+                <div className="space-y-1">
+                  {activeAdditionalPersonnel.map((p, idx) => (
+                    <div key={idx} className="text-[11px] text-slate-800 dark:text-slate-200">
+                      <span className="font-extrabold uppercase text-amber-900 dark:text-amber-300">
+                        {p.responsibility}:
+                      </span>{' '}
+                      {p.fnum ? `${p.fnum} • ` : ''}
+                      {p.rank} {p.name}
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 

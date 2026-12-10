@@ -1,6 +1,6 @@
 // src/Login.jsx
 import React, { useState, useEffect, useRef } from 'react';
-import { User, Lock, X, HelpCircle, AlertTriangle, Globe, Camera, Bug, Eye, EyeOff } from 'lucide-react';
+import { User, Lock, X, HelpCircle, AlertTriangle, Globe, Camera, Bug, Eye, EyeOff, Plus } from 'lucide-react';
 import { setAuthSession } from './api';
 import SystemAssistant from './SystemAssistant';
 
@@ -31,6 +31,19 @@ const POSITIONS = {
     "KMP South Commander", "KMP North Commander", "KMP East Commander", "Deputy Commander KMP south", "Deputy Commander KMP North", "Deputy Commander KMP East"
   ]
 };
+
+const QUICK_SHIFT_ROLES = ['STANDBY CID', 'CELLS GUARD', 'STATION GUARD'];
+const SHIFT_RESPONSIBILITY_SUGGESTIONS = [
+  'STANDBY CID',
+  'CELLS GUARD',
+  'STATION GUARD',
+  'TRAFFIC STANDBY',
+  'PATROL / 999',
+  'RADIO OPERATOR',
+  'ARMOURY GUARD',
+  'CFPU STANDBY',
+  'CI STANDBY'
+];
 
 export const isStationEquivalent = (statA, statB) => {
   const a = stripHtmlTags(statA || '').trim().toUpperCase();
@@ -68,6 +81,26 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   const [dutyCadence, setDutyCadence] = useState('DAILY');
   const [sdConstableFnum, setSdConstableFnum] = useState('');
   const [sdConstableName, setSdConstableName] = useState('');
+  const [additionalPersonnel, setAdditionalPersonnel] = useState([]);
+
+  const handleAddShiftPersonnel = (presetRole = '') => {
+    setAdditionalPersonnel((prev) => [
+      ...prev,
+      { responsibility: presetRole, fnum: '', name: '' }
+    ]);
+  };
+
+  const handleUpdateShiftPersonnel = (index, field, value) => {
+    setAdditionalPersonnel((prev) =>
+      prev.map((row, idx) =>
+        idx === index ? { ...row, [field]: value.toUpperCase() } : row
+      )
+    );
+  };
+
+  const handleRemoveShiftPersonnel = (index) => {
+    setAdditionalPersonnel((prev) => prev.filter((_, idx) => idx !== index));
+  };
   
   // 🟢 Glitch Reporter State & Secure Telemetry Buffer
   const [showGlitchModal, setShowGlitchModal] = useState(false);
@@ -357,6 +390,14 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
           ? `${API_URL}/api/auth/charge-office/login`
           : `${API_URL}/api/auth/login`;
 
+        const cleanedAdditionalPersonnel = additionalPersonnel
+          .map((p) => ({
+            responsibility: (p.responsibility || '').trim().toUpperCase(),
+            fnum: (p.fnum || '').trim().toUpperCase(),
+            name: (p.name || '').trim().toUpperCase(),
+          }))
+          .filter((p) => p.responsibility && (p.name || p.fnum));
+
         const loginPayload = {
           username: cleanInput,
           password: password,
@@ -366,6 +407,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
             duty_cadence: dutyCadence,
             sd_constable_fnum: sdConstableFnum.trim().toUpperCase() || undefined,
             sd_constable_name: sdConstableName.trim().toUpperCase() || undefined,
+            additional_personnel: cleanedAdditionalPersonnel.length > 0 ? cleanedAdditionalPersonnel : undefined,
           }),
         };
 
@@ -790,6 +832,83 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                           placeholder="SD Constable Name"
                           className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
                         />
+                      </div>
+
+                      {/* Additional Shift Personnel (Standby CID, Cells Guard, Station Guard, Custom) */}
+                      <div className="pt-2 border-t border-amber-200/80 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="text-[10px] font-extrabold text-amber-900 uppercase tracking-wider">
+                            Additional Shift Personnel ({additionalPersonnel.length})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleAddShiftPersonnel('')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-extrabold uppercase tracking-wider transition cursor-pointer shadow-xs"
+                          >
+                            <Plus size={12} /> Add Personnel
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {QUICK_SHIFT_ROLES.map((roleLabel) => (
+                            <button
+                              key={roleLabel}
+                              type="button"
+                              onClick={() => handleAddShiftPersonnel(roleLabel)}
+                              className="px-2 py-0.5 rounded bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold uppercase cursor-pointer transition"
+                            >
+                              + {roleLabel}
+                            </button>
+                          ))}
+                        </div>
+
+                        <datalist id="shift-responsibility-suggestions">
+                          {SHIFT_RESPONSIBILITY_SUGGESTIONS.map((item) => (
+                            <option key={item} value={item} />
+                          ))}
+                        </datalist>
+
+                        {additionalPersonnel.length > 0 && (
+                          <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5 custom-scrollbar">
+                            {additionalPersonnel.map((person, idx) => (
+                              <div
+                                key={idx}
+                                className="grid grid-cols-12 gap-1.5 items-center bg-white/70 p-1.5 rounded border border-amber-200"
+                              >
+                                <input
+                                  type="text"
+                                  list="shift-responsibility-suggestions"
+                                  value={person.responsibility}
+                                  onChange={(e) => handleUpdateShiftPersonnel(idx, 'responsibility', e.target.value)}
+                                  placeholder="Responsibility (e.g. CELLS GUARD)"
+                                  className="col-span-12 sm:col-span-4 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-bold"
+                                />
+                                <input
+                                  type="text"
+                                  value={person.fnum}
+                                  onChange={(e) => handleUpdateShiftPersonnel(idx, 'fnum', e.target.value)}
+                                  placeholder="F/No"
+                                  className="col-span-4 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
+                                />
+                                <input
+                                  type="text"
+                                  value={person.name}
+                                  onChange={(e) => handleUpdateShiftPersonnel(idx, 'name', e.target.value)}
+                                  placeholder="Personnel Name"
+                                  className="col-span-6 sm:col-span-4 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveShiftPersonnel(idx)}
+                                  title="Remove shift entry"
+                                  className="col-span-2 sm:col-span-1 p-1.5 rounded bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 flex items-center justify-center cursor-pointer transition"
+                                >
+                                  <X size={13} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
