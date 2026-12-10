@@ -85,6 +85,12 @@ def _resolve_module_label(path_lower: str):
         return "AUDIT_LOGS", "Audit Logs"
     if "export-master" in path_lower or "database/export" in path_lower:
         return "EXCEL_EXPORTS", "Master Database"
+    if "create-charge-office" in path_lower:
+        return "USER_ACCOUNTS", "Charge Office Desk Provisioning"
+    if "/auth/charge-office" in path_lower:
+        return "USER_AUTHENTICATION", "Charge Office Shift Handover"
+    if "charge-office" in path_lower or "charge_office" in path_lower or "handover" in path_lower:
+        return "CHARGE_OFFICE_HANDOVER", "Charge Office Handover"
     if "users" in path_lower or "approve" in path_lower or "request" in path_lower or "approvals" in path_lower:
         return "USER_ACCOUNTS", "User Accounts & Access"
 
@@ -199,6 +205,18 @@ def _write_middleware_audit_sync(
         elif "communication" in path_lower:
             action_type = "DISPATCH"
             narrative = f"Officer [{officer_signature}] dispatched a command communication ({path})."
+        elif "create-charge-office" in path_lower:
+            module_name = "USER_ACCOUNTS"
+            action_type = "CREATE"
+            narrative = f"Officer [{officer_signature}] provisioned a new Charge Office desk account ({path})."
+        elif "/auth/charge-office" in path_lower:
+            module_name = "USER_AUTHENTICATION"
+            action_type = "CHARGE_OFFICE_SHIFT_HANDOVER"
+            narrative = f"Officer [{officer_signature}] executed a Charge Office shift handover ({path})."
+        elif "charge-office" in path_lower or "charge_office" in path_lower or "handover" in path_lower:
+            module_name = "CHARGE_OFFICE_HANDOVER"
+            action_type = "CHARGE_OFFICE_HANDOVER"
+            narrative = f"Officer [{officer_signature}] recorded a Charge Office handover ({path})."
         else:
             action_type = "CREATE"
             narrative = f"Officer [{officer_signature}] created/submitted a new entry in {module_label} ({path})."

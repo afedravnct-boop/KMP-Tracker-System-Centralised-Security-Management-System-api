@@ -1,4 +1,5 @@
 # routers/admin_users.py
+import re
 import os
 import asyncio
 from urllib.parse import unquote
@@ -1429,8 +1430,16 @@ def create_charge_office_desk_account(
     if not delegation["is_global"] and current_user.region and region != current_user.region.strip().upper():
         raise HTTPException(status_code=403, detail="Jurisdiction Denied: Station belongs outside your regional command.")
 
-    clean_stn_slug = "".join(ch if ch.isalnum() else "-" for ch in station).strip("-")
-    desk_fnum = f"CO-{clean_stn_slug}"
+        # Strip boilerplate words so the desk ID stays short and readable
+    short_stn = re.sub(
+        r"\b(POLICE\s+STATION|HEADQUARTERS|DIVISION|STATION|HQ|DIV)\b",
+        "",
+        station,
+        flags=re.IGNORECASE,
+    ).strip()
+    clean_stn_slug = re.sub(r"[^A-Z0-9]+", "-", (short_stn or station).upper()).strip("-")[:14].strip("-")
+    desk_fnum = f"CO-{clean_stn_slug}"  # e.g. CO-KAWEMPE, CO-OLD-KAMPALA, CO-CPS-KAMPALA
+
 
     existing = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == desk_fnum).first()
     if existing:

@@ -629,10 +629,10 @@ class Impounded_Exhibits(Base):
     created_at = Column(DateTime, default=get_eat_time)
 
 # ==========================================
-# 17. STATION CHARGE OFFICE SHIFT HANDOVERS
+# 17. STATION CHARGE OFFICE HANDOVERS
 # ==========================================
-class ChargeOfficeShiftHandover(Base):
-    __tablename__ = "charge_office_shift_handovers"
+class ChargeOfficeHandover(Base):
+    __tablename__ = "charge_office_handovers"
     __table_args__ = {'extend_existing': True}
 
     id = Column(Integer, primary_key=True, index=True)
@@ -700,5 +700,5 @@ Exhibits = Impounded_Exhibits
 CaseStatements = Case_Statements
 case_statements = Case_Statements
 
-ChargeOfficeShiftHandovers = ChargeOfficeShiftHandover
-charge_office_shift_handovers = ChargeOfficeShiftHandover
+ChargeOfficeHandovers = ChargeOfficeHandover
+charge_office_handovers = ChargeOfficeHandover

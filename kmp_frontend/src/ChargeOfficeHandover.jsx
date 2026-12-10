@@ -69,6 +69,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const [serverSdRef, setServerSdRef] = useState('');
 
   useEffect(() => {
     setFormData((prev) => ({
@@ -92,8 +93,9 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   }, [handovers, formData.date_recorded, formData.station, currentUser?.station]);
 
   useEffect(() => {
-    setFormData((prev) => ({ ...prev, sd_ref: computeDerivedSdRef }));
-  }, [computeDerivedSdRef]);
+    setFormData((prev) => ({ ...prev, sd_ref: serverSdRef || computeDerivedSdRef }));
+}, [serverSdRef, computeDerivedSdRef]);
+
 
   const toggleTag = (tag) => {
     setSelectedTags((prev) =>
@@ -118,45 +120,64 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     setSelectedTags((prev) => prev.filter((item) => item !== tag));
   };
 
-  const loadHandoverData = async () => {
-    setLoading(true);
-    try {
-      const promises = [
-        authFetch('/api/v1/charge-office/handovers').catch(() => null),
-        isChargeOffice
-          ? authFetch('/api/v1/auth/charge-office/context').catch(() => null)
-          : Promise.resolve(null),
-        isGodMode
-          ? authFetch('/api/v1/charge-office/active-stations').catch(() => null)
-          : Promise.resolve(null)
-      ];
+    const loadHandoverData = async () => {
+  if (!currentUser) return;
+  setLoading(true);
+  try {
+    const promises = [
+      authFetch('/api/v1/charge-office/handovers').catch(() => null),
+      isChargeOffice
+        ? authFetch('/api/v1/auth/charge-office/context').catch(() => null)
+        : Promise.resolve(null),
+      isGodMode
+        ? authFetch('/api/v1/charge-office/active-stations').catch(() => null)
+        : Promise.resolve(null),
+      authFetch(
+        `/api/v1/charge-office/next-sd-ref?date_recorded=${encodeURIComponent(formData.date_recorded)}`
+      ).catch(() => null)
+    ];
 
-      const [resHandovers, resContext, resGod] = await Promise.all(promises);
+    const [resHandovers, resContext, resGod, resNextRef] = await Promise.all(promises);
 
-      if (resHandovers && resHandovers.ok) {
-        const list = await resHandovers.json();
-        setHandovers(Array.isArray(list) ? list : (list.items || list.data || []));
-      }
-
-      if (resContext && resContext.ok) {
-        const ctx = await resContext.json();
-        setCoContext(ctx);
-      }
-
-      if (resGod && resGod.ok) {
-        const activeData = await resGod.json();
-        setActiveStationsGodView(Array.isArray(activeData) ? activeData : (activeData.stations || []));
-      }
-    } catch (err) {
-      console.error('Charge Office Handover load error:', err);
-    } finally {
-      setLoading(false);
+    if (resHandovers && resHandovers.ok) {
+      const list = await resHandovers.json();
+      setHandovers(Array.isArray(list) ? list : (list.items || list.data || []));
+    } else if (resHandovers) {
+      const errData = await resHandovers.json().catch(() => ({}));
+      setFeedback({
+        type: 'error',
+        text: errData.detail || `Unable to load handover ledger (HTTP ${resHandovers.status}).`
+      });
     }
-  };
+
+    if (resContext && resContext.ok) {
+      const ctx = await resContext.json();
+      setCoContext(ctx);
+    }
+
+    if (resGod && resGod.ok) {
+      const activeData = await resGod.json();
+      setActiveStationsGodView(Array.isArray(activeData) ? activeData : (activeData.stations || []));
+    }
+
+    if (resNextRef && resNextRef.ok) {
+      const refData = await resNextRef.json();
+      if (refData?.sd_ref) {
+        setServerSdRef(refData.sd_ref);
+      }
+    }
+  } catch {
+    // Handled quietly so transient network/proxy issues don't flood the console
+  } finally {
+    setLoading(false);
+  }
+};
+
 
   useEffect(() => {
     loadHandoverData();
-  }, [currentUser?.fnum]);
+  }, [currentUser?.fnum, isChargeOffice, isGodMode]);
+
 
   const handleSubmitHandover = async (e) => {
     e.preventDefault();

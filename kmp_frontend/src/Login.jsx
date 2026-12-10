@@ -749,6 +749,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                           onChange={(e) => setDutyCadence(e.target.value)}
                           className="p-2 border border-amber-300 rounded bg-white text-xs font-bold"
                         >
+                          <option value="WEEKLY">WEEKLY</option>   
                           <option value="DAILY">DAILY</option>
                           <option value="DAY">DAY SHIFT</option>
                           <option value="NIGHT">NIGHT SHIFT</option>

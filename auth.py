@@ -366,15 +366,20 @@ async def login(
             detail="Force Number and Password are required."
         )
 
-    clean_username = normalize_fnum(username)
+        clean_username = normalize_fnum(username)
     alt_username = clean_username.replace("/", "")
-    
+
+    # Selective normalization for Charge Office desk accounts only
+    co_normalized = re.sub(r"[\s_]+", "-", clean_username) if clean_username.startswith("CO-") else clean_username
+
     user = db.query(models.Users).filter(
         or_(
             func.trim(func.upper(models.Users.fnum)) == clean_username,
-            func.trim(func.upper(models.Users.fnum)) == alt_username
+            func.trim(func.upper(models.Users.fnum)) == alt_username,
+            func.trim(func.upper(models.Users.fnum)) == co_normalized,
         )
     ).first()
+
 
     if not user:
         raise HTTPException(

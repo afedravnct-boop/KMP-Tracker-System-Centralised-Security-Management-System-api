@@ -26,7 +26,11 @@ _LAST_CO_SHIFT_STATE: Dict[str, Dict[str, Any]] = {}
 _CO_ASSIGNED_TAGS: Dict[str, List[Dict[str, str]]] = {}
 
 
-def _current_user_dep(request: Request, db: Session = Depends(database.get_db)):
+def _current_user_dep(
+    request: Request,
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
+):
     import auth as auth_module
 
     return auth_module.get_current_user(request=request, token=None, db=db)
@@ -273,6 +277,16 @@ def prune_and_get_active_sessions(s_key: str, now_dt: Optional[datetime] = None)
         _ACTIVE_CO_SESSIONS[s_key] = active
         return active
 
+def _to_optional_bool(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "1", "yes"}:
+            return True
+        if low in {"false", "0", "no"}:
+            return False
+    return None
 
 def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> Dict[str, Any]:
     now_dt = get_eat_now_naive()
@@ -297,8 +311,12 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         last_constable = last_state.get("sd_constable") or {}
         stored_tags = _CO_ASSIGNED_TAGS.get(s_key, [])
 
-    use_last_do = body.get("use_last_duty_officer")
-    has_explicit_do = bool(body.get("duty_officer_fnum") or body.get("duty_officer_name"))
+    use_last_do = _to_optional_bool(body.get("use_last_duty_officer"))
+    has_explicit_do = bool(
+        str(body.get("duty_officer_fnum") or "").strip()
+        or str(body.get("duty_officer_name") or "").strip()
+    )
+
     if use_last_do is True or (use_last_do is None and not has_explicit_do and last_duty.get("fnum")):
         duty_officer = {
             "fnum": last_duty.get("fnum", ""),
@@ -322,8 +340,12 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             "is_last_signed": bool(last_duty.get("fnum") and resolved_do.get("fnum") == last_duty.get("fnum")),
         }
 
-    use_last_sdc = body.get("use_last_sd_constable")
-    has_explicit_sdc = bool(body.get("sd_constable_fnum") or body.get("sd_constable_name"))
+    use_last_sdc = _to_optional_bool(body.get("use_last_sd_constable"))
+    has_explicit_sdc = bool(
+        str(body.get("sd_constable_fnum") or "").strip()
+        or str(body.get("sd_constable_name") or "").strip()
+    )
+
     if use_last_sdc is True or (use_last_sdc is None and not has_explicit_sdc and last_constable.get("fnum")):
         sd_constable = {
             "fnum": last_constable.get("fnum", ""),
@@ -647,12 +669,12 @@ def _get_handover_model():
     model = getattr(
         models,
         "ChargeOfficeShiftHandover",
-        getattr(models, "ChargeOfficeShiftHandovers", None),
+        getattr(models, "ChargeOfficeHandovers", None),
     )
     if not model:
         raise HTTPException(
             status_code=500,
-            detail="ChargeOfficeShiftHandover model not configured in app/models.py.",
+            detail="ChargeOfficeHandovers model not configured in app/models.py.",
         )
     return model
 
@@ -667,7 +689,7 @@ def _get_crime_model():
 def derive_next_sd_ref(db: Session, HandoverModel, station: str, date_recorded: str) -> str:
     """
     Derives sequential SD Reference from serial number + entry date across both
-    ChargeOfficeShiftHandover and Crime_Reports for the station (e.g. 01/09/12/2026).
+    ChargeOfficeHandovers and Crime_Reports for the station (e.g. 01/09/12/2026).
     """
     clean_date = (date_recorded or "").strip()
     if not re.match(r"^\d{2}/\d{2}/\d{4}$", clean_date):

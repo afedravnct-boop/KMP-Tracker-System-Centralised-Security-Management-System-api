@@ -111,11 +111,11 @@ def compute_next_station_reference(
 ) -> str:
     """
     Computes the next sequential reference for a station by inspecting both
-    Crime_Reports and ChargeOfficeShiftHandover (for SD Ref:) so Charge Office
+    Crime_Reports and ChargeOfficeHandovers (for SD Ref:) so Charge Office
     entries and Crime Registry entries share one unbroken daily sequence.
     """
     CrimeModel = get_model_safe("Crime_Reports", "CrimeReports", "crime_reports", "Reports", "reports")
-    HandoverModel = get_model_safe("ChargeOfficeShiftHandover", "ChargeOfficeShiftHandovers")
+    HandoverModel = get_model_safe("ChargeOfficeHandover", "ChargeOfficeHandovers")
 
     clean_stn = (station or "").strip().upper()
     base_stn = re.sub(r"(\s+HEADQUARTERS|\s+HQ)$", "", clean_stn)
@@ -139,7 +139,7 @@ def compute_next_station_reference(
     pad_width = 2
 
     if prefix_upper == "SD REF:":
-        # 1. Check Charge Office Shift Handover ledger for the same station & DD/MM/YYYY
+        # 1. Check Charge Office Handover ledger for the same station & DD/MM/YYYY
         if HandoverModel:
             co_rows = (
                 db.query(HandoverModel.sd_ref)
