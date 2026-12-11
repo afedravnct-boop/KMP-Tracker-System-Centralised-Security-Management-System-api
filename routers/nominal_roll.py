@@ -63,9 +63,10 @@ REGIONAL_HIERARCHY = {
     "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
     "KMP EAST": ["KMP EAST HEADQUARTERS", "JINJA ROAD", "KIRA", "KIRA DIV", "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA"],
     "KMP SOUTH": ["KMP SOUTH HEADQUARTERS", "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI"],
-    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "FLYING SQUAD", "CRIME INTELLIGENCE"],
+    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "KMP HEADQUATERS", "KMP HQ", "KMP", "FLYING SQUAD", "CRIME INTELLIGENCE"],
     "POLICE HEADQUARTERS": ["NAGURU"]
 }
+
 
 REQUIRED_ENTRANT_FIELDS = [
     "f_num", "rank", "name", "sex", "position",
@@ -78,12 +79,12 @@ def clean_str(val) -> str:
 
 def normalize_region_name(region_str) -> str:
     if not region_str:
-        return "UNASSIGNED"
+        return "KMP HEADQUARTERS"
     r = clean_str(region_str)
     if r in ["KMPN", "KMP/N", "KMP NORTH"]: return "KMP NORTH"
     if r in ["KMPS", "KMP/S", "KMP SOUTH"]: return "KMP SOUTH"
     if r in ["KMPE", "KMP/E", "KMP EAST"]: return "KMP EAST"
-    if r in ["KMP HQ", "KMP HEADQUARTERS"]: return "KMP HEADQUARTERS"
+    if r in ["KMP", "KMP HQ", "KMP HEADQUARTERS", "KMP HEADQUATERS"]: return "KMP HEADQUARTERS"
     if r in ["POLICE HQ", "POLICE HEADQUARTERS", "NAGURU"]: return "POLICE HEADQUARTERS"
     return r
 
