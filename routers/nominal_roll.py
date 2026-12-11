@@ -503,6 +503,11 @@ def is_invalid_roster_entry(r) -> bool:
     name = str(getattr(r, 'name', '') or '').strip().upper()
     rank = str(getattr(r, 'rank', '') or '').strip().upper()
     fnum = str(getattr(r, 'fnum', getattr(r, 'f_num', '')) or '').strip().upper()
+    pos = str(getattr(r, 'position', '') or '').strip()
+    if rank in ("M", "F", "MALE", "FEMALE") or re.match(r"^\d{4}-\d{2}-\d{2}", pos):
+        return True
+    if fnum and not re.search(r"\d", fnum):
+        return True
     combined = f"{fnum} {rank} {name}"
     if "---" in combined or "___" in combined or "===" in combined: return True
     forbidden_terms = [
@@ -515,6 +520,7 @@ def is_invalid_roster_entry(r) -> bool:
         return True
     if name in ["UNKNOWN", "", "NONE", "NAN"] and not is_uniformed_rank(rank): return True
     return False
+
 
 def parse_safe_date(val) -> Optional[date]:
     if pd.isna(val) or val is None: return None
@@ -658,8 +664,9 @@ def parseStationHierarchy(rawStation):
 
 def getOfficialRegionForStation(station_name: str, current_region: Optional[str] = None) -> str:
     norm_reg = normalize_region_name(current_region)
-    station_norm = normalize_station_name(station_name)
-    
+    parsed = parseStationHierarchy(station_name)
+    station_norm = parsed["station"]
+
     for reg_name, stationsList in REGIONAL_HIERARCHY.items():
         if station_norm in stationsList:
             return reg_name
@@ -670,14 +677,21 @@ def getOfficialRegionForStation(station_name: str, current_region: Optional[str]
         return "KMP NORTH"
     if "KMP SOUTH" in station_norm or "KMP SOUTH" in norm_reg:
         return "KMP SOUTH"
-        
+
     if station_norm in STATION_GEO_MAP:
         return STATION_GEO_MAP[station_norm]["region"]
-        
+
     return norm_reg
 
-def auto_infer_geography(station_name: str, current_region: Optional[str] = None, current_district: Optional[str] = None):
-    station_norm = normalize_station_name(station_name)
+
+def auto_infer_geography(
+    station_name: str,
+    current_region: Optional[str] = None,
+    current_district: Optional[str] = None,
+    fallback_region: Optional[str] = None,
+):
+    parsed = parseStationHierarchy(station_name)
+    station_norm = parsed["station"]
     region_norm = normalize_region_name(current_region)
     district_norm = clean_str(current_district)
 
@@ -688,15 +702,24 @@ def auto_infer_geography(station_name: str, current_region: Optional[str] = None
 
     if station_norm in STATION_GEO_MAP:
         geo = STATION_GEO_MAP[station_norm]
-        if not region_norm or region_norm in ["KMP HEADQUARTERS", "UNKNOWN"]:
+        if region_norm in ["UNASSIGNED", "KMP HEADQUARTERS", "UNKNOWN"]:
             region_norm = geo["region"]
-        if not district_norm or district_norm in ["UNKNOWN"]:
+        if not district_norm or district_norm == "UNKNOWN":
             district_norm = geo["district"]
+
+    if region_norm in ["UNASSIGNED", "UNKNOWN"] and district_norm == "MUKONO":
+        region_norm = "KMP EAST"
+
+    if region_norm in ["UNASSIGNED", "UNKNOWN"] and fallback_region:
+        fb = normalize_region_name(fallback_region)
+        if fb not in ["UNASSIGNED", "KMP HEADQUARTERS", "UNKNOWN"]:
+            region_norm = fb
 
     if not district_norm:
         district_norm = "KAMPALA"
 
     return region_norm, district_norm
+
 
 
 # 🟢 THE FIX: Cleanly Separated Hierarchical Jurisdiction Restrictions
