@@ -876,7 +876,7 @@ async def notify_missing_nominal_details(
 
 @router.post("/nominal-roll/bulk-upload")
 @router.post("/nominal-roll/upload")
-async def bulk_upload_nominal_roll(
+def bulk_upload_nominal_roll(
     file: Optional[UploadFile] = File(None),
     files: Optional[List[UploadFile]] = File(None),
     db: Session = Depends(get_db),
@@ -885,10 +885,12 @@ async def bulk_upload_nominal_roll(
 ):
     ActiveModel = get_active_model()
     ArchiveModel = get_archive_model()
-    
+
     file_list = []
-    if files: file_list.extend(files)
-    if file: file_list.append(file)
+    if files:
+        file_list.extend(files)
+    if file:
+        file_list.append(file)
 
     if not file_list:
         raise HTTPException(status_code=400, detail="No valid file uploaded.")
@@ -902,14 +904,15 @@ async def bulk_upload_nominal_roll(
     try:
         all_dfs = []
         for single_file in file_list:
-            contents = await single_file.read()
+            single_file.file.seek(0)
+            contents = single_file.file.read()
             filename = (single_file.filename or "").lower()
 
-            if filename.endswith(".csv"): 
+            if filename.endswith(".csv"):
                 df = pd.read_csv(io.BytesIO(contents), dtype=str)
-            elif filename.endswith((".xls", ".xlsx")): 
+            elif filename.endswith((".xls", ".xlsx")):
                 df = pd.read_excel(io.BytesIO(contents), dtype=str)
-            else: 
+            else:
                 continue
 
             def standardize_header(h):
@@ -917,7 +920,7 @@ async def bulk_upload_nominal_roll(
                 h = h.replace("f/no", "fnum").replace("f-no", "fnum").replace("force no", "fnum")
                 h = h.replace("d.o.b", "dob").replace("d.o.e", "doe").replace("d.o.p", "dopost")
                 return re.sub(r'[^a-z0-9]', '', h)
-                
+
             df.columns = [standardize_header(col) for col in df.columns]
             df['__source_file'] = single_file.filename
             all_dfs.append(df)
@@ -932,8 +935,18 @@ async def bulk_upload_nominal_roll(
             if col in combined_df.columns:
                 combined_df[col] = combined_df[col].apply(parse_safe_date)
 
+        # ------------------------------------------------------------------
+        # PASS 1: Parse & deduplicate all rows in memory (0 DB queries)
+        # ------------------------------------------------------------------
+        has_active_f_num = hasattr(ActiveModel, 'f_num')
+        has_active_fnum = hasattr(ActiveModel, 'fnum')
+        valid_cols = {c.key for c in ActiveModel.__table__.columns}
+        parsed_by_fnum = {}
+
         for idx, row in combined_df.iterrows():
-            fnum_val = aggressive_clean_text(row.get("fnum") or row.get("forceno") or row.get("forcenumber") or row.get("fileno") or row.get("fno"))
+            fnum_val = aggressive_clean_text(
+                row.get("fnum") or row.get("forceno") or row.get("forcenumber") or row.get("fileno") or row.get("fno")
+            )
             ipps_val = clean_numeric(row.get("ipps") or row.get("ippsno") or row.get("ippsnumber"))
             nin_val = clean_nin(row.get("nin") or row.get("nationalid") or row.get("ninno"))
             rank_val = aggressive_clean_text(row.get("rank"))
@@ -941,10 +954,13 @@ async def bulk_upload_nominal_roll(
             source_filename = row.get("__source_file", "Batch Upload")
 
             row_text_signature = f"{fnum_val or ''} {rank_val or ''} {name_val or ''}".upper()
-            
+
             if (
                 not fnum_val and not rank_val and (not name_val or name_val == "UNKNOWN")
-            ) or any(term in row_text_signature for term in ["DEPARTMENT", "POL. POST", "POLICE POST", "SECTION", "DIV HEADQUARTERS", "OC STATION", "---", "___", "CANINE UNIT", "BUSEGA"]):
+            ) or any(
+                term in row_text_signature
+                for term in ["DEPARTMENT", "POL. POST", "POLICE POST", "SECTION", "DIV HEADQUARTERS", "OC STATION", "---", "___", "CANINE UNIT", "BUSEGA"]
+            ):
                 continue
 
             if rank_val and any(stn_term in rank_val for stn_term in ["STATION", "POST", "DIV", "UNIT", "HQ", "HEADQUARTERS"]):
@@ -954,15 +970,21 @@ async def bulk_upload_nominal_roll(
                 if is_uniformed_rank(rank_val):
                     skipped_blank.append(f"[{source_filename}] Row {idx+2}: {rank_val} {name_val} (Missing F/No)")
                     continue
-                elif ipps_val: fnum_val = f"CIV-IPPS-{ipps_val}"
-                elif nin_val: fnum_val = f"CIV-NIN-{nin_val}"
-                else: 
+                elif ipps_val:
+                    fnum_val = f"CIV-IPPS-{ipps_val}"
+                elif nin_val:
+                    fnum_val = f"CIV-NIN-{nin_val}"
+                else:
                     skipped_blank.append(f"[{source_filename}] Row {idx+2}: {name_val or 'Unknown'} (Missing F/No, IPPS, & NIN)")
-                    continue 
+                    continue
 
             clean_fnum = fnum_val
             stn_val = normalize_station_name(row.get("station") or current_user.station or "HQ")
-            reg_val, dist_val = auto_infer_geography(stn_val, aggressive_clean_text(row.get("region")), aggressive_clean_text(row.get("district")))
+            reg_val, dist_val = auto_infer_geography(
+                stn_val,
+                aggressive_clean_text(row.get("region")),
+                aggressive_clean_text(row.get("district"))
+            )
 
             dob_val = row.get("dob") if isinstance(row.get("dob"), date) else parse_safe_date(row.get("dob") or row.get("dateofbirth"))
             doe_val = row.get("doe") if isinstance(row.get("doe"), date) else parse_safe_date(row.get("doe") or row.get("dateofenlistment"))
@@ -1002,50 +1024,81 @@ async def bulk_upload_nominal_roll(
                 elif isinstance(value, float) and math.isnan(value):
                     officer_payload[key] = None
 
-            if hasattr(ActiveModel, 'f_num'): officer_payload['f_num'] = clean_fnum
-            if hasattr(ActiveModel, 'fnum'): officer_payload['fnum'] = clean_fnum
+            if has_active_f_num:
+                officer_payload['f_num'] = clean_fnum
+            if has_active_fnum:
+                officer_payload['fnum'] = clean_fnum
 
-            fnum_filter = []
-            if hasattr(ActiveModel, 'f_num'): fnum_filter.append(func.trim(func.upper(ActiveModel.f_num)) == clean_fnum)
-            if hasattr(ActiveModel, 'fnum'): fnum_filter.append(func.trim(func.upper(ActiveModel.fnum)) == clean_fnum)
+            # If duplicate Force Number appears in the same upload batch, merge non-empty fields
+            if clean_fnum in parsed_by_fnum:
+                for k, v in officer_payload.items():
+                    if v is not None:
+                        parsed_by_fnum[clean_fnum][k] = v
+            else:
+                parsed_by_fnum[clean_fnum] = officer_payload
 
-            existing = db.query(ActiveModel).filter(or_(*fnum_filter)).first()
+        # ------------------------------------------------------------------
+        # PASS 2: Pre-fetch existing Active & Archive records in 2 queries
+        # ------------------------------------------------------------------
+        incoming_fnums = list(parsed_by_fnum.keys())
+        existing_active_map = {}
 
+        if incoming_fnums:
+            active_filters = []
+            if has_active_f_num:
+                active_filters.append(func.trim(func.upper(ActiveModel.f_num)).in_(incoming_fnums))
+            if has_active_fnum:
+                active_filters.append(func.trim(func.upper(ActiveModel.fnum)).in_(incoming_fnums))
+
+            for rec in db.query(ActiveModel).filter(or_(*active_filters)).all():
+                key = str(getattr(rec, 'f_num', getattr(rec, 'fnum', '')) or '').strip().upper()
+                if key:
+                    existing_active_map[key] = rec
+
+        new_candidate_fnums = [f for f in incoming_fnums if f not in existing_active_map]
+        archived_fnums_set = set()
+
+        if new_candidate_fnums:
+            arc_filters = []
+            if hasattr(ArchiveModel, 'f_num'):
+                arc_filters.append(func.trim(func.upper(ArchiveModel.f_num)).in_(new_candidate_fnums))
+            if hasattr(ArchiveModel, 'fnum'):
+                arc_filters.append(func.trim(func.upper(ArchiveModel.fnum)).in_(new_candidate_fnums))
+
+            if arc_filters:
+                for arc in db.query(ArchiveModel).filter(or_(*arc_filters)).all():
+                    key = str(getattr(arc, 'f_num', getattr(arc, 'fnum', '')) or '').strip().upper()
+                    if key:
+                        archived_fnums_set.add(key)
+
+        # ------------------------------------------------------------------
+        # PASS 3: Apply updates + bulk insert + single commit
+        # ------------------------------------------------------------------
+        to_insert = []
+
+        for clean_fnum, officer_payload in parsed_by_fnum.items():
+            existing = existing_active_map.get(clean_fnum)
             if existing:
                 for k, v in officer_payload.items():
                     if hasattr(existing, k) and v is not None:
                         setattr(existing, k, v)
                 updated_count += 1
+            elif clean_fnum in archived_fnums_set:
+                safe_payload_json = {
+                    k: (v.isoformat() if isinstance(v, (date, datetime)) else v)
+                    for k, v in officer_payload.items()
+                }
+                skipped_archived.append({
+                    "display": f"{officer_payload['rank']} {officer_payload['name']} ({clean_fnum})",
+                    "fnum": clean_fnum,
+                    "payload": safe_payload_json
+                })
             else:
-                arc_filter = []
-                if hasattr(ArchiveModel, 'f_num'): arc_filter.append(func.trim(func.upper(ArchiveModel.f_num)) == clean_fnum)
-                if hasattr(ArchiveModel, 'fnum'): arc_filter.append(func.trim(func.upper(ArchiveModel.fnum)) == clean_fnum)
-                
-                is_archived = db.query(ArchiveModel).filter(or_(*arc_filter)).first()
-                
-                if is_archived:
-                    safe_payload_json = {}
-                    for k, v in officer_payload.items():
-                        if isinstance(v, (date, datetime)): safe_payload_json[k] = v.isoformat()
-                        else: safe_payload_json[k] = v
-                        
-                    entry_obj = {
-                        "display": f"{officer_payload['rank']} {officer_payload['name']} ({clean_fnum})",
-                        "fnum": clean_fnum,
-                        "payload": safe_payload_json
-                    }
-                    
-                    if not any(isinstance(x, dict) and x.get('fnum') == clean_fnum for x in skipped_archived):
-                        skipped_archived.append(entry_obj)
-                    continue
-                    
-                valid_cols = [c.key for c in ActiveModel.__table__.columns]
-                safe_payload = {k: v for k, v in officer_payload.items() if k in valid_cols}
-                new_entry = ActiveModel(**safe_payload)
-                db.add(new_entry)
+                to_insert.append({k: v for k, v in officer_payload.items() if k in valid_cols})
                 inserted_count += 1
-            
-            db.flush()
+
+        if to_insert:
+            db.bulk_insert_mappings(ActiveModel, to_insert)
 
         db.commit()
 
@@ -1065,10 +1118,13 @@ async def bulk_upload_nominal_roll(
             "skipped_blank": skipped_blank
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         db.rollback()
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=f"Bulk Nominal Roll Upload Failed: {str(e)}")
+
 
 @router.post("/nominal-roll")
 def create_Nominal_Roll(

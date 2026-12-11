@@ -1407,8 +1407,101 @@ def set_commander_status(
     }
 
 # ==========================================================
-# 17. CHARGE OFFICE PROVISIONING (ALL STATIONS/POSTS + OC IMPRINT)
+# 17. CHARGE OFFICE PROVISIONING (HIERARCHICAL SCOPE + OC IMPRINT)
 # ==========================================================
+def get_charge_office_provisioning_scope(current_user: models.Users, db: Session) -> Dict[str, Any]:
+    """
+    Determines Charge Office provisioning authority:
+    - GLOBAL: Super Admin / Assistant Super Admin
+    - REGIONAL: RPC, Deputy RPC, Regional HR, Regional Admin
+    - DIVISION: DPC, OC CID, Division OC Station, Division Admin
+    - STATION: Smaller Station OCs, OC Post, Station Admin
+    """
+    delegation = verify_admin_delegation(current_user, db)
+    role = str(current_user.role or "").strip().upper()
+    pos = str(current_user.position or "").strip().upper()
+    user_reg = str(current_user.region or "").strip().upper()
+    user_div = str(current_user.division or current_user.station or "").strip().upper()
+    user_stn = str(current_user.station or "").strip().upper()
+
+    if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"] or delegation["is_global"]:
+        return {"allowed": True, "scope": "GLOBAL", "region": None, "division": None, "station": None}
+
+    is_regional_authority = (
+        role in ["RPC", "DEPUTY_RPC", "D_RPC", "REGIONAL_ADMIN", "REGIONAL_HR"]
+        or any(
+            k in pos
+            for k in (
+                "RPC",
+                "DEPUTY RPC",
+                "D/RPC",
+                "DEP RPC",
+                "REGIONAL HR",
+                "REGIONAL HUMAN RESOURCE",
+                "REGIONAL ADMIN",
+            )
+        )
+    )
+    if is_regional_authority and user_reg:
+        return {"allowed": True, "scope": "REGIONAL", "region": user_reg, "division": None, "station": None}
+
+    is_division_authority = (
+        role in ["DPC", "DIVISION_ADMIN", "OC_CID"]
+        or any(
+            k in pos
+            for k in (
+                "DPC",
+                "DIVISION COMMANDER",
+                "DIV COMDR",
+                "OC CID",
+                "O/C CID",
+                "OC DIV",
+                "OC DIVISION",
+            )
+        )
+        or (
+            any(k in pos for k in ("OC STATION", "OC/STATION", "O/C STATION"))
+            and bool(user_div)
+            and user_div == user_stn
+        )
+    )
+    if is_division_authority and (user_div or user_stn):
+        return {
+            "allowed": True,
+            "scope": "DIVISION",
+            "region": user_reg,
+            "division": user_div or user_stn,
+            "station": user_stn,
+        }
+
+    is_station_or_post_oc = (
+        role in ["STATION_ADMIN", "OC"]
+        or any(
+            k in pos
+            for k in (
+                "OC STATION",
+                "OC/STATION",
+                "O/C STATION",
+                "OC POST",
+                "OC/POST",
+                "O/C POST",
+                "OFFICER IN CHARGE",
+            )
+        )
+        or bool(re.search(r"\b(OC|O/C)\b", pos))
+    )
+    if is_station_or_post_oc and user_stn:
+        return {
+            "allowed": True,
+            "scope": "STATION",
+            "region": user_reg,
+            "division": user_div,
+            "station": user_stn,
+        }
+
+    return {"allowed": False, "scope": "NONE", "region": user_reg, "division": user_div, "station": user_stn}
+
+
 @router.get("/charge-office-stations")
 def list_all_charge_office_eligible_stations(
     region: Optional[str] = Query(default=None),
@@ -1416,15 +1509,14 @@ def list_all_charge_office_eligible_stations(
     current_user: models.Users = Depends(get_current_user),
 ):
     """
-    Returns ALL main stations, smaller stations, and police posts grouped by region
-    directly from NominalRoll + Users so any station/post can be provisioned with a Charge Office.
+    Returns eligible main stations, smaller stations, and police posts grouped by region
+    strictly within the caller's command scope (Global, Regional, Division, or Station/Post).
     """
-    delegation = verify_admin_delegation(current_user, db)
-    user_role = (current_user.role or "").strip().upper()
-    if user_role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "REGIONAL_ADMIN"] and not delegation["is_global"]:
+    scope_info = get_charge_office_provisioning_scope(current_user, db)
+    if not scope_info["allowed"]:
         raise HTTPException(
             status_code=403,
-            detail="Clearance Denied: Only Super Admins or Regional Commanders can view Charge Office provisioning rosters.",
+            detail="Clearance Denied: Only Super Admins, RPC/Deputy RPC/Regional HR, DPC/OC CID/OC Station, or Post OCs can provision Charge Office accounts.",
         )
 
     NominalModel = getattr(
@@ -1434,36 +1526,55 @@ def list_all_charge_office_eligible_stations(
     )
 
     regions_map: Dict[str, set] = {}
+    station_to_div: Dict[str, str] = {}
 
-    def _add_pair(reg_val: Optional[str], stn_val: Optional[str]):
+    def _add_pair(reg_val: Optional[str], stn_val: Optional[str], div_val: Optional[str] = None):
         r_clean = str(reg_val or "").strip().upper()
         s_clean = str(stn_val or "").strip().upper()
+        d_clean = str(div_val or "").strip().upper()
         if not r_clean or not s_clean:
             return
         if s_clean in ("HQ", "HEADQUARTERS GENERAL TOTAL", "ALL", "ALL STATIONS", "N/A", "NONE"):
             return
         regions_map.setdefault(r_clean, set()).add(s_clean)
+        if d_clean and s_clean not in station_to_div:
+            station_to_div[s_clean] = d_clean
 
-    # 1. Pull every distinct (region, station/post) from NominalRoll
+    # 1. Pull every distinct (region, station/post[, division]) from NominalRoll
     if NominalModel and hasattr(NominalModel, "region") and hasattr(NominalModel, "station"):
-        nr_rows = (
-            db.query(NominalModel.region, NominalModel.station)
-            .filter(NominalModel.region.isnot(None), NominalModel.station.isnot(None))
-            .distinct()
-            .all()
-        )
-        for r_val, s_val in nr_rows:
-            _add_pair(r_val, s_val)
+        has_div = hasattr(NominalModel, "division")
+        if has_div:
+            nr_rows = (
+                db.query(NominalModel.region, NominalModel.station, NominalModel.division)
+                .filter(NominalModel.region.isnot(None), NominalModel.station.isnot(None))
+                .distinct()
+                .all()
+            )
+            for r_val, s_val, d_val in nr_rows:
+                _add_pair(r_val, s_val, d_val)
+        else:
+            nr_rows = (
+                db.query(NominalModel.region, NominalModel.station)
+                .filter(NominalModel.region.isnot(None), NominalModel.station.isnot(None))
+                .distinct()
+                .all()
+            )
+            for r_val, s_val in nr_rows:
+                _add_pair(r_val, s_val)
 
     # 2. Merge any additional stations/posts already present in Users
     usr_rows = (
-        db.query(models.Users.region, models.Users.station)
+        db.query(models.Users.region, models.Users.station, models.Users.division)
         .filter(models.Users.region.isnot(None), models.Users.station.isnot(None))
         .distinct()
         .all()
     )
-    for r_val, s_val in usr_rows:
-        _add_pair(r_val, s_val)
+    for r_val, s_val, d_val in usr_rows:
+        _add_pair(r_val, s_val, d_val)
+
+    # Ensure caller's own station is always selectable if they are Division/Station scoped
+    if scope_info["region"] and scope_info["station"]:
+        _add_pair(scope_info["region"], scope_info["station"], scope_info["division"])
 
     # 3. Identify stations that already have a Charge Office account
     existing_co_rows = (
@@ -1482,10 +1593,29 @@ def list_all_charge_office_eligible_stations(
         if stn
     }
 
-    # 4. Scope to regional commander's region if not global
-    if not delegation["is_global"] and current_user.region:
-        allowed_reg = current_user.region.strip().upper()
-        regions_map = {k: v for k, v in regions_map.items() if k == allowed_reg}
+    # 4. Apply strict hierarchical jurisdiction filter
+    scope_level = scope_info["scope"]
+    if scope_level == "REGIONAL":
+        regions_map = {k: v for k, v in regions_map.items() if k == scope_info["region"]}
+    elif scope_level == "DIVISION":
+        allowed_reg = scope_info["region"]
+        allowed_div = scope_info["division"]
+        allowed_stn = scope_info["station"]
+        filtered = {}
+        for r_key, stn_set in regions_map.items():
+            if allowed_reg and r_key != allowed_reg:
+                continue
+            matched = {
+                s for s in stn_set
+                if s == allowed_stn or s == allowed_div or station_to_div.get(s) == allowed_div
+            }
+            if matched:
+                filtered[r_key] = matched
+        regions_map = filtered
+    elif scope_level == "STATION":
+        allowed_reg = scope_info["region"]
+        allowed_stn = scope_info["station"]
+        regions_map = {allowed_reg: {allowed_stn}} if (allowed_reg and allowed_stn) else {}
 
     if region and region.strip().upper() not in ("ALL", "ALL REGIONS"):
         target_reg = region.strip().upper()
@@ -1497,6 +1627,7 @@ def list_all_charge_office_eligible_stations(
         formatted_regions[reg_key] = [
             {
                 "station": stn,
+                "division": station_to_div.get(stn, stn),
                 "has_charge_office": stn in existing_co_map,
                 "existing_fnum": existing_co_map.get(stn),
             }
@@ -1504,6 +1635,7 @@ def list_all_charge_office_eligible_stations(
         ]
 
     return {
+        "provisioning_scope": scope_level,
         "regions": sorted(formatted_regions.keys()),
         "stations_by_region": formatted_regions,
     }
@@ -1534,16 +1666,16 @@ def create_charge_office_desk_account(
     current_user: models.Users = Depends(get_current_user),
 ):
     enforce_mutation_clearance(current_user)
-    delegation = verify_admin_delegation(current_user, db)
-    user_role = (current_user.role or "").strip().upper()
-    if user_role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "REGIONAL_ADMIN"] and not delegation["is_global"]:
+    scope_info = get_charge_office_provisioning_scope(current_user, db)
+    if not scope_info["allowed"]:
         raise HTTPException(
             status_code=403,
-            detail="Clearance Denied: Only Super Admins or Regional Commanders can provision Charge Office desk accounts.",
+            detail="Clearance Denied: Only Super Admins, RPC/Deputy RPC/Regional HR, DPC/OC CID/OC Station, or Post OCs can provision Charge Office accounts.",
         )
 
-    region = str(payload.get("region") or "").strip().upper()
+    region = str(payload.get("region") or current_user.region or "").strip().upper()
     station = str(payload.get("station") or "").strip().upper()
+    division = str(payload.get("division") or current_user.division or station).strip().upper()
     password = str(payload.get("password") or "").strip()
 
     if not region or not station:
@@ -1551,10 +1683,31 @@ def create_charge_office_desk_account(
     if len(password) < 8:
         raise HTTPException(status_code=400, detail="Charge Office desk password must be at least 8 characters.")
 
-    if not delegation["is_global"] and current_user.region and region != current_user.region.strip().upper():
-        raise HTTPException(status_code=403, detail="Jurisdiction Denied: Station belongs outside your regional command.")
+    # Enforce strict jurisdictional boundaries
+    scope_level = scope_info["scope"]
+    if scope_level == "REGIONAL":
+        if region != scope_info["region"]:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Jurisdiction Denied: You can only create Charge Office accounts within {scope_info['region']}.",
+            )
+    elif scope_level == "DIVISION":
+        if region != scope_info["region"] or (
+            station != scope_info["station"]
+            and station != scope_info["division"]
+            and division != scope_info["division"]
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Jurisdiction Denied: You can only create Charge Office accounts for {scope_info['division']} Division and its subordinate stations/posts.",
+            )
+    elif scope_level == "STATION":
+        if region != scope_info["region"] or station != scope_info["station"]:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Jurisdiction Denied: You can only create a Charge Office account for your own station/post ({scope_info['station']}).",
+            )
 
-    # Strip boilerplate words so the desk ID stays short and readable (keeps POST names distinct)
     short_stn = re.sub(
         r"\b(POLICE\s+STATION|POLICE\s+POST|HEADQUARTERS|DIVISION|STATION|HQ|DIV)\b",
         "",
@@ -1584,7 +1737,7 @@ def create_charge_office_desk_account(
         rank="DESK",
         sex="MALE",
         region=region,
-        division=station,
+        division=division,
         station=station,
         position="CHARGE OFFICE",
         email=str(payload.get("email") or "").strip() or None,
@@ -1605,6 +1758,10 @@ def create_charge_office_desk_account(
             "log_daily_lockup": True,
             "acc_exhibits": True,
             "log_exhibits": True,
+            "acc_stats": True,
+            "log_stats": True,
+            "acc_ops": True,
+            "log_ops": True,
             "_imprinted_oc_station": imprinted_oc,
         },
     )
@@ -1618,7 +1775,7 @@ def create_charge_office_desk_account(
         new_desk,
         "CHARGE_OFFICE_PROVISIONED",
         current_user.fnum,
-        f"Dedicated Charge Office desk account {desk_fnum} created for {station} ({region}). Imprinted OC: {oc_summary}.",
+        f"Dedicated Charge Office desk account {desk_fnum} created for {station} ({region}) by {current_user.fnum} [{scope_level}]. Imprinted OC: {oc_summary}.",
     )
 
     db.add(new_desk)
@@ -1631,13 +1788,14 @@ def create_charge_office_desk_account(
         action_type="CREATE",
         module="USER_ACCOUNTS",
         target_id=desk_fnum,
-        changes_summary=f"Provisioned dedicated Charge Office desk account {desk_fnum} for {station} ({region}) | Imprinted OC: {oc_summary}.",
+        changes_summary=f"Provisioned dedicated Charge Office desk account {desk_fnum} for {station} ({region}) [{scope_level}] | Imprinted OC: {oc_summary}.",
     )
 
     return {
         "status": "success",
         "fnum": desk_fnum,
         "station": station,
+        "division": division,
         "region": region,
         "oc_station": imprinted_oc,
         "message": f"Dedicated Charge Office account '{desk_fnum}' created and active (OC: {oc_summary}).",

@@ -1226,8 +1226,24 @@ const handleNotifyFlaggedGroup = async (dryRunMode = true) => {
                  
                 <div className="relative group inline-block w-full">
                   <div className="w-full">
-                    <BulkNominalRollUpload multiple onUploadSuccess={() => window.location.reload()} />
+                    <BulkNominalRollUpload
+                      multiple
+                      onUploadSuccess={async () => {
+                        try {
+                          const res = await authFetch('/api/v1/nominal-roll');
+                          if (res.ok) {
+                            const fresh = await res.json();
+                            setNominal_Rolls(
+                              Array.isArray(fresh) ? fresh : (fresh.items || fresh.data || [])
+                            );
+                          }
+                        } catch {
+                          window.location.reload();
+                        }
+                      }}
+                    />
                   </div>
+
 
                   <div className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 hidden group-hover:block z-50 bg-slate-900 text-white p-4 rounded-xl shadow-2xl border border-slate-700 animate-in fade-in zoom-in-95 duration-150 pointer-events-none w-[460px] sm:w-[520px]">
                     <p className="text-xs font-extrabold text-blue-400 uppercase tracking-wider mb-2 border-b border-slate-800 pb-1.5 flex items-center justify-between">
