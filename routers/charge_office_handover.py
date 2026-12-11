@@ -1,6 +1,6 @@
 # routers/charge_office_handover.py
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -380,6 +380,16 @@ def derive_next_sd_ref(db: Session, HandoverModel, station: str, date_recorded: 
     return f"{next_serial}/{clean_date}"
 
 
+def _parse_sd_date(date_str: Optional[str]):
+    raw = str(date_str or "").strip()
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(raw, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
 @router.get("/next-sd-ref")
 def get_next_charge_office_sd_ref(
     date_recorded: Optional[str] = Query(default=None),
@@ -403,6 +413,12 @@ def get_next_charge_office_sd_ref(
 def list_charge_office_handovers(
     region: Optional[str] = Query(default=None),
     station: Optional[str] = Query(default=None),
+    period: Optional[str] = Query(
+        default="1_YEAR",
+        description="Time window: TODAY, YESTERDAY, 7_DAYS, 30_DAYS, 90_DAYS, 1_YEAR",
+    ),
+    date_from: Optional[str] = Query(default=None, description="Start date DD/MM/YYYY or YYYY-MM-DD"),
+    date_to: Optional[str] = Query(default=None, description="End date DD/MM/YYYY or YYYY-MM-DD"),
     db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(_current_user_dep),
 ):
@@ -432,7 +448,59 @@ def list_charge_office_handovers(
     else:
         query = query.filter(func.upper(HandoverModel.station).in_(_station_variants(user_station)))
 
-    rows = query.order_by(HandoverModel.id.desc()).limit(500).all()
+    rows = query.order_by(HandoverModel.id.desc()).limit(2500).all()
+
+    today_eat = get_eat_now_naive().date()
+    min_allowed_date = today_eat - timedelta(days=365)
+
+    start_date = _parse_sd_date(date_from)
+    end_date = _parse_sd_date(date_to)
+    period_key = str(period or "1_YEAR").strip().upper()
+
+    if not start_date and not end_date:
+        if period_key == "TODAY":
+            start_date = today_eat
+            end_date = today_eat
+        elif period_key == "YESTERDAY":
+            start_date = today_eat - timedelta(days=1)
+            end_date = today_eat - timedelta(days=1)
+        elif period_key in ("7_DAYS", "WEEK", "7D"):
+            start_date = today_eat - timedelta(days=6)
+            end_date = today_eat
+        elif period_key in ("30_DAYS", "MONTH", "30D"):
+            start_date = today_eat - timedelta(days=29)
+            end_date = today_eat
+        elif period_key in ("90_DAYS", "QUARTER", "90D"):
+            start_date = today_eat - timedelta(days=89)
+            end_date = today_eat
+        else:
+            start_date = min_allowed_date
+            end_date = today_eat
+
+    if start_date and start_date < min_allowed_date and not date_from:
+        start_date = min_allowed_date
+
+    filtered_rows = []
+    for r in rows:
+        rec_date = _parse_sd_date(r.date_recorded) or (
+            r.created_at.date() if getattr(r, "created_at", None) else None
+        )
+        if rec_date:
+            if start_date and rec_date < start_date:
+                continue
+            if end_date and rec_date > end_date:
+                continue
+        filtered_rows.append(r)
+
+    filtered_rows.sort(
+        key=lambda r: (
+            _parse_sd_date(r.date_recorded)
+            or (r.created_at.date() if getattr(r, "created_at", None) else min_allowed_date),
+            r.id or 0,
+        ),
+        reverse=True,
+    )
+
     return [
         {
             "id": r.id,
@@ -447,7 +515,7 @@ def list_charge_office_handovers(
             "created_by_account": r.created_by_account,
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
-        for r in rows
+        for r in filtered_rows
     ]
 
 

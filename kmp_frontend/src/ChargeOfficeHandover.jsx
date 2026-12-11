@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  Shield, Clock, FileText, RadioReceiver, RefreshCw,
+  Shield, FileText, RadioReceiver, RefreshCw,
   Send, CheckCircle, AlertTriangle, Lock, Unlock, Home, Plus, X
 } from 'lucide-react';
 import { authFetch, clearAuthSession } from './api';
@@ -12,6 +12,15 @@ const HANDOVER_DISTINCTIONS = [
 ];
 
 const CHARGE_OFFICE_ITEM_TAGS = ['WEAPONS', 'KEYS', 'MONEY', 'ARTICLES'];
+
+const TIME_PERIOD_OPTIONS = [
+  { value: 'TODAY', label: 'Today Only' },
+  { value: 'YESTERDAY', label: 'Yesterday (Previous Day)' },
+  { value: '7_DAYS', label: 'Last 7 Days' },
+  { value: '30_DAYS', label: 'Last 30 Days' },
+  { value: '90_DAYS', label: 'Last 90 Days' },
+  { value: '1_YEAR', label: 'Up to 1 Year (365 Days)' }
+];
 
 const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver = false }) => {
   const role = String(currentUser?.role || '').trim().toUpperCase();
@@ -65,6 +74,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const [activeStationsGodView, setActiveStationsGodView] = useState([]);
   const [filterRegion, setFilterRegion] = useState('ALL REGIONS');
   const [filterStation, setFilterStation] = useState('ALL STATIONS');
+  const [timePeriod, setTimePeriod] = useState('30_DAYS');
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -120,12 +130,13 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     setSelectedTags((prev) => prev.filter((item) => item !== tag));
   };
 
-  const loadHandoverData = async () => {
+  const loadHandoverData = async (periodOverride = timePeriod) => {
     if (!currentUser) return;
     setLoading(true);
     try {
+      const handoversUrl = `/api/v1/charge-office/handovers?period=${encodeURIComponent(periodOverride || '1_YEAR')}`;
       const promises = [
-        authFetch('/api/v1/charge-office/handovers').catch(() => null),
+        authFetch(handoversUrl).catch(() => null),
         isChargeOffice
           ? authFetch('/api/v1/auth/charge-office/context').catch(() => null)
           : Promise.resolve(null),
@@ -164,8 +175,8 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   };
 
   useEffect(() => {
-    loadHandoverData();
-  }, [currentUser?.fnum, isChargeOffice, isGodMode]);
+    loadHandoverData(timePeriod);
+  }, [currentUser?.fnum, isChargeOffice, isGodMode, timePeriod]);
 
   useEffect(() => {
     const cleanDate = (formData.date_recorded || '').trim();
@@ -202,6 +213,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     activeSession?.officer_signature ||
     (activeDeskLabel ? `${currentUser?.fnum || ''} • ${activeDeskLabel}` : (currentUser?.fnum || ''));
 
+  const activeOcStation = coContext?.oc_station || activeSession?.oc_station || null;
   const activeDutyOfficer = activeSession?.duty_officer || null;
   const activeSdConstable = activeSession?.sd_constable || null;
   const activeAdditionalPersonnel =
@@ -303,7 +315,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         time_recorded: nowEAT(),
         handover_narrative: ''
       }));
-      await loadHandoverData();
+      await loadHandoverData(timePeriod);
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     } finally {
@@ -378,7 +390,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={loadHandoverData}
+            onClick={() => loadHandoverData(timePeriod)}
             className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold border border-slate-600 flex items-center gap-1.5 cursor-pointer"
           >
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
@@ -448,7 +460,6 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                       <span className="font-bold">SD Constable:</span> {st.sd_constable?.fnum} {st.sd_constable?.rank} {st.sd_constable?.name || 'N/A'}
                     </div>
 
-                    {/* Individual Verified Desks (Desk 1–5) */}
                     {Array.isArray(st.desks) && st.desks.length > 0 && (
                       <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-1">
                         <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-400">
@@ -553,7 +564,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             )}
 
-            {coContext?.oc_station && (
+            {activeOcStation && (
               <div className="bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl p-3 text-xs">
                 <div className="flex items-center justify-between text-[10px] font-extrabold uppercase text-slate-500">
                   <span className="flex items-center gap-1">
@@ -562,8 +573,8 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   <span>Locked</span>
                 </div>
                 <div className="font-black text-slate-700 dark:text-slate-200 mt-1">
-                  {coContext.oc_station.fnum ? `${coContext.oc_station.fnum} • ` : ''}
-                  {coContext.oc_station.rank} {coContext.oc_station.name}
+                  {activeOcStation.fnum ? `${activeOcStation.fnum} • ` : ''}
+                  {activeOcStation.rank} {activeOcStation.name || 'UNASSIGNED OC STATION'}
                 </div>
               </div>
             )}
@@ -707,12 +718,11 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             </div>
 
-            {/* Record Tags + Custom Category */}
+            {/* Optional Record Item Tags */}
             <div className="space-y-2">
-              <label className="block text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase">
+              <label className="block text-[10px] font-extrabold text-slate-500 uppercase">
                 For-Record Item Tags (Optional — Not Formal Exhibits)
               </label>
-
               <div className="flex flex-wrap gap-1.5">
                 {CHARGE_OFFICE_ITEM_TAGS.map((tag) => {
                   const active = selectedTags.includes(tag);
@@ -721,51 +731,36 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                       key={tag}
                       type="button"
                       onClick={() => toggleTag(tag)}
-                      className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase border transition cursor-pointer ${
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border cursor-pointer transition ${
                         active
-                          ? 'bg-amber-500 text-slate-950 border-amber-400'
-                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:bg-slate-200'
-                      }`}
-                    >
-                      {active ? `✓ ${tag}` : `+ ${tag}`}
-                    </button>
-                  );
-                })}
-
-                {customTags.map((tag) => {
-                  const active = selectedTags.includes(tag);
-                  return (
-                    <span
-                      key={tag}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase border ${
-                        active
-                          ? 'bg-blue-600 text-white border-blue-500'
+                          ? 'bg-amber-500 text-slate-950 border-amber-600'
                           : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-600'
                       }`}
                     >
-                      <button type="button" onClick={() => toggleTag(tag)} className="cursor-pointer">
-                        {active ? `✓ ${tag}` : `+ ${tag}`}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveCustomTag(tag)}
-                        title="Remove custom category"
-                        className="hover:text-red-300 cursor-pointer"
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
+                      {active ? '✓ ' : '+ '}
+                      {tag}
+                    </button>
                   );
                 })}
-
+                {customTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="px-2 py-1 rounded-lg text-[10px] font-black uppercase bg-blue-600 text-white flex items-center gap-1"
+                  >
+                    {tag}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCustomTag(tag)}
+                      className="cursor-pointer"
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
                 <button
                   type="button"
                   onClick={() => setShowCustomInput((prev) => !prev)}
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase border transition cursor-pointer flex items-center gap-1 ${
-                    showCustomInput
-                      ? 'bg-slate-900 text-amber-400 border-slate-700'
-                      : 'bg-white dark:bg-slate-800 text-blue-700 dark:text-blue-400 border-blue-300 dark:border-blue-700 hover:bg-blue-50'
-                  }`}
+                  className="px-2.5 py-1 rounded-lg text-[10px] font-black uppercase bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200 flex items-center gap-1 cursor-pointer"
                 >
                   <Plus size={11} /> Others / Custom
                 </button>
@@ -775,63 +770,68 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                 <div className="flex items-center gap-2 pt-1">
                   <input
                     type="text"
-                    placeholder="Custom category (e.g. RADIOS, REGISTERS, VEHICLE)..."
                     value={customTagDraft}
-                    onChange={(e) => setCustomTagDraft(e.target.value.toUpperCase())}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        handleAddCustomTag();
-                      }
-                    }}
-                    className="flex-1 p-2 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
+                    onChange={(e) => setCustomTagDraft(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), handleAddCustomTag())}
+                    placeholder="e.g. RADIOS, STAMPS..."
+                    className="flex-1 p-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
                   />
                   <button
                     type="button"
                     onClick={handleAddCustomTag}
-                    className="px-3 py-2 bg-blue-700 hover:bg-blue-800 text-white rounded-lg text-[11px] font-extrabold uppercase cursor-pointer shrink-0"
+                    className="px-3 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold cursor-pointer"
                   >
-                    + Add
+                    Add
                   </button>
                 </div>
               )}
             </div>
 
-            {/* Detailed Narrative */}
+            {/* Narrative */}
             <div>
               <label className="block text-[11px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
                 Detailed Charge Office Facts (Handover / Takeover / Property or Item) *
               </label>
               <textarea
-                rows={6}
-                required
-                placeholder="Write full facts of the duty handover, duty takeover, or property/item handed over or received at the Charge Office, including officers involved, descriptions, quantities/serials, and SD remarks..."
+                rows={5}
                 value={formData.handover_narrative}
                 onChange={(e) => setFormData({ ...formData, handover_narrative: e.target.value })}
-                className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-medium text-slate-900 dark:text-white leading-relaxed"
+                placeholder="Write full facts of the duty handover, duty takeover, or property/item handed over or received at the Charge Office, including officers involved, descriptions, quantities/serials, and SD remarks..."
+                className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
               />
             </div>
 
             <button
               type="submit"
               disabled={submitting || isReadOnlyObserver}
-              className="w-full py-3 bg-blue-700 hover:bg-blue-800 disabled:bg-slate-400 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl shadow-md flex items-center justify-center gap-2 transition cursor-pointer"
+              className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow cursor-pointer transition"
             >
-              <Send size={15} />
-              {submitting ? 'Recording Entry...' : `Record ${formData.shift_label}`}
+              <Send size={14} />
+              {submitting ? 'Recording...' : `Record ${formData.shift_label}`}
             </button>
           </form>
         </div>
 
         {/* Right Ledger */}
-        <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col">
+        <div className="lg:col-span-7 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">
           <div className="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-2">
-              <Clock size={16} className="text-amber-400" />
+            <span className="text-xs font-extrabold uppercase tracking-wider">
               Charge Office Handover Ledger ({filteredHandovers.length})
             </span>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <select
+                value={timePeriod}
+                onChange={(e) => setTimePeriod(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-amber-300 text-xs font-bold border border-slate-600 focus:outline-none focus:border-amber-400"
+              >
+                {TIME_PERIOD_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+
               {isGodMode && (
                 <>
                   <select
@@ -840,68 +840,69 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                       setFilterRegion(e.target.value);
                       setFilterStation('ALL STATIONS');
                     }}
-                    className="bg-slate-800 text-white text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-slate-600"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-bold border border-slate-600"
                   >
-                    {distinctRegions.map((r) => (
-                      <option key={r} value={r}>{r}</option>
+                    {distinctRegions.map((reg) => (
+                      <option key={reg} value={reg}>{reg}</option>
                     ))}
                   </select>
                   <select
                     value={filterStation}
                     onChange={(e) => setFilterStation(e.target.value)}
-                    className="bg-slate-800 text-white text-[11px] font-bold px-2.5 py-1.5 rounded-lg border border-slate-600"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-bold border border-slate-600"
                   >
-                    {distinctStations.map((s) => (
-                      <option key={s} value={s}>{s}</option>
+                    {distinctStations.map((stn) => (
+                      <option key={stn} value={stn}>{stn}</option>
                     ))}
                   </select>
                 </>
               )}
+
               <input
                 type="text"
-                placeholder="Search SD Ref, type, details..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="bg-slate-800 text-white placeholder-slate-400 text-[11px] px-3 py-1.5 rounded-lg border border-slate-600"
+                placeholder="Search SD Ref, type, details..."
+                className="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs border border-slate-600 focus:outline-none focus:border-amber-400"
               />
             </div>
           </div>
 
-          <div className="overflow-auto max-h-[640px] divide-y divide-slate-200 dark:divide-slate-800">
+          <div className="p-4 space-y-3 max-h-[780px] overflow-y-auto">
             {filteredHandovers.length === 0 ? (
-              <div className="p-10 text-center text-xs text-slate-500">
-                No Charge Office handover records found for this scope.
-              </div>
+              <p className="text-xs text-slate-500 text-center py-8">
+                No Charge Office handover entries match the selected time window or filter.
+              </p>
             ) : (
-              filteredHandovers.map((entry, idx) => (
+              filteredHandovers.map((item) => (
                 <div
-                  key={entry.id || idx}
-                  className="p-4 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors space-y-2"
+                  key={item.id || `${item.sd_ref}-${item.time_recorded}`}
+                  className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 space-y-2"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-black text-xs text-blue-700 dark:text-blue-400">
-                        SD Ref: {entry.sd_ref}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-black text-blue-700 dark:text-blue-400 uppercase">
+                        SD REF: {item.sd_ref}
                       </span>
-                      <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300">
-                        {entry.shift_label || 'DUTY HANDOVER'}
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 uppercase">
+                        {item.shift_label || 'DUTY HANDOVER'}
                       </span>
                       <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300 uppercase">
-                        {entry.station} ({entry.region})
+                        {item.station} ({item.region})
                       </span>
                     </div>
-                    <span className="text-[11px] font-semibold text-slate-500">
-                      {entry.date_recorded} • {entry.time_recorded}
+                    <span className="text-[11px] font-mono font-bold text-slate-500 dark:text-slate-400">
+                      {item.date_recorded} • {item.time_recorded}
                     </span>
                   </div>
 
-                  <p className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed bg-slate-50 dark:bg-slate-800/80 p-3 rounded-lg border border-slate-200 dark:border-slate-700">
-                    {entry.handover_narrative}
+                  <p className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-line leading-relaxed">
+                    {item.handover_narrative}
                   </p>
 
-                  <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 flex flex-wrap justify-between gap-2">
-                    <span>Signed By / Desk: {entry.created_by_account || 'CHARGE_OFFICE'}</span>
-                    <span>Division: {entry.division || entry.station}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-700 text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                    <span>Signed By / Desk: {item.created_by_account || 'CHARGE_OFFICE'}</span>
+                    {item.division && <span>Division: {item.division}</span>}
                   </div>
                 </div>
               ))

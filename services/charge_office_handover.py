@@ -59,6 +59,8 @@ def normalize_ug_phone(phone_str: Optional[str]) -> str:
     digits = re.sub(r"\D", "", str(phone_str or ""))
     if not digits:
         return ""
+    if digits.startswith("2560") and len(digits) == 13:
+        return f"+256{digits[4:]}"
     if digits.startswith("256") and len(digits) == 12:
         return f"+{digits}"
     if digits.startswith("0") and len(digits) == 10:
@@ -67,7 +69,6 @@ def normalize_ug_phone(phone_str: Optional[str]) -> str:
         return f"+256{digits}"
     raw = str(phone_str or "").strip()
     return raw if raw.startswith("+") else f"+{digits}"
-
 
 def mask_phone(phone_str: Optional[str]) -> str:
     clean = str(phone_str or "").strip()
@@ -240,7 +241,7 @@ def resolve_station_oc_from_nominal_roll(
         "fnum": "",
         "rank": "",
         "name": "UNASSIGNED OC STATION",
-        "position": "OC STATION",
+        "position": "OC",
         "station": clean_stn,
         "region": clean_reg,
         "locked": True,
@@ -249,30 +250,121 @@ def resolve_station_oc_from_nominal_roll(
     if not NominalModel or not clean_stn:
         return fallback
 
-    base_stn = clean_stn.replace(" POLICE STATION", "").replace(" DIVISION", "").strip()
+    base_stn = (
+        re.sub(
+            r"\b(POLICE\s+STATION|STATION|POLICE\s+POST|POST|DIVISION|DIV|HEADQUARTERS|HQ)\b",
+            "",
+            clean_stn,
+        ).strip()
+        or clean_stn
+    )
+
+    excluded_keywords = (
+        "CI",
+        "CID",
+        "OPERATIONS",
+        "OPS",
+        "TRAFFIC",
+        "DEPUTY",
+        "D/OC",
+        "DEP OC",
+    )
+
+    def _score_station_oc(rec: Any) -> int:
+        pos_raw = str(getattr(rec, "position", "") or "").strip().upper()
+        if not pos_raw:
+            return 0
+
+        tokens = set(re.split(r"[^A-Z0-9]+", pos_raw))
+        tokens.discard("")
+
+        if any(ex in tokens or ex in pos_raw for ex in excluded_keywords):
+            return 0
+
+        pos_compact = re.sub(r"\s+", " ", pos_raw).strip()
+        is_oc_position = (
+            "OC STATION" in pos_compact
+            or "OC/STATION" in pos_compact
+            or "O/C STATION" in pos_compact
+            or "O/C/STATION" in pos_compact
+            or "OC STN" in pos_compact
+            or "OC/STN" in pos_compact
+            or "OC POST" in pos_compact
+            or "OC/POST" in pos_compact
+            or "O/C POST" in pos_compact
+            or "O/C/POST" in pos_compact
+            or "OC" in tokens
+        )
+        if not is_oc_position:
+            return 0
+
+        rec_stn = str(getattr(rec, "station", "") or "").strip().upper()
+        rec_status = str(getattr(rec, "status", "") or "").strip().upper()
+
+        score = 10
+        if pos_compact in (
+            "OC STATION",
+            "OC/STATION",
+            "O/C STATION",
+            "O/C/STATION",
+            "OC POST",
+            "OC/POST",
+            "O/C POST",
+            "O/C/POST",
+            "OC",
+        ):
+            score += 30
+        elif any(
+            k in pos_compact
+            for k in ("OC STATION", "OC/STATION", "OC POST", "OC/POST")
+        ):
+            score += 20
+
+        if rec_stn == clean_stn:
+            score += 20
+        elif rec_stn == base_stn:
+            score += 15
+
+        if rec_status in ("", "ACTIVE", "ON DUTY", "PRESENT"):
+            score += 5
+
+        return score
+
     try:
-        stn_conds = [func.upper(NominalModel.station) == clean_stn]
+        stn_conds = [
+            func.upper(NominalModel.station) == clean_stn,
+            func.upper(NominalModel.station) == base_stn,
+            func.upper(NominalModel.station) == f"{base_stn} POLICE STATION",
+            func.upper(NominalModel.station) == f"{base_stn} STATION",
+            func.upper(NominalModel.station) == f"{base_stn} POLICE POST",
+            func.upper(NominalModel.station) == f"{base_stn} POST",
+        ]
         if base_stn and base_stn != clean_stn:
             stn_conds.append(func.upper(NominalModel.station).ilike(f"%{base_stn}%"))
 
         candidates = db.query(NominalModel).filter(or_(*stn_conds)).all()
+
+        best_rec = None
+        best_score = 0
         for rec in candidates:
-            pos_val = str(getattr(rec, "position", "") or "").strip().upper()
-            if (
-                "OC STATION" in pos_val
-                or "OC DIV" in pos_val
-                or re.search(r"\bOC\b", pos_val)
-            ) and ("OC CID" not in pos_val and "OC CI" not in pos_val and "OC POST" not in pos_val):
-                rec_fnum = str(getattr(rec, "f_num", getattr(rec, "fnum", "")) or "").strip().upper()
-                return {
-                    "fnum": rec_fnum,
-                    "rank": str(getattr(rec, "rank", "") or "").strip().upper(),
-                    "name": str(getattr(rec, "name", "") or "").strip().upper(),
-                    "position": pos_val,
-                    "station": str(getattr(rec, "station", clean_stn) or clean_stn).strip().upper(),
-                    "region": str(getattr(rec, "region", clean_reg) or clean_reg).strip().upper(),
-                    "locked": True,
-                }
+            s = _score_station_oc(rec)
+            if s > best_score:
+                best_score = s
+                best_rec = rec
+
+        if best_rec:
+            rec_fnum = str(
+                getattr(best_rec, "f_num", getattr(best_rec, "fnum", "")) or ""
+            ).strip().upper()
+            return {
+                "fnum": rec_fnum,
+                "rank": str(getattr(best_rec, "rank", "") or "").strip().upper(),
+                "name": str(getattr(best_rec, "name", "") or "").strip().upper(),
+                "position": str(getattr(best_rec, "position", "") or "").strip().upper(),
+                "station": str(getattr(best_rec, "station", clean_stn) or clean_stn).strip().upper(),
+                "region": str(getattr(best_rec, "region", clean_reg) or clean_reg).strip().upper(),
+                "locked": True,
+            }
     except Exception as exc:
         print(f"⚠️ Nominal Roll OC resolution warning for [{clean_stn}]: {exc}")
 
@@ -285,9 +377,23 @@ def get_station_nominal_candidates(db: Session, station: Optional[str]) -> List[
     if not NominalModel or not clean_stn:
         return []
 
-    base_stn = clean_stn.replace(" POLICE STATION", "").replace(" DIVISION", "").strip()
+    base_stn = (
+        re.sub(
+            r"\b(POLICE\s+STATION|STATION|POLICE\s+POST|POST|DIVISION|DIV|HEADQUARTERS|HQ)\b",
+            "",
+            clean_stn,
+        ).strip()
+        or clean_stn
+    )
     try:
-        stn_conds = [func.upper(NominalModel.station) == clean_stn]
+        stn_conds = [
+            func.upper(NominalModel.station) == clean_stn,
+            func.upper(NominalModel.station) == base_stn,
+            func.upper(NominalModel.station) == f"{base_stn} POLICE STATION",
+            func.upper(NominalModel.station) == f"{base_stn} STATION",
+            func.upper(NominalModel.station) == f"{base_stn} POLICE POST",
+            func.upper(NominalModel.station) == f"{base_stn} POST",
+        ]
         if base_stn and base_stn != clean_stn:
             stn_conds.append(func.upper(NominalModel.station).ilike(f"%{base_stn}%"))
 
@@ -314,6 +420,7 @@ def get_station_nominal_candidates(db: Session, station: Optional[str]) -> List[
     except Exception as exc:
         print(f"⚠️ Nominal Roll candidate lookup warning for [{clean_stn}]: {exc}")
         return []
+
 
 
 def lookup_nominal_officer(
