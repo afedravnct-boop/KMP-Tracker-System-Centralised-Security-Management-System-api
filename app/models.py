@@ -629,7 +629,7 @@ class Impounded_Exhibits(Base):
     created_at = Column(DateTime, default=get_eat_time)
 
 # ==========================================
-# 17. STATION CHARGE OFFICE HANDOVERS
+# 17. STATION CHARGE OFFICE HANDOVERS & DESK SESSIONS
 # ==========================================
 class ChargeOfficeHandover(Base):
     __tablename__ = "charge_office_handovers"
@@ -642,10 +642,65 @@ class ChargeOfficeHandover(Base):
     division = Column(String(120), nullable=True)
     date_recorded = Column(String(30), nullable=False)
     time_recorded = Column(String(30), nullable=False)
-    shift_label = Column(String(50), nullable=True)  # e.g., DAY / NIGHT
+    shift_label = Column(String(50), nullable=True)  # e.g., DUTY HANDOVER / DUTY TAKEOVER / PROPERTY/ITEM HANDOVER
     handover_narrative = Column(Text, nullable=False)
-    created_by_account = Column(String(80), nullable=True)
+    created_by_account = Column(String(160), nullable=True)
     created_at = Column(DateTime, default=get_eat_time, nullable=False)
+
+
+class ChargeOfficeDeskSession(Base):
+    __tablename__ = "charge_office_desk_sessions"
+    __table_args__ = {'extend_existing': True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    jti = Column(String(64), unique=True, index=True, nullable=False)
+    account_fnum = Column(String(64), index=True, nullable=False)   # e.g. CO-SEETA
+    station = Column(String(120), index=True, nullable=False)       # e.g. SEETA
+    region = Column(String(120), index=True, nullable=False)        # e.g. KMP EAST
+    desk_number = Column(Integer, nullable=False)                   # 1..5
+    desk_label = Column(String(32), nullable=False)                 # DESK 1..DESK 5
+
+    # Independent Desk Officer (Digital Signature Owner)
+    desk_officer_fnum = Column(String(64), nullable=True)
+    desk_officer_rank = Column(String(32), nullable=True)
+    desk_officer_name = Column(String(160), nullable=True)
+    desk_officer_phone = Column(String(32), nullable=True)
+
+    # Shift Command & Support Roster (JSON strings)
+    oc_station_json = Column(Text, nullable=True)
+    duty_officer_json = Column(Text, nullable=True)
+    sd_constable_json = Column(Text, nullable=True)
+    additional_personnel_json = Column(Text, nullable=True)
+
+    # Gateway 1 & Gateway 2 Verification State
+    otp_code = Column(String(12), nullable=True)
+    otp_expires_at = Column(DateTime, nullable=True)
+    is_verified = Column(Boolean, default=False, nullable=False)
+    verified_at = Column(DateTime, nullable=True)
+
+    # 12-Hour Shift Lock Lifecycle
+    active = Column(Boolean, default=True, index=True, nullable=False)
+    shift_started_at = Column(DateTime, default=get_eat_time, nullable=False)
+    shift_expires_at = Column(DateTime, nullable=False)
+    last_seen_at = Column(DateTime, default=get_eat_time, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+    ended_reason = Column(String(64), nullable=True)
+
+
+class ChargeOfficeShiftState(Base):
+    __tablename__ = "charge_office_shift_states"
+    __table_args__ = {'extend_existing': True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    station_key = Column(String(180), unique=True, index=True, nullable=False)
+    station = Column(String(120), nullable=False)
+    region = Column(String(120), nullable=False)
+    duty_officer_json = Column(Text, nullable=True)
+    sd_constable_json = Column(Text, nullable=True)
+    additional_personnel_json = Column(Text, nullable=True)
+    desk_officers_json = Column(Text, nullable=True)  # {"1": {...}, ..., "5": {...}}
+    updated_at = Column(DateTime, default=get_eat_time, nullable=False)
+
 
 # =====================================================================
 # CROSS-ROUTER COMPATIBILITY ALIASES (COMPREHENSIVE)
@@ -702,3 +757,6 @@ case_statements = Case_Statements
 
 ChargeOfficeHandovers = ChargeOfficeHandover
 charge_office_handovers = ChargeOfficeHandover
+ChargeOfficeShiftHandover = ChargeOfficeHandover
+ChargeOfficeDeskSessions = ChargeOfficeDeskSession
+ChargeOfficeShiftStates = ChargeOfficeShiftState

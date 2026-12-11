@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   Shield, Clock, FileText, RadioReceiver, RefreshCw,
-  Send, CheckCircle, AlertTriangle, Lock, Home, Plus, X
+  Send, CheckCircle, AlertTriangle, Lock, Unlock, Home, Plus, X
 } from 'lucide-react';
-import { authFetch } from './api';
+import { authFetch, clearAuthSession } from './api';
 
 const HANDOVER_DISTINCTIONS = [
   'DUTY HANDOVER',
@@ -68,6 +68,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [releasingDesk, setReleasingDesk] = useState(false);
   const [feedback, setFeedback] = useState(null);
   const [serverSdRef, setServerSdRef] = useState('');
 
@@ -194,6 +195,51 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     };
   }, [currentUser?.fnum, formData.date_recorded, handovers.length]);
 
+  const activeSession = coContext?.active_session || currentUser?.charge_office || null;
+  const activeDeskLabel = activeSession?.desk_label || currentUser?.desk_label || '';
+  const activeDeskOfficer = activeSession?.desk_officer || null;
+  const activeOfficerSignature =
+    activeSession?.officer_signature ||
+    (activeDeskLabel ? `${currentUser?.fnum || ''} • ${activeDeskLabel}` : (currentUser?.fnum || ''));
+
+  const activeDutyOfficer = activeSession?.duty_officer || null;
+  const activeSdConstable = activeSession?.sd_constable || null;
+  const activeAdditionalPersonnel =
+    activeSession?.additional_personnel ||
+    coContext?.additional_personnel ||
+    currentUser?.charge_office?.additional_personnel ||
+    [];
+
+  const handleReleaseDeskShift = async () => {
+    if (!isChargeOffice || isReadOnlyObserver || releasingDesk) return;
+    const confirmed = window.confirm(
+      `Confirm Shift Handover & Release ${activeDeskLabel || 'Desk'}?\n\nThis will unlock ${activeDeskLabel || 'this desk'} so the incoming shift officer can sign in and verify via their personal phone.`
+    );
+    if (!confirmed) return;
+
+    setReleasingDesk(true);
+    setFeedback(null);
+    try {
+      const res = await authFetch('/api/v1/auth/charge-office/handover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'SHIFT_HANDOVER_DESK_RELEASE' })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || 'Failed to release desk lock.');
+      }
+
+      clearAuthSession();
+      sessionStorage.removeItem('kmp_currentUser');
+      sessionStorage.removeItem('kmp_currentPage');
+      window.location.reload();
+    } catch (err) {
+      setFeedback({ type: 'error', text: err.message });
+      setReleasingDesk(false);
+    }
+  };
+
   const handleSubmitHandover = async (e) => {
     e.preventDefault();
     if (isReadOnlyObserver) return;
@@ -229,7 +275,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         time_recorded: formData.time_recorded,
         shift_label: formData.shift_label,
         handover_narrative: composedNarrative,
-        created_by_account: currentUser?.fnum || ''
+        created_by_account: activeOfficerSignature || currentUser?.fnum || ''
       };
 
       const res = await authFetch('/api/v1/charge-office/handovers', {
@@ -303,22 +349,21 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     return ['ALL STATIONS', ...Array.from(set)];
   }, [handovers, filterRegion]);
 
-  const activeAdditionalPersonnel =
-    coContext?.active_session?.additional_personnel ||
-    coContext?.additional_personnel ||
-    currentUser?.charge_office?.additional_personnel ||
-    [];
-
   return (
     <div className="p-4 md:p-6 max-w-[1550px] mx-auto space-y-6 relative z-10 animate-in fade-in duration-300">
       {/* Header Bar */}
       <div className="bg-slate-900 text-white rounded-2xl p-5 shadow-lg border border-slate-700 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <Shield className="text-amber-400" size={22} />
             <h1 className="text-lg md:text-xl font-extrabold tracking-wide uppercase">
               Charge Office Handover (Station Diary)
             </h1>
+            {isChargeOffice && activeDeskLabel && (
+              <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/50 text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider">
+                {activeDeskLabel} • Verified & Locked
+              </span>
+            )}
             {isGodMode && (
               <span className="bg-amber-500/20 text-amber-300 border border-amber-400/50 text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase tracking-wider">
                 Super Admin God Mode
@@ -361,7 +406,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </h2>
             </div>
             <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
-              Live visibility across active Charge Office desks & entries
+              Live visibility across verified Charge Office desks (1–5) & shift officers
             </span>
           </div>
 
@@ -382,7 +427,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                         {st.station}
                       </span>
                       <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
-                        {st.active_sessions_count || 1} / {st.max_concurrent_sessions || 5} Active
+                        {st.active_sessions_count || 1} / {st.max_concurrent_sessions || 5} Desks Locked
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
@@ -402,6 +447,29 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                     <div className="text-[11px] text-slate-700 dark:text-slate-300">
                       <span className="font-bold">SD Constable:</span> {st.sd_constable?.fnum} {st.sd_constable?.rank} {st.sd_constable?.name || 'N/A'}
                     </div>
+
+                    {/* Individual Verified Desks (Desk 1–5) */}
+                    {Array.isArray(st.desks) && st.desks.length > 0 && (
+                      <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-1">
+                        <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-400">
+                          Active Verified Desks
+                        </div>
+                        {st.desks.map((dk, dIdx) => (
+                          <div
+                            key={dk.jti || dIdx}
+                            className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900/70 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px]"
+                          >
+                            <span className="font-black text-slate-900 dark:text-amber-300 shrink-0">
+                              {dk.desk_label || `DESK ${dk.desk_number}`}
+                            </span>
+                            <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                              {dk.desk_officer?.rank} {dk.desk_officer?.fnum} {dk.desk_officer?.name || 'VERIFIED OFFICER'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
                     {Array.isArray(st.additional_personnel) && st.additional_personnel.length > 0 && (
                       <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-1">
                         {st.additional_personnel.map((p, pIdx) => (
@@ -426,13 +494,20 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Form */}
         <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden h-fit">
-          <div className="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between">
+          <div className="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold uppercase tracking-wider flex items-center gap-2">
               <FileText size={16} className="text-amber-400" /> Charge Office SD Entry
             </span>
-            <span className="text-[10px] font-bold bg-blue-600 px-2.5 py-0.5 rounded">
-              Auto SD Ref
-            </span>
+            <div className="flex items-center gap-1.5">
+              {isChargeOffice && activeDeskLabel && (
+                <span className="text-[10px] font-black bg-amber-500 text-slate-950 px-2 py-0.5 rounded uppercase">
+                  {activeDeskLabel}
+                </span>
+              )}
+              <span className="text-[10px] font-bold bg-blue-600 px-2.5 py-0.5 rounded">
+                Auto SD Ref
+              </span>
+            </div>
           </div>
 
           <form onSubmit={handleSubmitHandover} className="p-5 space-y-4">
@@ -446,6 +521,35 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               >
                 {feedback.type === 'error' ? <AlertTriangle size={16} /> : <CheckCircle size={16} />}
                 <span>{feedback.text}</span>
+              </div>
+            )}
+
+            {/* Verified Desk Officer & Digital Signature Card */}
+            {isChargeOffice && activeDeskLabel && (
+              <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-700/60 rounded-xl p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-black uppercase text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+                    <CheckCircle size={12} /> Verified Terminal & Digital Signature
+                  </span>
+                  <button
+                    type="button"
+                    disabled={releasingDesk || isReadOnlyObserver}
+                    onClick={handleReleaseDeskShift}
+                    className="px-2 py-1 rounded bg-slate-900 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition"
+                    title="End shift and release this desk lock for the incoming officer"
+                  >
+                    <Unlock size={11} />
+                    {releasingDesk ? 'Releasing...' : 'Release Desk'}
+                  </button>
+                </div>
+                <div className="font-black text-slate-900 dark:text-white leading-snug">
+                  {activeOfficerSignature}
+                </div>
+                {activeDeskOfficer?.masked_phone && (
+                  <div className="text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                    Phone Verified: <span className="font-mono">{activeDeskOfficer.masked_phone}</span> • Auto-stamped on all SD entries
+                  </div>
+                )}
               </div>
             )}
 
@@ -464,7 +568,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             )}
 
-            {coContext?.active_session?.duty_officer?.name && (
+            {activeDutyOfficer?.name && (
               <div className="bg-blue-50 dark:bg-slate-800 border border-blue-200 dark:border-slate-700 rounded-xl p-3 text-xs space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div>
@@ -472,20 +576,20 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                       Active Duty Officer
                     </div>
                     <div className="font-black text-slate-800 dark:text-slate-200 mt-0.5">
-                      {coContext.active_session.duty_officer.fnum ? `${coContext.active_session.duty_officer.fnum} • ` : ''}
-                      {coContext.active_session.duty_officer.rank} {coContext.active_session.duty_officer.name}
+                      {activeDutyOfficer.fnum ? `${activeDutyOfficer.fnum} • ` : ''}
+                      {activeDutyOfficer.rank} {activeDutyOfficer.name}
                     </div>
                   </div>
                   <span className="bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase shrink-0">
-                    {coContext.active_session.duty_officer.cadence || 'DAILY'}
+                    {activeDutyOfficer.cadence || 'DAILY'}
                   </span>
                 </div>
 
-                {coContext?.active_session?.sd_constable?.name && (
+                {activeSdConstable?.name && (
                   <div className="pt-1.5 border-t border-blue-200/70 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300">
                     <span className="font-extrabold uppercase text-blue-700 dark:text-blue-400">SD Constable:</span>{' '}
-                    {coContext.active_session.sd_constable.fnum ? `${coContext.active_session.sd_constable.fnum} • ` : ''}
-                    {coContext.active_session.sd_constable.rank} {coContext.active_session.sd_constable.name}
+                    {activeSdConstable.fnum ? `${activeSdConstable.fnum} • ` : ''}
+                    {activeSdConstable.rank} {activeSdConstable.name}
                   </div>
                 )}
               </div>
@@ -795,8 +899,8 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                     {entry.handover_narrative}
                   </p>
 
-                  <div className="text-[10px] font-bold text-slate-400 flex justify-between">
-                    <span>Desk Account: {entry.created_by_account || 'CHARGE_OFFICE'}</span>
+                  <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 flex flex-wrap justify-between gap-2">
+                    <span>Signed By / Desk: {entry.created_by_account || 'CHARGE_OFFICE'}</span>
                     <span>Division: {entry.division || entry.station}</span>
                   </div>
                 </div>

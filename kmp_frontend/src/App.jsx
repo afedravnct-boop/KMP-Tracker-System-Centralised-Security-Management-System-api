@@ -37,6 +37,7 @@ import LockupMatrixLedger from './LockupMatrixLedger';
 import ErrorBoundary from './ErrorBoundary';
 import LoginScreen from './Login';
 import ChargeOfficeHandover from './ChargeOfficeHandover';
+import DeskConfirmationGate from './DeskConfirmationGate';
 import { isStationEquivalent, checkClearance, isChargeOfficeAccount, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
 
 
@@ -2797,6 +2798,43 @@ const App = () => {
         onSignup={(u) => setPendingUsers([...pendingUsers, u])} 
         pendingUsers={pendingUsers} 
         activeUsers={users} 
+      />
+    );
+  }
+
+    if (!currentUser || !hasValidSession()) {
+    return (
+      <LoginScreen 
+        onLogin={(user) => {
+          setCurrentPage('home'); 
+          setCurrentUser(user);
+          authFetch('/api/v1/system/log-session', { 
+            method: 'POST', 
+            body: JSON.stringify({ fnum: user.fnum }) 
+          }).catch(e => console.error(e));
+        }} 
+        onForgot={() => {}} 
+        onSignup={(u) => setPendingUsers([...pendingUsers, u])} 
+        pendingUsers={pendingUsers} 
+        activeUsers={users} 
+      />
+    );
+  }
+
+  if (isChargeOfficeAccount(currentUser) && !currentUser?.is_desk_verified) {
+    return (
+      <DeskConfirmationGate
+        currentUser={currentUser}
+        onLogout={handleSecureLogout}
+        onVerified={(verifiedSession) => {
+          setCurrentUser((prev) => ({
+            ...prev,
+            is_desk_verified: true,
+            desk_verification_required: false,
+            charge_office: verifiedSession,
+          }));
+          setCurrentPage('home');
+        }}
       />
     );
   }

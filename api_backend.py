@@ -378,8 +378,72 @@ try:
     models.Base.metadata.create_all(bind=engine, checkfirst=True)
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP"))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS charge_office_desk_sessions (
+                id SERIAL PRIMARY KEY,
+                jti VARCHAR(64) UNIQUE NOT NULL,
+                account_fnum VARCHAR(64) NOT NULL,
+                station VARCHAR(120) NOT NULL,
+                region VARCHAR(120) NOT NULL,
+                desk_number INTEGER NOT NULL,
+                desk_label VARCHAR(32) NOT NULL,
+                desk_officer_fnum VARCHAR(64),
+                desk_officer_rank VARCHAR(32),
+                desk_officer_name VARCHAR(160),
+                desk_officer_phone VARCHAR(32),
+                oc_station_json TEXT,
+                duty_officer_json TEXT,
+                sd_constable_json TEXT,
+                additional_personnel_json TEXT,
+                otp_code VARCHAR(12),
+                otp_expires_at TIMESTAMP,
+                is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+                verified_at TIMESTAMP,
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                shift_started_at TIMESTAMP NOT NULL,
+                shift_expires_at TIMESTAMP NOT NULL,
+                last_seen_at TIMESTAMP,
+                ended_at TIMESTAMP,
+                ended_reason VARCHAR(64)
+            );
+        """))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS idx_co_desk_sess_station_active "
+            "ON charge_office_desk_sessions (station, active);"
+        ))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS charge_office_shift_states (
+                id SERIAL PRIMARY KEY,
+                station_key VARCHAR(180) UNIQUE NOT NULL,
+                station VARCHAR(120) NOT NULL,
+                region VARCHAR(120) NOT NULL,
+                duty_officer_json TEXT,
+                sd_constable_json TEXT,
+                additional_personnel_json TEXT,
+                desk_officers_json TEXT,
+                updated_at TIMESTAMP NOT NULL
+            );
+        """))
+        conn.execute(text("""
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'charge_office_handovers' AND column_name = 'created_by_account'
+                ) THEN
+                    ALTER TABLE charge_office_handovers ALTER COLUMN created_by_account TYPE VARCHAR(160);
+                END IF;
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_name = 'charge_office_shift_handovers' AND column_name = 'created_by_account'
+                ) THEN
+                    ALTER TABLE charge_office_shift_handovers ALTER COLUMN created_by_account TYPE VARCHAR(160);
+                END IF;
+            END $$;
+        """))
 except Exception as e:
     print(f"Startup metadata notice: {e}")
+
 
 os.makedirs("uploads", exist_ok=True)
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
@@ -655,6 +719,7 @@ def heartbeat(
         token = request.cookies.get("access_token") or request.cookies.get("kmp_authToken")
 
     user = None
+    jwt_data = {}
     if token:
         try:
             jwt_data = jwt.decode(token, security.SECRET_KEY, algorithms=[security.ALGORITHM])
@@ -676,18 +741,55 @@ def heartbeat(
 
     try:
         eat_tz = pytz.timezone('Africa/Nairobi')
-        user.last_active_at = datetime.now(eat_tz).replace(tzinfo=None)
+        now_eat = datetime.now(eat_tz).replace(tzinfo=None)
+
+        co_jti = jwt_data.get("co_jti")
+        if co_jti and hasattr(models, "ChargeOfficeDeskSession"):
+            desk_sess = (
+                db.query(models.ChargeOfficeDeskSession)
+                .filter(
+                    models.ChargeOfficeDeskSession.jti == co_jti,
+                    models.ChargeOfficeDeskSession.active == True,
+                )
+                .first()
+            )
+            if not desk_sess or (desk_sess.shift_expires_at and now_eat >= desk_sess.shift_expires_at):
+                if desk_sess and desk_sess.active:
+                    desk_sess.active = False
+                    desk_sess.ended_at = now_eat
+                    desk_sess.ended_reason = "12_HOUR_SHIFT_COMPLETED"
+                    db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Charge Office shift ended or handed over. Please sign in again.",
+                )
+            desk_sess.last_seen_at = now_eat
+
+        user.last_active_at = now_eat
         db.commit()
-        
-        expire = datetime.utcnow() + timedelta(minutes=60)
+
+        expire = (
+            datetime.utcnow() + timedelta(hours=12)
+            if co_jti
+            else datetime.utcnow() + timedelta(minutes=60)
+        )
+        token_claims = {"sub": str(user.fnum).strip().upper(), "exp": expire}
+        for claim_key in ("co_jti", "co_desk", "desk_number", "account_type"):
+            if jwt_data.get(claim_key) is not None:
+                token_claims[claim_key] = jwt_data[claim_key]
+
         new_token = jwt.encode(
-            {"sub": str(user.fnum).strip().upper(), "exp": expire},
-            security.SECRET_KEY, algorithm=security.ALGORITHM
+            token_claims,
+            security.SECRET_KEY,
+            algorithm=security.ALGORITHM
         )
         return {"status": "alive", "user": user.fnum, "new_token": new_token}
+    except HTTPException:
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @app.get("/api/v1/users/online")
 def get_online_users(db: Session = Depends(database.get_db)):

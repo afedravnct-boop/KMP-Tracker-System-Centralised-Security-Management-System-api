@@ -74,26 +74,34 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   // 🟢 Password Visibility State
   const [showPassword, setShowPassword] = useState(false);
 
-  // Charge Office Shift State (active when username starts with CO-, CO_, or CO )
+  // Charge Office Shift & Independent Desk State (active when username starts with CO-, CO_, or CO )
   const isChargeOfficeInput = /^CO[\s_-]/i.test(fnum.trim());
+  const [deskNumber, setDeskNumber] = useState('1');
+  const [deskOfficerFnum, setDeskOfficerFnum] = useState('');
+  const [deskOfficerName, setDeskOfficerName] = useState('');
+  const [deskOfficerPhone, setDeskOfficerPhone] = useState('');
   const [dutyOfficerFnum, setDutyOfficerFnum] = useState('');
   const [dutyOfficerName, setDutyOfficerName] = useState('');
+  const [dutyOfficerPhone, setDutyOfficerPhone] = useState('');
   const [dutyCadence, setDutyCadence] = useState('DAILY');
   const [sdConstableFnum, setSdConstableFnum] = useState('');
   const [sdConstableName, setSdConstableName] = useState('');
+  const [sdConstablePhone, setSdConstablePhone] = useState('');
   const [additionalPersonnel, setAdditionalPersonnel] = useState([]);
 
   const handleAddShiftPersonnel = (presetRole = '') => {
     setAdditionalPersonnel((prev) => [
       ...prev,
-      { responsibility: presetRole, fnum: '', name: '' }
+      { responsibility: presetRole, fnum: '', name: '', phone: '' }
     ]);
   };
 
   const handleUpdateShiftPersonnel = (index, field, value) => {
     setAdditionalPersonnel((prev) =>
       prev.map((row, idx) =>
-        idx === index ? { ...row, [field]: value.toUpperCase() } : row
+        idx === index
+          ? { ...row, [field]: field === 'phone' ? value : value.toUpperCase() }
+          : row
       )
     );
   };
@@ -395,6 +403,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
             responsibility: (p.responsibility || '').trim().toUpperCase(),
             fnum: (p.fnum || '').trim().toUpperCase(),
             name: (p.name || '').trim().toUpperCase(),
+            phone: (p.phone || '').trim(),
           }))
           .filter((p) => p.responsibility && (p.name || p.fnum));
 
@@ -402,11 +411,17 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
           username: cleanInput,
           password: password,
           ...(isChargeOfficeInput && {
+            desk_number: Number(deskNumber),
+            desk_officer_fnum: deskOfficerFnum.trim().toUpperCase() || undefined,
+            desk_officer_name: deskOfficerName.trim().toUpperCase() || undefined,
+            desk_officer_phone: deskOfficerPhone.trim() || undefined,
             duty_officer_fnum: dutyOfficerFnum.trim().toUpperCase() || undefined,
             duty_officer_name: dutyOfficerName.trim().toUpperCase() || undefined,
+            duty_officer_phone: dutyOfficerPhone.trim() || undefined,
             duty_cadence: dutyCadence,
             sd_constable_fnum: sdConstableFnum.trim().toUpperCase() || undefined,
             sd_constable_name: sdConstableName.trim().toUpperCase() || undefined,
+            sd_constable_phone: sdConstablePhone.trim() || undefined,
             additional_personnel: cleanedAdditionalPersonnel.length > 0 ? cleanedAdditionalPersonnel : undefined,
           }),
         };
@@ -543,7 +558,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
       </div>
 
       {/* MAIN CARD CONTAINER */}
-      <div className="max-w-xl w-full bg-white rounded-2xl shadow-xl border border-gray-200 overflow-hidden relative z-10">
+      <div className={`${mode === 'login' && isChargeOfficeInput ? 'max-w-2xl' : 'max-w-xl'} w-full bg-white rounded-2xl shadow-xl border border-gray-200 overflow-hidden relative z-10 transition-all duration-300`}>
         <div className="bg-slate-900 p-6 text-center relative">
           
           <img 
@@ -789,9 +804,53 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                   {mode === 'login' && isChargeOfficeInput && (
                     <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2.5 text-xs">
                       <div className="font-extrabold text-amber-900 uppercase tracking-wider text-[11px]">
-                        Charge Office Shift Details (Optional — Uses Last Signed Shift If Blank)
+                        Charge Office Terminal & Shift Personnel (Phone Required for Desk Verification)
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+
+                      {/* 1. Independent Desk Terminal & Officer Signature Details */}
+                      <div className="bg-white/80 p-2 rounded border border-amber-300 space-y-1.5">
+                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
+                          1. Active Desk Terminal & Officer (Digital Signature) *
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                          <select
+                            value={deskNumber}
+                            onChange={(e) => setDeskNumber(e.target.value)}
+                            className="p-2 border border-amber-400 rounded bg-amber-100/70 text-amber-950 text-xs font-black uppercase cursor-pointer"
+                            title="Select Charge Office Computer Terminal"
+                          >
+                            <option value="1">DESK 1</option>
+                            <option value="2">DESK 2</option>
+                            <option value="3">DESK 3</option>
+                            <option value="4">DESK 4</option>
+                            <option value="5">DESK 5</option>
+                          </select>
+                          <input
+                            type="text"
+                            value={deskOfficerFnum}
+                            onChange={(e) => setDeskOfficerFnum(e.target.value.toUpperCase())}
+                            placeholder="Desk Officer F/No"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={deskOfficerName}
+                            onChange={(e) => setDeskOfficerName(e.target.value.toUpperCase())}
+                            placeholder="Desk Officer Name"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={deskOfficerPhone}
+                            onChange={(e) => setDeskOfficerPhone(e.target.value)}
+                            placeholder="Personal Phone (07...)"
+                            className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
+                      </div>
+
+                      {/* 2. Duty Officer (Optional — Uses Last Signed Shift If Blank) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                         <input
                           type="text"
                           value={dutyOfficerFnum}
@@ -806,6 +865,13 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                           placeholder="Duty Officer Name"
                           className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
                         />
+                        <input
+                          type="tel"
+                          value={dutyOfficerPhone}
+                          onChange={(e) => setDutyOfficerPhone(e.target.value)}
+                          placeholder="Duty Officer Phone"
+                          className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                        />
                         <select
                           value={dutyCadence}
                           onChange={(e) => setDutyCadence(e.target.value)}
@@ -817,7 +883,9 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                           <option value="NIGHT">NIGHT SHIFT</option>
                         </select>
                       </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+
+                      {/* 3. SD Constable (Optional — Uses Last Signed Shift If Blank) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                         <input
                           type="text"
                           value={sdConstableFnum}
@@ -832,9 +900,16 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                           placeholder="SD Constable Name"
                           className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
                         />
+                        <input
+                          type="tel"
+                          value={sdConstablePhone}
+                          onChange={(e) => setSdConstablePhone(e.target.value)}
+                          placeholder="SD Constable Phone"
+                          className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                        />
                       </div>
 
-                      {/* Additional Shift Personnel (Standby CID, Cells Guard, Station Guard, Custom) */}
+                      {/* 4. Additional Shift Personnel (Standby CID, Cells Guard, Station Guard, Custom) */}
                       <div className="pt-2 border-t border-amber-200/80 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-1.5">
                           <span className="text-[10px] font-extrabold text-amber-900 uppercase tracking-wider">
@@ -881,21 +956,28 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                                   value={person.responsibility}
                                   onChange={(e) => handleUpdateShiftPersonnel(idx, 'responsibility', e.target.value)}
                                   placeholder="Responsibility (e.g. CELLS GUARD)"
-                                  className="col-span-12 sm:col-span-4 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-bold"
+                                  className="col-span-12 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-bold"
                                 />
                                 <input
                                   type="text"
                                   value={person.fnum}
                                   onChange={(e) => handleUpdateShiftPersonnel(idx, 'fnum', e.target.value)}
                                   placeholder="F/No"
-                                  className="col-span-4 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
+                                  className="col-span-4 sm:col-span-2 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
                                 />
                                 <input
                                   type="text"
                                   value={person.name}
                                   onChange={(e) => handleUpdateShiftPersonnel(idx, 'name', e.target.value)}
                                   placeholder="Personnel Name"
-                                  className="col-span-6 sm:col-span-4 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
+                                  className="col-span-8 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
+                                />
+                                <input
+                                  type="tel"
+                                  value={person.phone || ''}
+                                  onChange={(e) => handleUpdateShiftPersonnel(idx, 'phone', e.target.value)}
+                                  placeholder="Phone (07...)"
+                                  className="col-span-10 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white text-[11px] font-semibold"
                                 />
                                 <button
                                   type="button"

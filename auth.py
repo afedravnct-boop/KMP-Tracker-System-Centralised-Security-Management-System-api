@@ -150,8 +150,9 @@ def _format_additional_personnel_summary(additional_personnel: Optional[List[Dic
         officer_label = " ".join(
             str(p.get(k) or "").strip() for k in ("fnum", "rank", "name") if str(p.get(k) or "").strip()
         )
+        phone_val = str(p.get("phone") or "").strip()
         if resp and officer_label:
-            parts.append(f"{resp}: {officer_label}")
+            parts.append(f"{resp}: {officer_label}" + (f" ({phone_val})" if phone_val else ""))
     return f" | Additional Shift: {', '.join(parts)}" if parts else ""
 
 class ChargeOfficeHandoverRequest(BaseModel):
@@ -159,17 +160,19 @@ class ChargeOfficeHandoverRequest(BaseModel):
     duty_officer_fnum: Optional[str] = None
     duty_officer_rank: Optional[str] = None
     duty_officer_name: Optional[str] = None
+    duty_officer_phone: Optional[str] = None
     duty_cadence: Optional[str] = "DAILY"
     use_last_sd_constable: Optional[bool] = None
     sd_constable_fnum: Optional[str] = None
     sd_constable_rank: Optional[str] = None
     sd_constable_name: Optional[str] = None
+    sd_constable_phone: Optional[str] = None
     additional_personnel: Optional[List[Dict[str, Any]]] = None
     assigned_constable_tags: Optional[Any] = None
     reason: Optional[str] = "SHIFT_HANDOVER"
 
 # ====================================================================
-# AUTHENTICATION DEPENDENCY (WITH UNIVERSAL MUTATION GUARD)
+# AUTHENTICATION DEPENDENCY (WITH UNIVERSAL MUTATION & DESK GATE GUARD)
 # ====================================================================
 def get_current_user(
     request: Request,
@@ -251,6 +254,29 @@ def get_current_user(
         setattr(user, "_charge_office_session", matched)
         setattr(user, "_charge_office_oc", resolve_station_oc_from_nominal_roll(db, user.station, user.region))
 
+        # Enforce Gateway 1 & 2 Desk Confirmation before operational routes can be used
+        if matched and matched.get("is_desk_verified") is False:
+            req_path = request.url.path if request else ""
+            unverified_allowed_paths = [
+                "/desks/status",
+                "/desks/select-and-send-code",
+                "/desks/verify-code",
+                "/charge-office/context",
+                "/log-logout",
+                "/log-timeout",
+                "/heartbeat",
+                "/users/online",
+                "/log-session",
+                "/activity-logs",
+                "/ping-unread",
+                "/api/v1/users",
+            ]
+            if not any(p in req_path for p in unverified_allowed_paths):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Desk Verification Required: Please toggle your assigned Desk (1–5) and enter your personal phone verification code to unlock this Charge Office session.",
+                )
+
     # ================================================================
     # 🟢 THE UNIVERSAL READ-ONLY MUTATION GUARD
     # ================================================================
@@ -263,7 +289,9 @@ def get_current_user(
             "/login",
             "/toggle-my-delegation",
             "/log-session",
-            "/activity-logs"
+            "/activity-logs",
+            "/desks/select-and-send-code",
+            "/desks/verify-code",
         ]
 
         if not any(safe_path in request.url.path for safe_path in safe_paths):
@@ -449,14 +477,22 @@ def _authenticate_charge_office_desk(
 
     co_session = open_charge_office_session(db, user, body)
     if not co_session.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=co_session.get("detail", "Maximum concurrent Charge Office sessions reached."),
-        )
+        detail_msg = co_session.get("detail", "Unable to open Charge Office desk session.")
+        low_detail = detail_msg.lower()
+        if "required" in low_detail or "invalid desk" in low_detail:
+            err_code = status.HTTP_400_BAD_REQUEST
+        elif "already toggled" in low_detail or "already locked" in low_detail:
+            err_code = status.HTTP_409_CONFLICT
+        else:
+            err_code = status.HTTP_429_TOO_MANY_REQUESTS
+        raise HTTPException(status_code=err_code, detail=detail_msg)
 
-    oc_info = co_session["oc_station"]
-    duty_officer = co_session["duty_officer"]
-    sd_constable = co_session["sd_constable"]
+    oc_info = co_session.get("oc_station") or {}
+    duty_officer = co_session.get("duty_officer") or {}
+    sd_constable = co_session.get("sd_constable") or {}
+    desk_officer = co_session.get("desk_officer") or {}
+    desk_number = co_session.get("desk_number") or co_session.get("slot") or 1
+    desk_label = co_session.get("desk_label") or f"DESK {desk_number}"
     extra_shift_summary = _format_additional_personnel_summary(co_session.get("additional_personnel"))
 
     log_independent_activity(
@@ -465,23 +501,38 @@ def _authenticate_charge_office_desk(
         action="CHARGE_OFFICE_SHIFT_START",
         module="USER_AUTHENTICATION",
         details=(
-            f"Charge Office [{user.fnum}] slot {co_session['slot']}/{co_session['max_concurrent_sessions']} "
-            f"started at {user.station} ({user.region}) | 12h shift window | SD Constable: {sd_constable.get('fnum')} "
-            f"{sd_constable.get('rank')} {sd_constable.get('name')} | Duty Officer: {duty_officer.get('fnum')} "
-            f"{duty_officer.get('rank')} {duty_officer.get('name')} | OC Station: {oc_info.get('fnum')} "
-            f"{oc_info.get('rank')} {oc_info.get('name')}{extra_shift_summary}."
+            f"Charge Office [{user.fnum} - {desk_label}] ({co_session.get('active_sessions_count', 1)}/"
+            f"{co_session.get('max_concurrent_sessions', 5)} active) initiated at {user.station} ({user.region}) | "
+            f"12h shift window | Desk Officer: {desk_officer.get('fnum', '')} {desk_officer.get('rank', '')} "
+            f"{desk_officer.get('name', '')} ({desk_officer.get('phone', 'N/A')}) | "
+            f"SD Constable: {sd_constable.get('fnum', '')} {sd_constable.get('rank', '')} {sd_constable.get('name', '')} | "
+            f"Duty Officer: {duty_officer.get('fnum', '')} {duty_officer.get('rank', '')} {duty_officer.get('name', '')} | "
+            f"OC Station: {oc_info.get('fnum', '')} {oc_info.get('rank', '')} {oc_info.get('name', '')}"
+            f"{extra_shift_summary}."
         ),
     )
 
     access_token = security.create_access_token(
-        data={"sub": user.fnum, "co_jti": co_session["jti"], "account_type": "CHARGE_OFFICE"},
+        data={
+            "sub": user.fnum,
+            "co_jti": co_session["jti"],
+            "co_desk": desk_label,
+            "desk_number": desk_number,
+            "account_type": "CHARGE_OFFICE",
+        },
         expires_delta=timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS),
     )
+
+    is_verified = bool(co_session.get("is_desk_verified", False))
 
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "account_type": "CHARGE_OFFICE",
+        "desk_verification_required": not is_verified,
+        "is_desk_verified": is_verified,
+        "desk_number": desk_number,
+        "desk_label": desk_label,
         "fnum": user.fnum,
         "rank": user.rank or "PC",
         "role": user.role or "CHARGE_OFFICE",
@@ -651,6 +702,7 @@ def handover_charge_office_shift(
         raise HTTPException(status_code=403, detail="Shift handover applies only to station Charge Office accounts.")
 
     current_sess = getattr(current_user, "_charge_office_session", None)
+    desk_sig = (current_sess or {}).get("officer_signature") or current_user.fnum
     updated = apply_charge_office_handover(db, current_user, current_sess, payload.model_dump())
     oc_info = updated["oc_station"]
     duty_officer = updated["duty_officer"]
@@ -663,7 +715,7 @@ def handover_charge_office_shift(
         action="CHARGE_OFFICE_SHIFT_HANDOVER",
         module="USER_AUTHENTICATION",
         details=(
-            f"Shift handover at {current_user.station} ({payload.reason or 'SHIFT_HANDOVER'}) | "
+            f"Shift handover & desk release [{desk_sig}] at {current_user.station} ({payload.reason or 'SHIFT_HANDOVER'}) | "
             f"SD Constable: {sd_constable.get('fnum')} {sd_constable.get('rank')} {sd_constable.get('name')} | "
             f"Duty Officer: {duty_officer.get('fnum')} {duty_officer.get('rank')} {duty_officer.get('name')} | "
             f"OC Station: {oc_info.get('fnum')} {oc_info.get('rank')} {oc_info.get('name')}{extra_shift_summary}."
@@ -672,7 +724,7 @@ def handover_charge_office_shift(
 
     return {
         "status": "success",
-        "message": "Charge Office shift handed over cleanly.",
+        "message": "Charge Office shift handed over cleanly and desk unlocked for next shift.",
         **updated,
     }
 
@@ -1377,6 +1429,7 @@ def log_user_logout(
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
+    desk_sig = ""
     if is_charge_office_user(current_user):
         co_jti = None
         if token:
@@ -1384,6 +1437,9 @@ def log_user_logout(
                 co_jti = jwt.decode(token, security.SECRET_KEY, algorithms=[security.ALGORITHM]).get("co_jti")
             except Exception:
                 co_jti = None
+        current_sess = getattr(current_user, "_charge_office_session", None)
+        if current_sess and current_sess.get("officer_signature"):
+            desk_sig = f" [{current_sess['officer_signature']}]"
         close_charge_office_session(current_user, co_jti, reason="LOGOUT")
 
     log_independent_activity(
@@ -1391,7 +1447,7 @@ def log_user_logout(
         fnum=current_user.fnum,
         action="LOGOUT",
         module="USER_AUTHENTICATION",
-        details=f"Officer {current_user.fnum} {current_user.rank or ''} {current_user.name or ''} securely logged out.".strip()
+        details=f"Officer {current_user.fnum}{desk_sig} {current_user.rank or ''} {current_user.name or ''} securely logged out.".strip()
     )
     return {"status": "success", "message": "Logout recorded."}
 
