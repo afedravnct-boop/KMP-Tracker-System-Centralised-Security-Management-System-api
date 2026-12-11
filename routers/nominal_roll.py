@@ -60,11 +60,11 @@ REGION_SORT_PRIORITY = {
 }
 
 REGIONAL_HIERARCHY = {
+    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "KMP HEADQUATERS", "KMP HQ", "KMP", "KMP CID", "KMP TRAFFIC", "KMP ICT", "KMP FLYING SQUAD", "KMP CRIME INTELLIGENCE"],
     "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
     "KMP EAST": ["KMP EAST HEADQUARTERS", "JINJA ROAD", "KIRA", "KIRA DIV", "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA"],
     "KMP SOUTH": ["KMP SOUTH HEADQUARTERS", "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI"],
-    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "FLYING SQUAD", "CRIME INTELLIGENCE"],
-    "POLICE HEADQUARTERS": ["NAGURU"]
+    "POLICE HEADQUARTERS": ["NAGURU", "OPERATIONS", "CRIME INTELLIGENCE", "CID", "LOGISTICS & ENGINEERING", "ICT", "CT", "FIRE & RESCUE"]
 }
 
 REQUIRED_ENTRANT_FIELDS = [
@@ -265,91 +265,124 @@ def get_rank_weight(rank_str: str) -> int:
 EMPTY_POSITION_VALUES = {
     "", "NIL", "NONE", "N/A", "NA", "-", "--", "UNKNOWN", "UNASSIGNED", "NULL", "NAN"
 }
+
 NON_COMMAND_DUTY_PATTERN = re.compile(
     r"\b(DRIVER|DRV|SECRETARY|SECFRETARY|SEC|ORDERLY|ESCORT|BODYGUARD|CLERK|TYPIST|MESSENGER)\b"
 )
-CMD_TERMS = ('COMD', 'COMDR', 'CMDR', 'COM', 'COMMANDER', 'CDR')
-DEPT_MARKERS = (
-    'TRAFFIC', 'RTO', 'CID', 'RCID', 'R/CID', 'CI', 'RCI', 'R/CI', 'INTELLIGENCE',
-    'CFPU', 'RCFPU', 'R/CFPU', 'ICT', 'RICT', 'SIGNAL', 'SIGNALS', 'COMM',
-    'FLYING', 'OPS', 'ROPS', 'OPERATIONS', 'LOGISTIC', 'RLO', 'CLO', 'RCLO',
-    'FIRE', 'CT', 'RCT', 'COUNTER', 'FFU', 'PRO', 'RPRO', 'LEGAL', 'MEDICAL'
-)
 
-def _fnum_natural_key(fnum_str: str):
-    s = clean_str(fnum_str)
-    if not s:
-        return (1, "", 999999999, "")
-    match = re.match(r"^([A-Z/]*?)(\d+)(.*)$", s)
-    if match:
-        prefix, num_part, suffix = match.groups()
-        return (0, prefix, int(num_part), suffix)
-    return (0, s, 0, "")
+CMD_WORDS = r"(?:COMD|COMDR|CMDR|COM|COMMANDER|CDR|HEAD|OC|O/C|RPC|RTO|RCID|R/CID|RCI|R/CI|RCFPU|R/CFPU|RCLO|ROPS|RICT|RPRO|RLO|DPC)"
+DEP_PATTERN = re.compile(r"(^|[\s/\.])(DEP|DEPUTY|D/|2I/C)([\s/\.|$]|$)")
 
-def get_command_weight(officer) -> int:
+
+def _has_position_token(pos: str, tokens: tuple[str, ...]) -> bool:
+    for tok in tokens:
+        if re.search(rf"(^|[\s/\.]){re.escape(tok)}([\s/\.|$]|$)", pos):
+            return True
+    return False
+
+
+def get_command_weight(officer) -> float:
+    """
+    Ranks command positions from the `position` column in your exact hierarchy:
+      1. Commander KMP / RPC
+      2. Deputy Commander KMP / Deputy RPC
+      3. KMP Admin / HR
+      4. KMP Operations
+      5. KMP CID
+      6. KMP CI
+      7. KMP FFU
+      8. KMP Traffic
+      9. KMP CFPU
+     10. KMP Legal
+     11. KMP Signals & Communications
+     12. KMP CLO
+     13. Other / Divisional / Station Commanders & 2I/C
+     50. Non-command duties or staff without command appointment (sorted by rank -> position -> f_num)
+    """
     try:
-        pos = clean_str(getattr(officer, 'position', ''))
-        if 'KMP COMMANDER' in pos or (any(k in pos for k in ['COMD', 'COMDR', 'COM', 'COMMANDER', 'CDR']) and 'KMP' in pos and not ('DEP' in pos or 'DEPUTY' in pos)):
-            return 1
-        if 'DEPUTY KMP' in pos or 'DEP KMP' in pos or 'DEP. KMP' in pos or (('DEP' in pos or 'DEPUTY' in pos) and 'KMP' in pos):
-            return 2
-        if 'ADMIN KMP' in pos or 'KMP ADMIN' in pos or 'KMP STAFF OFFICER ADMIN' in pos or 'KMP ADMIN OFFICER' in pos:
-            return 3
-        if 'RPC' in pos and not ('DEPUTY' in pos or 'DEP' in pos):
-            return 1
-        if 'DEPUTY RPC' in pos or 'DEP RPC' in pos or 'D/RPC' in pos:
-            return 2
-        if 'DPC' in pos or 'DIVISION COMMANDER' in pos or 'DIV COMDR' in pos:
-            return 4
-        if 'DEPUTY DPC' in pos or 'DEP DPC' in pos:
-            return 5
-        if (any(k in pos for k in ['COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR'])) and not ('DEP' in pos or 'DEPUTY' in pos):
-            return 5
-        if 'DEP' in pos or 'DEPUTY' in pos:
-            return 6
-        if 'OC STATION' in pos or 'OC DIV' in pos or ('OC' in pos and not ('CID' in pos or 'CI' in pos)):
-            return 7
-        if 'OC CID' in pos or 'HEAD CID' in pos:
-            return 8
-        if 'OC CI' in pos or 'CRIME INTELLIGENCE' in pos:
-            return 9
-        if 'OC POST' in pos or 'O/C POST' in pos or 'IC POST' in pos:
-            return 10
-        if '2I/C' in pos or 'DEPUTY OC' in pos or 'I/C' in pos:
-            return 11
+        pos = clean_str(getattr(officer, "position", ""))
+        if pos in EMPTY_POSITION_VALUES or NON_COMMAND_DUTY_PATTERN.search(pos):
+            return 50.0
+
+        is_dep = bool(DEP_PATTERN.search(pos))
+        has_cmd_word = bool(re.search(rf"(^|[\s/\.]){CMD_WORDS}([\s/\.|$]|$)", pos))
+        mentions_kmp = "KMP" in pos
+
+        # 1–2. Commander KMP / RPC & Deputy Commander KMP / Deputy RPC
+        is_top_cmd = (
+            re.search(r"\bRPC\b", pos)
+            or (mentions_kmp and re.search(r"\b(COMD|COMDR|CMDR|COMMANDER|CDR)\b", pos) and not _has_position_token(
+                pos, ("ADMIN", "OPS", "OPERATIONS", "CID", "CI", "CRIME INTELLIGENCE", "FFU", "TRAFFIC", "CFPU", "LEGAL", "SIGNAL", "SIGNALS", "COMM", "COMMUNICATIONS", "ICT", "CLO")
+            ))
+        )
+        if is_top_cmd:
+            return 2.0 if is_dep else 1.0
+
+        # Ordered KMP / Regional command/staff tracks (3 through 12)
+        ordered_tracks = [
+            # 3. KMP Admin / HR
+            (3.0, ("STAFF OFFICER ADMIN", "ADMIN KMP", "KMP ADMIN", "REGIONAL ADMIN", "REGIONAL HR", "KMP HR", "RHR")),
+            # 4. KMP Operations
+            (4.0, ("KMP OPS", "KMP OPERATIONS", "OPS KMP", "OPERATIONS KMP", "ROPS")),
+            # 5. KMP CID
+            (5.0, ("CID CMDR KMP", "KMP CID", "CID KMP", "RCID", "R/CID")),
+            # 6. KMP CI
+            (6.0, ("COMDR CI KMP", "CI KMP", "KMP CI", "CRIME INTELLIGENCE KMP", "RCI", "R/CI")),
+            # 7. KMP FFU
+            (7.0, ("KMP FFU", "FFU KMP", "FFU")),
+            # 8. KMP Traffic
+            (8.0, ("KMP TRAFFIC", "TRAFFIC KMP", "RTO")),
+            # 9. KMP CFPU
+            (9.0, ("KMP CFPU", "CFPU KMP", "RCFPU", "R/CFPU")),
+            # 10. KMP Legal
+            (10.0, ("KMP LEGAL", "LEGAL KMP", "LEGAL")),
+            # 11. KMP Signals & Communications
+            (11.0, ("COMDR SIGNAL KMP", "SIGNAL KMP", "SIGNALS KMP", "KMP SIGNAL", "KMP SIGNALS", "KMP COMM", "KMP COMMUNICATIONS", "KMP ICT", "RICT")),
+            # 12. KMP CLO
+            (12.0, ("KMP CLO", "CLO KMP", "RCLO")),
+        ]
+
+        for base_weight, phrases in ordered_tracks:
+            if any(p in pos for p in phrases) or _has_position_token(pos, phrases):
+                # Deputies/2I/C of a track sit right after that track's head
+                return (base_weight + 0.5) if is_dep else base_weight
+
+        # 13. Other command appointments & 2I/C
+        if has_cmd_word or is_dep or "I/C" in pos:
+            return 13.5 if is_dep else 13.0
+
     except Exception:
         pass
-    return 50
 
-
-def get_rank_weight(rank_str: str) -> int:
-    if not rank_str: return 99
-    r = clean_str(rank_str)
-    if 'DRV' in r or 'DRIVER' in r:
-        if 'SGT' in r or 'SERGEANT' in r: r = 'SGT'
-        elif 'CPL' in r or 'CORPORAL' in r: r = 'CPL'
-        else: r = 'PC'
-    if r == 'DC' or r.startswith('D/C'):
-        r = 'PC'
-    elif r.startswith('D/') or r.startswith('D-') or r.startswith('D '):
-        r = r.replace('D/', '').replace('D-', '').replace('D ', '').strip()
-        if r == 'C': r = 'PC'
-    if not r: r = 'PC'
-    return RANK_SENIORITY.get(r, 40)
+    return 50.0
 
 
 def hierarchical_sort_key(officer):
+    """
+    Compares each region independently using the `region` column first:
+      Region -> Command Tier (`position`) -> Rank Seniority (`rank`) -> Position -> Force Number (`f_num`)
+    """
     try:
-        stn = getattr(officer, 'station', '')
-        reg = getattr(officer, 'region', '')
-        r_name = getOfficialRegionForStation(stn, reg)
+        raw_reg = getattr(officer, "region", "")
+        r_name = normalize_region_name(raw_reg)
         reg_pri = REGION_SORT_PRIORITY.get(r_name, 50)
-        rank_w = get_rank_weight(getattr(officer, 'rank', ''))
+
         cmd = get_command_weight(officer)
-        fnum = clean_str(getattr(officer, 'f_num', getattr(officer, 'fnum', '')))
-        return (reg_pri, rank_w, cmd, fnum)
+        rank_w = get_rank_weight(getattr(officer, "rank", ""))
+        pos = clean_str(getattr(officer, "position", ""))
+        fnum = clean_str(getattr(officer, "f_num", getattr(officer, "fnum", "")))
+
+        has_pos = pos not in EMPTY_POSITION_VALUES
+        # Group 0: Command positions (sorted by command weight, then rank, position, f_num)
+        # Group 1: Positioned staff without command weight (sorted by rank, position, f_num)
+        # Group 2: Blank / NIL position staff (sorted by rank, f_num)
+        if cmd < 50:
+            return (reg_pri, 0, cmd, rank_w, pos, fnum)
+        if has_pos:
+            return (reg_pri, 1, rank_w, pos, fnum)
+        return (reg_pri, 2, rank_w, fnum)
     except Exception:
-        return (50, 99, 50, '')
+        return (50, 2, 99, "", "")
 
 def require_export_privilege(current_user: models.Users = Depends(get_current_user)):
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
@@ -594,25 +627,39 @@ def parseStationHierarchy(rawStation):
         return {"division": parent, "station": parent, "post": type_str == "POST" and child or "", "type": type_str}
     return {"division": cleaned, "station": cleaned, "post": "", "type": "STATION"}
 
-def getOfficialRegionForStation(station_name: str, current_region: Optional[str] = None) -> str:
+# 2. Keep KMP HQ and Regions strictly separated
+def getOfficialRegionForStation(
+    station_name: str,
+    current_region: Optional[str] = None,
+    position_name: Optional[str] = None,
+) -> str:
     norm_reg = normalize_region_name(current_region)
-    station_norm = normalize_station_name(station_name)
-    
+    station_norm = parseStationHierarchy(station_name)["station"]
+    pos_norm = clean_str(position_name)
+
     for reg_name, stationsList in REGIONAL_HIERARCHY.items():
         if station_norm in stationsList:
             return reg_name
 
-    if "KMP EAST" in station_norm or "KMP EAST" in norm_reg:
-        return "KMP EAST"
-    if "KMP NORTH" in station_norm or "KMP NORTH" in norm_reg:
-        return "KMP NORTH"
-    if "KMP SOUTH" in station_norm or "KMP SOUTH" in norm_reg:
-        return "KMP SOUTH"
-        
     if station_norm in STATION_GEO_MAP:
         return STATION_GEO_MAP[station_norm]["region"]
-        
+
+    combined = f"{station_norm} {norm_reg} {pos_norm}"
+    for reg in ("KMP EAST", "KMP NORTH", "KMP SOUTH"):
+        if reg in combined:
+            return reg
+
+    if "KMP" in pos_norm or station_norm.startswith("KMP "):
+        return "KMP HEADQUARTERS"
+
+    # Never let a regional appointment (RPC, RTO, RCID, RCI, RCFPU, DPC) sit inside KMP HQ
+    if norm_reg == "KMP HEADQUARTERS" and re.search(
+        r"(^|[\s/(])(RPC|RTO|RCID|R/CID|RCI|R/CI|RCFPU|R/CFPU|DPC)($|[\s/)])", pos_norm
+    ):
+        return "UNASSIGNED"
+
     return norm_reg
+
 
 
 def auto_infer_geography(station_name: str, current_region: Optional[str] = None, current_district: Optional[str] = None):
@@ -897,7 +944,7 @@ def get_Nominal_Rolls(
             r_dict['fnum'] = fnum_val
             r_dict['f_num'] = fnum_val
             r_dict['station'] = normalize_station_name(r_dict.get('station'))
-            r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'))
+            r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'), r_dict.get('position'))
             r_dict['normalized_status'] = normalize_personnel_status(r_dict.get('status'))
             r_dict['normalized_section'] = normalize_section_unit(r_dict.get('position') or r_dict.get('section'))
             r_dict['age_bracket'] = calculate_age_bracket(r_dict.get('dob'))
