@@ -63,7 +63,7 @@ REGIONAL_HIERARCHY = {
     "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
     "KMP EAST": ["KMP EAST HEADQUARTERS", "JINJA ROAD", "KIRA", "KIRA DIV", "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA"],
     "KMP SOUTH": ["KMP SOUTH HEADQUARTERS", "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI"],
-    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "FLYING SQUAD", "CRIME INTELLIGENCE"],
+    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "KMP HEADQUATERS", "KMP HQ", "KMP", "HQ", "FLYING SQUAD", "CRIME INTELLIGENCE"],
     "POLICE HEADQUARTERS": ["NAGURU"]
 }
 
@@ -83,10 +83,9 @@ def normalize_region_name(region_str) -> str:
     if r in ["KMPN", "KMP/N", "KMP NORTH"]: return "KMP NORTH"
     if r in ["KMPS", "KMP/S", "KMP SOUTH"]: return "KMP SOUTH"
     if r in ["KMPE", "KMP/E", "KMP EAST"]: return "KMP EAST"
-    if r in ["KMP HQ", "KMP HEADQUARTERS"]: return "KMP HEADQUARTERS"
+    if r in ["KMP", "HQ", "KMP HQ", "KMP HEADQUARTERS", "KMP HEADQUATERS"]: return "KMP HEADQUARTERS"
     if r in ["POLICE HQ", "POLICE HEADQUARTERS", "NAGURU"]: return "POLICE HEADQUARTERS"
     return r
-
 
 def normalize_station_name(station_str) -> str:
     if not station_str: return "UNKNOWN"
@@ -238,6 +237,22 @@ def normalize_section_unit(pos_str) -> str:
     if any(k in val for k in ["FIRE", "F&RS", "RESCUE"]): return "FIRE & RESCUE"
     if any(k in val for k in ["GD", "G.D", "G/D", "OPERATIONS", "OPS"]): return "OPERATIONS / GD"
     return val
+
+def get_rank_weight(rank_str: str) -> int:
+    if not rank_str: return 99
+    r = clean_str(rank_str)
+    if 'DRV' in r or 'DRIVER' in r:
+        if 'SGT' in r or 'SERGEANT' in r: r = 'SGT'
+        elif 'CPL' in r or 'CORPORAL' in r: r = 'CPL'
+        else: r = 'PC'
+    if r == 'DC' or r.startswith('D/C'):
+        r = 'PC'
+    elif r.startswith('D/') or r.startswith('D-') or r.startswith('D '):
+        r = r.replace('D/', '').replace('D-', '').replace('D ', '').strip()
+        if r == 'C': r = 'PC'
+    if not r: r = 'PC'
+    return RANK_SENIORITY.get(r, 40)
+
 
 EMPTY_POSITION_VALUES = {
     "", "NIL", "NONE", "N/A", "NA", "-", "--", "UNKNOWN", "UNASSIGNED", "NULL", "NAN"
@@ -671,6 +686,9 @@ def getOfficialRegionForStation(station_name: str, current_region: Optional[str]
         if station_norm in stationsList:
             return reg_name
 
+    if station_norm in STATION_GEO_MAP:
+        return STATION_GEO_MAP[station_norm]["region"]
+
     if "KMP EAST" in station_norm or "KMP EAST" in norm_reg:
         return "KMP EAST"
     if "KMP NORTH" in station_norm or "KMP NORTH" in norm_reg:
@@ -678,11 +696,10 @@ def getOfficialRegionForStation(station_name: str, current_region: Optional[str]
     if "KMP SOUTH" in station_norm or "KMP SOUTH" in norm_reg:
         return "KMP SOUTH"
 
-    if station_norm in STATION_GEO_MAP:
-        return STATION_GEO_MAP[station_norm]["region"]
+    if station_norm.startswith("KMP ") or norm_reg == "KMP HEADQUARTERS":
+        return "KMP HEADQUARTERS"
 
     return norm_reg
-
 
 def auto_infer_geography(
     station_name: str,
