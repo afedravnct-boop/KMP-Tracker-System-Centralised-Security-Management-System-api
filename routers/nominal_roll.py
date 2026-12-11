@@ -63,7 +63,7 @@ REGIONAL_HIERARCHY = {
     "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
     "KMP EAST": ["KMP EAST HEADQUARTERS", "JINJA ROAD", "KIRA", "KIRA DIV", "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA"],
     "KMP SOUTH": ["KMP SOUTH HEADQUARTERS", "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI"],
-    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "KMP HEADQUATERS", "KMP HQ", "KMP", "HQ", "FLYING SQUAD", "CRIME INTELLIGENCE"],
+    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "FLYING SQUAD", "CRIME INTELLIGENCE"],
     "POLICE HEADQUARTERS": ["NAGURU"]
 }
 
@@ -83,7 +83,7 @@ def normalize_region_name(region_str) -> str:
     if r in ["KMPN", "KMP/N", "KMP NORTH"]: return "KMP NORTH"
     if r in ["KMPS", "KMP/S", "KMP SOUTH"]: return "KMP SOUTH"
     if r in ["KMPE", "KMP/E", "KMP EAST"]: return "KMP EAST"
-    if r in ["KMP", "HQ", "KMP HQ", "KMP HEADQUARTERS", "KMP HEADQUATERS"]: return "KMP HEADQUARTERS"
+    if r in ["KMP HQ", "KMP HEADQUARTERS"]: return "KMP HEADQUARTERS"
     if r in ["POLICE HQ", "POLICE HEADQUARTERS", "NAGURU"]: return "POLICE HEADQUARTERS"
     return r
 
@@ -274,129 +274,34 @@ def _fnum_natural_key(fnum_str: str):
 def get_command_weight(officer) -> int:
     try:
         pos = clean_str(getattr(officer, 'position', ''))
-        if pos in EMPTY_POSITION_VALUES:
-            return 50
-
-        dept_markers = (
-            'TRAFFIC', 'RTO', 'CID', 'RCID', 'RCI', 'INTELLIGENCE', 'CFPU', 'RCFPU',
-            'ICT', 'RICT', 'FLYING', 'OPS', 'ROPS', 'OPERATIONS', 'LOGISTIC', 'RLO',
-            'FIRE', 'CT', 'RCT', 'COUNTER', 'FFU', 'PRO', 'RPRO'
-        )
-        is_dept_role = any(re.search(rf"\b{re.escape(m)}\b", pos) for m in dept_markers)
-
-        # 1. Deputy Top Commander FIRST so "DEPUTY COMMANDER KMP" / "DEPUTY RPC" never match #1
-        if not is_dept_role and (
-            'DEPUTY KMP' in pos
-            or 'DEP KMP' in pos
-            or 'DEP. KMP' in pos
-            or 'DEPUTY COMMANDER KMP' in pos
-            or 'DEP COMMANDER KMP' in pos
-            or (('DEP' in pos or 'DEPUTY' in pos) and 'KMP' in pos)
-        ):
-            return 2
-        if re.search(r"\b(DEPUTY RPC|DEP RPC|D/RPC|DEP\. RPC)\b", pos):
-            return 2
-
-        # 2. Overall Top Commander (Commander KMP or RPC)
-        if not is_dept_role and (
-            'KMP COMMANDER' in pos
-            or 'COMMANDER KMP' in pos
-            or 'COMDR KMP' in pos
-            or 'COMD KMP' in pos
-            or 'CDR KMP' in pos
-            or (
-                any(re.search(rf"\b{k}\b", pos) for k in ('COMD', 'COMDR', 'COM', 'COMMANDER', 'CDR'))
-                and 'KMP' in pos
-            )
-        ):
+        if 'KMP COMMANDER' in pos or (any(k in pos for k in ['COMD', 'COMDR', 'COM', 'COMMANDER', 'CDR']) and 'KMP' in pos and not ('DEP' in pos or 'DEPUTY' in pos)):
             return 1
-        if re.search(r"\b(RPC|REGIONAL POLICE COMMANDER)\b", pos):
-            return 1
-
-        # 3. Staff Officer Admin / Regional Admin / Regional HR
-        if any(
-            k in pos
-            for k in (
-                'KMP STAFF OFFICER ADMIN',
-                'REGIONAL STAFF OFFICER ADMIN',
-                'STAFF OFFICER ADMIN',
-                'ADMIN KMP',
-                'KMP ADMIN',
-                'KMP ADMIN OFFICER',
-                'REGIONAL ADMIN OFFICER',
-                'REGIONAL ADMIN',
-                'REGIONAL HR',
-                'REGIONAL HUMAN RESOURCE',
-                'STAFF OFFICER HR',
-                'KMP HR',
-            )
-        ) or re.search(r"\bRHR\b", pos):
+        if 'DEPUTY KMP' in pos or 'DEP KMP' in pos or 'DEP. KMP' in pos or (('DEP' in pos or 'DEPUTY' in pos) and 'KMP' in pos):
+            return 2
+        if 'ADMIN KMP' in pos or 'KMP ADMIN' in pos or 'KMP STAFF OFFICER ADMIN' in pos or 'KMP ADMIN OFFICER' in pos:
             return 3
-
-        # 4. Traffic Head (RTO / KMP Traffic Commander)
-        if re.search(r"\bRTO\b", pos) or (
-            'TRAFFIC' in pos and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD', 'OC'))
-        ):
+        if 'RPC' in pos and not ('DEPUTY' in pos or 'DEP' in pos):
+            return 1
+        if 'DEPUTY RPC' in pos or 'DEP RPC' in pos or 'D/RPC' in pos:
+            return 2
+        if 'DPC' in pos or 'DIVISION COMMANDER' in pos or 'DIV COMDR' in pos:
             return 4
-
-        # 5. CID Head (RCID / KMP CID) — checked BEFORE RCI so RCID never matches RCI
-        if re.search(r"\b(RCID|R/CID)\b", pos) or (
-            'CID' in pos and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
-        ):
+        if 'DEPUTY DPC' in pos or 'DEP DPC' in pos:
             return 5
-
-        # 6. Crime Intelligence Head (RCI / KMP CI)
-        if re.search(r"\b(RCI|R/CI)\b", pos) or (
-            ('CRIME INTELLIGENCE' in pos or re.search(r"\bCI\b", pos))
-            and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
-        ):
+        if (any(k in pos for k in ['COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR'])) and not ('DEP' in pos or 'DEPUTY' in pos):
+            return 5
+        if 'DEP' in pos or 'DEPUTY' in pos:
             return 6
-
-        # 7. Child & Family Protection Unit Head (RCFPU / KMP CFPU)
-        if re.search(r"\b(RCFPU|R/CFPU)\b", pos) or (
-            'CFPU' in pos and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
-        ):
+        if 'OC STATION' in pos or 'OC DIV' in pos or ('OC' in pos and not ('CID' in pos or 'CI' in pos)):
             return 7
-
-        # 8. Other Regional / KMP Departmental Heads (RLO, ROPS, RICT, RPRO, RF&RS, RCT, Flying Squad, FFU)
-        if re.search(r"\b(RLO|ROPS|RICT|RPRO|RCT|RF&RS)\b", pos) or (
-            is_dept_role and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
-        ):
+        if 'OC CID' in pos or 'HEAD CID' in pos:
             return 8
-
-        # 9. Division Commander (DPC) & Deputy DPC
-        if re.search(r"\b(DEPUTY DPC|DEP DPC|D/DPC)\b", pos):
-            return 10
-        if re.search(r"\b(DPC|DIVISION COMMANDER|DIV COMDR)\b", pos):
+        if 'OC CI' in pos or 'CRIME INTELLIGENCE' in pos:
             return 9
-
-        # 10. Other Unit Commanders & Deputy Unit Commanders
-        if ('DEP' in pos or 'DEPUTY' in pos) and any(k in pos for k in ('COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD')):
-            return 12
-        if any(re.search(rf"\b{k}\b", pos) for k in ('COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR')):
+        if 'OC POST' in pos or 'O/C POST' in pos or 'IC POST' in pos:
+            return 10
+        if '2I/C' in pos or 'DEPUTY OC' in pos or 'I/C' in pos:
             return 11
-
-        # 11. OC Station / OC Division
-        if any(k in pos for k in ('OC STATION', 'OC/STATION', 'O/C STATION', 'OC DIV')) or (
-            re.search(r"\b(OC|O/C)\b", pos) and not any(k in pos for k in ('CID', 'CI', 'POST'))
-        ):
-            return 13
-
-        # 12. OC CID
-        if any(k in pos for k in ('OC CID', 'O/C CID', 'HEAD CID')):
-            return 14
-
-        # 13. OC CI
-        if any(k in pos for k in ('OC CI', 'O/C CI', 'HEAD CI')):
-            return 15
-
-        # 14. OC Post
-        if any(k in pos for k in ('OC POST', 'O/C POST', 'OC/POST', 'IC POST')):
-            return 16
-
-        # 15. 2I/C / Deputy OC / Section In-Charge
-        if any(k in pos for k in ('2I/C', 'DEPUTY OC', 'DEP OC', 'I/C')):
-            return 17
     except Exception:
         pass
     return 50
@@ -410,22 +315,11 @@ def hierarchical_sort_key(officer):
         reg_pri = REGION_SORT_PRIORITY.get(r_name, 50)
         rank_w = get_rank_weight(getattr(officer, 'rank', ''))
         cmd = get_command_weight(officer)
-        pos = clean_str(getattr(officer, 'position', ''))
-        fnum_raw = getattr(officer, 'f_num', getattr(officer, 'fnum', ''))
-        fnum_key = _fnum_natural_key(fnum_raw)
-
-        # Group 0: Commanding & Principal Staff (Position appointment first, then Rank seniority)
-        if cmd < 50:
-            return (reg_pri, 0, cmd, rank_w, pos, fnum_key)
-
-        # Group 1: Other Staff WITH a position in the position column (Rank, Position, Force Number)
-        if pos not in EMPTY_POSITION_VALUES:
-            return (reg_pri, 1, rank_w, pos, fnum_key)
-
-        # Group 2: Staff WITHOUT a position in the position column (Rank and Force Number)
-        return (reg_pri, 2, rank_w, fnum_key)
+        fnum = clean_str(getattr(officer, 'f_num', getattr(officer, 'fnum', '')))
+        return (reg_pri, rank_w, cmd, fnum)
     except Exception:
-        return (50, 2, 99, (1, "", 999999999, ""))
+        return (50, 99, 50, '')
+
 
 
 def require_export_privilege(current_user: models.Users = Depends(get_current_user)):
@@ -679,15 +573,11 @@ def parseStationHierarchy(rawStation):
 
 def getOfficialRegionForStation(station_name: str, current_region: Optional[str] = None) -> str:
     norm_reg = normalize_region_name(current_region)
-    parsed = parseStationHierarchy(station_name)
-    station_norm = parsed["station"]
+    station_norm = normalize_station_name(station_name)
 
     for reg_name, stationsList in REGIONAL_HIERARCHY.items():
         if station_norm in stationsList:
             return reg_name
-
-    if station_norm in STATION_GEO_MAP:
-        return STATION_GEO_MAP[station_norm]["region"]
 
     if "KMP EAST" in station_norm or "KMP EAST" in norm_reg:
         return "KMP EAST"
@@ -696,10 +586,11 @@ def getOfficialRegionForStation(station_name: str, current_region: Optional[str]
     if "KMP SOUTH" in station_norm or "KMP SOUTH" in norm_reg:
         return "KMP SOUTH"
 
-    if station_norm.startswith("KMP ") or norm_reg == "KMP HEADQUARTERS":
-        return "KMP HEADQUARTERS"
+    if station_norm in STATION_GEO_MAP:
+        return STATION_GEO_MAP[station_norm]["region"]
 
     return norm_reg
+
 
 def auto_infer_geography(
     station_name: str,
