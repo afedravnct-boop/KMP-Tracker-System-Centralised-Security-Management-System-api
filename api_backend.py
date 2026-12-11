@@ -704,6 +704,8 @@ def get_global_hr_requests_fallback(
 class HeartbeatPayload(BaseModel):
     fnum: Optional[str] = None
 
+@app.get("/api/v1/users/heartbeat")
+@app.get("/api/v1/users/heartbeat/")
 @app.post("/api/v1/users/heartbeat")
 @app.post("/api/v1/users/heartbeat/")
 def heartbeat(

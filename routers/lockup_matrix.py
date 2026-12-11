@@ -15,6 +15,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
 from fastapi.responses import StreamingResponse, FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, and_, text
+from sqlalchemy.exc import IntegrityError
+
 import pytz
 
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema
@@ -64,10 +66,14 @@ async def send_compliance_email(email_to: List[str], subject: str, html_body: st
 def get_officer_signature(user):
     if not user:
         return "UNKNOWN COMMANDER"
+    co_sess = getattr(user, "_charge_office_session", None)
+    if isinstance(co_sess, dict) and co_sess.get("officer_signature"):
+        return str(co_sess["officer_signature"]).strip().upper()
     fnum = (user.fnum or "").strip()
     rank = (user.rank or "").strip()
     name = (user.name or "").strip()
     return f"{fnum} {rank} {name}".strip().upper()
+
 
 def get_model_safe(*names):
     for name in names:
@@ -210,116 +216,160 @@ def apply_opsec_scope(current_user, query, ModelClass):
 # ==========================================================
 # A. THE DUTY: CORE AUTONOMOUS COMPLIANCE ENGINE
 # ==========================================================
+_COMPLIANCE_SWEEP_LOCK = threading.Lock()
+
+
 def run_core_compliance_sweep(db: Session):
     """
-    Core engine that scans all expected stations, logs defaulters, 
-    and dispatches UI/SMTP alerts. Runs synchronously in the background.
+    Core engine that scans all expected stations, logs defaulters idempotently,
+    and dispatches UI/SMTP alerts without colliding on concurrent triggers.
     """
+    if not _COMPLIANCE_SWEEP_LOCK.acquire(blocking=False):
+        return {
+            "status": "skipped",
+            "message": "Compliance sweep is already running in another thread.",
+            "count": 0,
+        }
+
     try:
-        # 1. Safely fetch exact model names to prevent AttributeErrors and 500 Crashes
         LockupModel = get_model_safe('Lockup_Matrix', 'LockupMatrix')
         TrackerModel = get_model_safe('Daily_Compliance_Tracker', 'DailyComplianceTracker')
         AdminCommsModel = get_model_safe('Admin_Communication', 'AdminCommunication', 'AdminCommunications')
 
-        today_str = date.today().isoformat()
-        
+        now_eat = datetime.now(pytz.timezone("Africa/Nairobi"))
+        today_str = now_eat.date().isoformat()
+        today_dmy = now_eat.strftime("%d/%m/%Y")
+
         submitted_logs = db.query(LockupModel.station).filter(
-            LockupModel.date == today_str
+            LockupModel.date.in_([today_str, today_dmy])
         ).all()
-        
-        submitted_stations = {log[0].strip().upper() for log in submitted_logs}
+
+        submitted_stations = {log[0].strip().upper() for log in submitted_logs if log and log[0]}
+
+        # Pre-load stations already flagged today to avoid redundant queries/inserts
+        already_flagged = {
+            row[0].strip().upper()
+            for row in db.query(TrackerModel.station)
+            .filter(TrackerModel.date == today_str)
+            .all()
+            if row and row[0]
+        }
+
         defaulting_stations = []
-        
         for region, stations in REGIONAL_HIERARCHY.items():
             if region in ["KMP HEADQUARTERS", "POLICE HEADQUARTERS"]:
-                continue 
-                
+                continue
+
             for stn in stations:
-                if stn.upper() not in submitted_stations:
-                    defaulting_stations.append({"region": region, "station": stn})
+                stn_upper = stn.strip().upper()
+                if stn_upper not in submitted_stations:
+                    defaulting_stations.append({"region": region, "station": stn_upper})
 
         if not defaulting_stations:
             return {"status": "success", "message": "100% System Compliance. No alerts dispatched.", "count": 0}
 
+        newly_flagged_count = 0
+        pending_emails = []
+
         for defaulter in defaulting_stations:
-            existing_flag = db.query(TrackerModel).filter(
-                TrackerModel.date == today_str,
-                func.upper(TrackerModel.station) == defaulter["station"]
-            ).first()
-            
-            if not existing_flag:
-                new_default = TrackerModel(
-                    date=today_str,
-                    region=defaulter["region"],
-                    station=defaulter["station"],
-                    status="DEFAULTED"
-                )
-                db.add(new_default)
-                
-                target_fnum_val = json.dumps([f"STATION:{defaulter['station']}"])
-                
-                alert = AdminCommsModel(
-                    msg_ref=f"WARN-{today_str.replace('-','')}-{defaulter['station'][:3]}",
-                    sender_fnum="SYSTEM_AUTO",
-                    sender_name="KMP COMPLIANCE ENGINE",
-                    target_audience="SPECIFIC_REGION",
-                    target_region=defaulter["region"],
-                    target_fnum=target_fnum_val, 
-                    message_type="COMPLIANCE_ALERT",
-                    subject="🚨 URGENT: OVERDUE DAILY CENSUS SUBMISSION",
-                    message=(
-                        f"<p><strong>COMMAND COMPLIANCE ALERT:</strong> Your station <strong>({defaulter['station']})</strong> "
-                        f"has failed to submit the Daily Suspect Lock-up Matrix by the 1100Hrs deadline for {today_str}. "
-                        f"You have been officially recorded in the Headquarters Defaulters Ledger.</p>"
-                        f"<p>Please submit your census immediately to clear the active violation.</p>"
-                    ),
-                    status="ACTIVE"
-                )
-                db.add(alert)
+            stn_name = defaulter["station"]
+            if stn_name in already_flagged:
+                continue
 
-                # 🟢 Dispatch email alerts to station commanders or regional officers in the background
-                defaulter_emails = [
-                    u[0] for u in db.query(models.Users.email).filter(
-                        models.Users.is_approved == True,
-                        models.Users.email.isnot(None),
-                        func.upper(models.Users.station) == defaulter["station"]
-                    ).all() if u[0] and "@" in u[0]
-                ]
+            # Savepoint per station: if another process inserted simultaneously, skip cleanly instead of aborting
+            try:
+                with db.begin_nested():
+                    new_default = TrackerModel(
+                        date=today_str,
+                        region=defaulter["region"],
+                        station=stn_name,
+                        status="DEFAULTED",
+                    )
+                    db.add(new_default)
+                    db.flush()
+            except IntegrityError:
+                already_flagged.add(stn_name)
+                continue
 
-                if defaulter_emails:
-                    # 🟢 FIX: Use a dedicated daemon thread for robust, crash-proof execution
-                    def run_email_thread(emails, stn, msg):
-                        try:
-                            # Re-import asyncio inside the thread to guarantee a fresh loop
-                            import asyncio
-                            asyncio.run(
-                                send_compliance_email(
-                                    emails,
-                                    f"🚨 OVERDUE CENSUS WARNING: {stn}",
-                                    msg
-                                )
-                            )
-                        except Exception as e:
-                            print(f"❌ Threaded compliance email failed for {stn}: {e}")
+            already_flagged.add(stn_name)
+            newly_flagged_count += 1
 
-                    threading.Thread(
-                        target=run_email_thread, 
-                        args=(defaulter_emails, defaulter['station'], alert.message),
-                        daemon=True
-                    ).start()
+            target_fnum_val = json.dumps([f"STATION:{stn_name}"])
+            alert_html = (
+                f"<p><strong>COMMAND COMPLIANCE ALERT:</strong> Your station <strong>({stn_name})</strong> "
+                f"has failed to submit the Daily Suspect Lock-up Matrix by the 1100Hrs deadline for {today_str}. "
+                f"You have been officially recorded in the Headquarters Defaulters Ledger.</p>"
+                f"<p>Please submit your census immediately to clear the active violation.</p>"
+            )
+
+            alert = AdminCommsModel(
+                msg_ref=f"WARN-{today_str.replace('-', '')}-{stn_name[:3]}",
+                sender_fnum="SYSTEM_AUTO",
+                sender_name="KMP COMPLIANCE ENGINE",
+                target_audience="SPECIFIC_REGION",
+                target_region=defaulter["region"],
+                target_fnum=target_fnum_val,
+                message_type="COMPLIANCE_ALERT",
+                subject="🚨 URGENT: OVERDUE DAILY CENSUS SUBMISSION",
+                message=alert_html,
+                status="ACTIVE",
+            )
+            db.add(alert)
+
+            defaulter_emails = [
+                u[0]
+                for u in db.query(models.Users.email).filter(
+                    models.Users.is_approved == True,
+                    models.Users.email.isnot(None),
+                    func.upper(models.Users.station) == stn_name,
+                ).all()
+                if u[0] and "@" in u[0]
+            ]
+            if defaulter_emails:
+                pending_emails.append((defaulter_emails, stn_name, alert_html))
 
         db.commit()
 
+        # Dispatch emails only after DB commit succeeds
+        for emails, stn, msg in pending_emails:
+            def run_email_thread(target_emails, target_stn, target_msg):
+                try:
+                    asyncio.run(
+                        send_compliance_email(
+                            target_emails,
+                            f"🚨 OVERDUE CENSUS WARNING: {target_stn}",
+                            target_msg,
+                        )
+                    )
+                except Exception as exc:
+                    print(f"❌ Threaded compliance email failed for {target_stn}: {exc}")
+
+            threading.Thread(
+                target=run_email_thread,
+                args=(emails, stn, msg),
+                daemon=True,
+            ).start()
+
+        if newly_flagged_count == 0:
+            return {
+                "status": "success",
+                "message": f"All {len(defaulting_stations)} defaulting stations were already logged and notified for {today_str}.",
+                "count": 0,
+            }
+
         return {
-            "status": "success", 
-            "message": f"Compliance sweep completed. {len(defaulting_stations)} defaulting stations permanently logged and notified.",
-            "count": len(defaulting_stations)
+            "status": "success",
+            "message": f"Compliance sweep completed. {newly_flagged_count} newly defaulting stations logged and notified ({len(defaulting_stations)} total overdue).",
+            "count": newly_flagged_count,
         }
-        
+
     except Exception as e:
         db.rollback()
         print(f"🚨 Compliance Sweep Failed: {str(e)}")
         raise
+    finally:
+        _COMPLIANCE_SWEEP_LOCK.release()
+
 
 # ==========================================================
 # B. THE MANUAL OVERRIDE ROUTE (For Dashboard Buttons)
@@ -333,22 +383,22 @@ def execute_daily_compliance_sweep(background_tasks: BackgroundTasks, db: Sessio
         result = run_core_compliance_sweep(db)
         if result.get("count", 0) == 0:
             return {"status": "success", "message": result["message"]}
-        
+
         return {
-            "status": "success", 
-            "action": result["message"]
+            "status": "success",
+            "action": result["message"],
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Compliance sweep aborted: {str(e)}")
 
 
 # ==========================================================
-# C. THE AUTONOMOUS CRON SCHEDULER
+# C. AUTONOMOUS CRON JOB (SCHEDULED CENTRALLY IN api_backend.py)
 # ==========================================================
 def automated_daily_compliance_job():
-    """This function is executed autonomously by the internal scheduler at 11:00 AM daily."""
-    from app.database import SessionLocal # Ensure this matches your project's raw DB session generator
-    
+    """Callable entry point for the 1100Hrs compliance sweep (scheduled once in api_backend.py)."""
+    from app.database import SessionLocal
+
     db = SessionLocal()
     try:
         print("🕒 Executing Autonomous 1100Hrs Compliance Sweep...")
@@ -358,6 +408,7 @@ def automated_daily_compliance_job():
         print(f"❌ Automated Compliance Sweep Failed: {e}")
     finally:
         db.close()
+
 
 # 🟢 Initialize the background duty scheduler
 try:
@@ -641,10 +692,17 @@ def get_lockup_entries(
 
     user_role = str(current_user.role or "").strip().upper()
     user_pos = str(current_user.position or "").strip().upper()
+    perms = current_user.permissions or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
     is_absolute_global = (
         user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"] or
-        current_user.permissions.get("view_global_roster") is True
+        perms.get("view_global_roster") is True
     )
+
     is_regional_command = user_role in ["RPC", "DEPUTY_RPC", "REGIONAL_ADMIN"] or "RPC" in user_pos
 
     if not is_absolute_global and not is_regional_command:
