@@ -124,19 +124,19 @@ const BulkNominalRollUpload = ({ onUploadSuccess, multiple = false }) => {
    
   const fileInputRef = useRef(null);
 
-  // 🟢 Accumulate files properly instead of overwriting
+  // Accumulate files properly without overwriting and allow re-selecting removed files
   const handleFileChange = (e) => {
-    const selectedFiles = Array.from(e.target.files);
+    const selectedFiles = Array.from(e.target.files || []);
     if (selectedFiles.length > 0) {
       setFiles(prev => {
-        // Prevent duplicate file entries by name/size check
-        const existingNames = new Set(prev.map(f => f.name + f.size));
-        const uniqueNewFiles = selectedFiles.filter(f => !existingNames.has(f.name + f.size));
+        const existingKeys = new Set(prev.map(f => f.name + f.size));
+        const uniqueNewFiles = selectedFiles.filter(f => !existingKeys.has(f.name + f.size));
         return multiple ? [...prev, ...uniqueNewFiles] : uniqueNewFiles;
       });
       setMessage(null);
       setStatus('idle');
     }
+    e.target.value = "";
   };
 
   const handleRemoveFile = (indexToRemove) => {
@@ -157,7 +157,7 @@ const BulkNominalRollUpload = ({ onUploadSuccess, multiple = false }) => {
 
     const formData = new FormData();
     files.forEach((file) => {
-      formData.append("file", file);
+      formData.append("files", file);
     });
 
     try {
@@ -169,10 +169,12 @@ const BulkNominalRollUpload = ({ onUploadSuccess, multiple = false }) => {
       const data = await response.json().catch(() => ({}));
 
       if (response.ok) {
-        setStatus(data.status === 'warning' ? 'warning' : 'success');
-         
-        const hasArchived = data.skipped && data.skipped.length > 0;
-        const hasBlanks = data.skipped_blank && data.skipped_blank.length > 0;
+        const hasArchived = Array.isArray(data.skipped) && data.skipped.length > 0;
+        const hasBlanks = Array.isArray(data.skipped_blank) && data.skipped_blank.length > 0;
+
+        setStatus(data.status === 'warning' || hasArchived || hasBlanks ? 'warning' : 'success');
+        setFiles([]);
+        if (fileInputRef.current) fileInputRef.current.value = "";
 
         if (hasArchived || hasBlanks) {
           setMessage(
@@ -203,7 +205,7 @@ const BulkNominalRollUpload = ({ onUploadSuccess, multiple = false }) => {
               {hasBlanks && (
                 <div className="bg-slate-100 dark:bg-slate-800 p-3 rounded-lg border border-slate-300 dark:border-slate-600 w-full">
                   <p className="font-bold text-slate-700 dark:text-slate-300 text-[11px] mb-1.5 uppercase">
-                    🚫 {data.skipped_blank.length} ROWS REJECTED (Missing Identifiers):
+                    🚫 {data.skipped_blank.length} ROWS REJECTED (Missing Identifiers / Shifted Columns):
                   </p>
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-2.5 max-h-72 overflow-y-auto custom-scrollbar w-full shadow-inner">
                     <ul className="list-disc pl-4 space-y-1 text-slate-800 dark:text-slate-400 text-xs font-mono">
@@ -216,12 +218,15 @@ const BulkNominalRollUpload = ({ onUploadSuccess, multiple = false }) => {
           );
         } else {
           setMessage(data.message || "Bulk upload completed successfully.");
-          if (onUploadSuccess) {
-            onUploadSuccess();
-          }
+          if (onUploadSuccess) onUploadSuccess();
         }
       } else {
-        setMessage(data.detail || data.message || "An error occurred during upload. Check your column headers.");
+        const errorText = typeof data.detail === 'string'
+          ? data.detail
+          : Array.isArray(data.detail)
+            ? data.detail.map(err => err.msg || JSON.stringify(err)).join('; ')
+            : (data.message || "An error occurred during upload. Check your column headers.");
+        setMessage(errorText);
         setStatus('error');
       }
     } catch (error) {
@@ -229,10 +234,9 @@ const BulkNominalRollUpload = ({ onUploadSuccess, multiple = false }) => {
       setStatus('error');
     } finally {
       setUploading(false);
-      setFiles([]);
-      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
+
 
   return (
     <div className="space-y-4 w-full">
@@ -261,12 +265,12 @@ const BulkNominalRollUpload = ({ onUploadSuccess, multiple = false }) => {
         </button>
       </div>
 
-      {/* 🟢 Queued Files Preview List */}
+      {/* Queued Files Preview List */}
       {files.length > 0 && (
         <div className="bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-lg border border-slate-200 dark:border-slate-700 space-y-1.5">
           <div className="flex justify-between items-center text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase">
             <span>Queued Files ({files.length}):</span>
-            <button type="button" onClick={() => setFiles([])} className="text-red-600 hover:underline text-[10px]">Clear All</button>
+            <button type="button" onClick={() => setFiles([])} className="text-red-600 hover:underline text-[10px] cursor-pointer">Clear All</button>
           </div>
           <div className="max-h-28 overflow-y-auto space-y-1 custom-scrollbar">
             {files.map((f, idx) => (

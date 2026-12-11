@@ -77,7 +77,8 @@ def clean_str(val) -> str:
     return str(val).strip().upper()
 
 def normalize_region_name(region_str) -> str:
-    if not region_str: return "KMP HEADQUARTERS"
+    if not region_str:
+        return "UNASSIGNED"
     r = clean_str(region_str)
     if r in ["KMPN", "KMP/N", "KMP NORTH"]: return "KMP NORTH"
     if r in ["KMPS", "KMP/S", "KMP SOUTH"]: return "KMP SOUTH"
@@ -85,6 +86,7 @@ def normalize_region_name(region_str) -> str:
     if r in ["KMP HQ", "KMP HEADQUARTERS"]: return "KMP HEADQUARTERS"
     if r in ["POLICE HQ", "POLICE HEADQUARTERS", "NAGURU"]: return "POLICE HEADQUARTERS"
     return r
+
 
 def normalize_station_name(station_str) -> str:
     if not station_str: return "UNKNOWN"
@@ -237,64 +239,153 @@ def normalize_section_unit(pos_str) -> str:
     if any(k in val for k in ["GD", "G.D", "G/D", "OPERATIONS", "OPS"]): return "OPERATIONS / GD"
     return val
 
-def get_station_priority_weight(station, region) -> int:
-    stn = clean_str(station)
-    reg = clean_str(region)
-    if 'KMP HEADQUARTERS' in stn or 'KMP HEADQUARTERS' in reg or stn == 'HQ':
-        return 0
-    if 'HEADQUARTERS' in stn or 'RPC' in stn or 'RPC' in region:
-        return 1
-    return 2
+EMPTY_POSITION_VALUES = {
+    "", "NIL", "NONE", "N/A", "NA", "-", "--", "UNKNOWN", "UNASSIGNED", "NULL", "NAN"
+}
+
+
+def _fnum_natural_key(fnum_str: str):
+    """Sorts Force Numbers naturally (e.g., A/1071 before A/2408, and 40199 before 100123)."""
+    s = clean_str(fnum_str)
+    if not s:
+        return (1, "", 999999999, "")
+    match = re.match(r"^([A-Z/]*?)(\d+)(.*)$", s)
+    if match:
+        prefix, num_part, suffix = match.groups()
+        return (0, prefix, int(num_part), suffix)
+    return (0, s, 0, "")
+
 
 def get_command_weight(officer) -> int:
     try:
         pos = clean_str(getattr(officer, 'position', ''))
-        if 'KMP COMMANDER' in pos or (any(k in pos for k in ['COMD', 'COMDR', 'COM', 'COMMANDER', 'CDR']) and 'KMP' in pos and not ('DEP' in pos or 'DEPUTY' in pos)):
-            return 1
-        if 'DEPUTY KMP' in pos or 'DEP KMP' in pos or 'DEP. KMP' in pos or (('DEP' in pos or 'DEPUTY' in pos) and 'KMP' in pos):
+        if pos in EMPTY_POSITION_VALUES:
+            return 50
+
+        dept_markers = (
+            'TRAFFIC', 'RTO', 'CID', 'RCID', 'RCI', 'INTELLIGENCE', 'CFPU', 'RCFPU',
+            'ICT', 'RICT', 'FLYING', 'OPS', 'ROPS', 'OPERATIONS', 'LOGISTIC', 'RLO',
+            'FIRE', 'CT', 'RCT', 'COUNTER', 'FFU', 'PRO', 'RPRO'
+        )
+        is_dept_role = any(re.search(rf"\b{re.escape(m)}\b", pos) for m in dept_markers)
+
+        # 1. Deputy Top Commander FIRST so "DEPUTY COMMANDER KMP" / "DEPUTY RPC" never match #1
+        if not is_dept_role and (
+            'DEPUTY KMP' in pos
+            or 'DEP KMP' in pos
+            or 'DEP. KMP' in pos
+            or 'DEPUTY COMMANDER KMP' in pos
+            or 'DEP COMMANDER KMP' in pos
+            or (('DEP' in pos or 'DEPUTY' in pos) and 'KMP' in pos)
+        ):
             return 2
-        if 'ADMIN KMP' in pos or 'KMP ADMIN' in pos or 'KMP ADMIN OFFICER' in pos:
+        if re.search(r"\b(DEPUTY RPC|DEP RPC|D/RPC|DEP\. RPC)\b", pos):
+            return 2
+
+        # 2. Overall Top Commander (Commander KMP or RPC)
+        if not is_dept_role and (
+            'KMP COMMANDER' in pos
+            or 'COMMANDER KMP' in pos
+            or 'COMDR KMP' in pos
+            or 'COMD KMP' in pos
+            or 'CDR KMP' in pos
+            or (
+                any(re.search(rf"\b{k}\b", pos) for k in ('COMD', 'COMDR', 'COM', 'COMMANDER', 'CDR'))
+                and 'KMP' in pos
+            )
+        ):
+            return 1
+        if re.search(r"\b(RPC|REGIONAL POLICE COMMANDER)\b", pos):
+            return 1
+
+        # 3. Staff Officer Admin / Regional Admin / Regional HR
+        if any(
+            k in pos
+            for k in (
+                'KMP STAFF OFFICER ADMIN',
+                'REGIONAL STAFF OFFICER ADMIN',
+                'STAFF OFFICER ADMIN',
+                'ADMIN KMP',
+                'KMP ADMIN',
+                'KMP ADMIN OFFICER',
+                'REGIONAL ADMIN OFFICER',
+                'REGIONAL ADMIN',
+                'REGIONAL HR',
+                'REGIONAL HUMAN RESOURCE',
+                'STAFF OFFICER HR',
+                'KMP HR',
+            )
+        ) or re.search(r"\bRHR\b", pos):
             return 3
-        if 'RPC' in pos and not ('DEPUTY' in pos or 'DEP' in pos):
-            return 1
-        if 'DEPUTY RPC' in pos or 'DEP RPC' in pos or 'D/RPC' in pos:
-            return 2
-        if 'DPC' in pos or 'DIVISION COMMANDER' in pos or 'DIV COMDR' in pos:
+
+        # 4. Traffic Head (RTO / KMP Traffic Commander)
+        if re.search(r"\bRTO\b", pos) or (
+            'TRAFFIC' in pos and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD', 'OC'))
+        ):
             return 4
-        if 'DEPUTY DPC' in pos or 'DEP DPC' in pos:
+
+        # 5. CID Head (RCID / KMP CID) — checked BEFORE RCI so RCID never matches RCI
+        if re.search(r"\b(RCID|R/CID)\b", pos) or (
+            'CID' in pos and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
+        ):
             return 5
-        if (any(k in pos for k in ['COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR'])) and not ('DEP' in pos or 'DEPUTY' in pos):
-            return 5
-        if 'DEP' in pos or 'DEPUTY' in pos:
+
+        # 6. Crime Intelligence Head (RCI / KMP CI)
+        if re.search(r"\b(RCI|R/CI)\b", pos) or (
+            ('CRIME INTELLIGENCE' in pos or re.search(r"\bCI\b", pos))
+            and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
+        ):
             return 6
-        if 'OC STATION' in pos or 'OC DIV' in pos or ('OC' in pos and not ('CID' in pos or 'CI' in pos)):
+
+        # 7. Child & Family Protection Unit Head (RCFPU / KMP CFPU)
+        if re.search(r"\b(RCFPU|R/CFPU)\b", pos) or (
+            'CFPU' in pos and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
+        ):
             return 7
-        if 'OC CID' in pos or 'HEAD CID' in pos:
+
+        # 8. Other Regional / KMP Departmental Heads (RLO, ROPS, RICT, RPRO, RF&RS, RCT, Flying Squad, FFU)
+        if re.search(r"\b(RLO|ROPS|RICT|RPRO|RCT|RF&RS)\b", pos) or (
+            is_dept_role and any(k in pos for k in ('REGIONAL', 'KMP', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD'))
+        ):
             return 8
-        if 'OC CI' in pos or 'CRIME INTELLIGENCE' in pos:
-            return 9
-        if 'OC POST' in pos or 'O/C POST' in pos or 'IC POST' in pos:
+
+        # 9. Division Commander (DPC) & Deputy DPC
+        if re.search(r"\b(DEPUTY DPC|DEP DPC|D/DPC)\b", pos):
             return 10
-        if '2I/C' in pos or 'DEPUTY OC' in pos or 'I/C' in pos:
+        if re.search(r"\b(DPC|DIVISION COMMANDER|DIV COMDR)\b", pos):
+            return 9
+
+        # 10. Other Unit Commanders & Deputy Unit Commanders
+        if ('DEP' in pos or 'DEPUTY' in pos) and any(k in pos for k in ('COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR', 'HEAD')):
+            return 12
+        if any(re.search(rf"\b{k}\b", pos) for k in ('COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR')):
             return 11
+
+        # 11. OC Station / OC Division
+        if any(k in pos for k in ('OC STATION', 'OC/STATION', 'O/C STATION', 'OC DIV')) or (
+            re.search(r"\b(OC|O/C)\b", pos) and not any(k in pos for k in ('CID', 'CI', 'POST'))
+        ):
+            return 13
+
+        # 12. OC CID
+        if any(k in pos for k in ('OC CID', 'O/C CID', 'HEAD CID')):
+            return 14
+
+        # 13. OC CI
+        if any(k in pos for k in ('OC CI', 'O/C CI', 'HEAD CI')):
+            return 15
+
+        # 14. OC Post
+        if any(k in pos for k in ('OC POST', 'O/C POST', 'OC/POST', 'IC POST')):
+            return 16
+
+        # 15. 2I/C / Deputy OC / Section In-Charge
+        if any(k in pos for k in ('2I/C', 'DEPUTY OC', 'DEP OC', 'I/C')):
+            return 17
     except Exception:
         pass
     return 50
 
-def get_rank_weight(rank_str: str) -> int:
-    if not rank_str: return 99
-    r = clean_str(rank_str)
-    if 'DRV' in r or 'DRIVER' in r:
-        if 'SGT' in r or 'SERGEANT' in r: r = 'SGT'
-        elif 'CPL' in r or 'CORPORAL' in r: r = 'CPL'
-        else: r = 'PC'
-    if r == 'DC' or r.startswith('D/C'):
-        r = 'PC'
-    elif r.startswith('D/') or r.startswith('D-') or r.startswith('D '):
-        r = r.replace('D/', '').replace('D-', '').replace('D ', '').strip()
-        if r == 'C': r = 'PC'
-    if not r: r = 'PC'
-    return RANK_SENIORITY.get(r, 40)
 
 def hierarchical_sort_key(officer):
     try:
@@ -304,10 +395,23 @@ def hierarchical_sort_key(officer):
         reg_pri = REGION_SORT_PRIORITY.get(r_name, 50)
         rank_w = get_rank_weight(getattr(officer, 'rank', ''))
         cmd = get_command_weight(officer)
-        fnum = clean_str(getattr(officer, 'f_num', getattr(officer, 'fnum', '')))
-        return (reg_pri, rank_w, cmd, fnum)
+        pos = clean_str(getattr(officer, 'position', ''))
+        fnum_raw = getattr(officer, 'f_num', getattr(officer, 'fnum', ''))
+        fnum_key = _fnum_natural_key(fnum_raw)
+
+        # Group 0: Commanding & Principal Staff (Position appointment first, then Rank seniority)
+        if cmd < 50:
+            return (reg_pri, 0, cmd, rank_w, pos, fnum_key)
+
+        # Group 1: Other Staff WITH a position in the position column (Rank, Position, Force Number)
+        if pos not in EMPTY_POSITION_VALUES:
+            return (reg_pri, 1, rank_w, pos, fnum_key)
+
+        # Group 2: Staff WITHOUT a position in the position column (Rank and Force Number)
+        return (reg_pri, 2, rank_w, fnum_key)
     except Exception:
-        return (50, 99, 50, '')
+        return (50, 2, 99, (1, "", 999999999, ""))
+
 
 def require_export_privilege(current_user: models.Users = Depends(get_current_user)):
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
@@ -728,110 +832,154 @@ def get_Nominal_Rolls(
     search: Optional[str] = Query(default=None),
     status_filter: Optional[str] = Query(default=None),
     category_filter: Optional[str] = Query(default=None),
-    region: Optional[str] = Query(default=None), 
+    region: Optional[str] = Query(default=None),
     station: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db), 
+    db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
+    import traceback
+    from sqlalchemy.exc import OperationalError
+
+    def _sanitize_json_dict(d: dict) -> dict:
+        clean = {}
+        for k, v in d.items():
+            if v is None:
+                clean[k] = None
+            elif isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+                clean[k] = None
+            elif isinstance(v, (datetime, date)):
+                clean[k] = v.isoformat()
+            elif pd.isna(v):
+                clean[k] = None
+            else:
+                clean[k] = v
+        return clean
+
     ActiveModel = get_active_model()
     ArchiveModel = get_archive_model()
-    
-    active_query = get_scoped_nominal_query(
-        db, current_user, ActiveModel, 
-        target_region=region, target_station=station
-    )
-    archive_query = get_scoped_nominal_query(
-        db, current_user, ArchiveModel, 
-        target_region=region, target_station=station
-    )
-    
-    if search:
-        term = f"%{search.strip().upper()}%"
-        active_conds = []
-        archive_conds = []
-        for M, C in [(ActiveModel, active_conds), (ArchiveModel, archive_conds)]:
-            if hasattr(M, 'name'): C.append(M.name.ilike(term))
-            if hasattr(M, 'fnum'): C.append(M.fnum.ilike(term))
-            if hasattr(M, 'f_num'): C.append(M.f_num.ilike(term))
-            if hasattr(M, 'rank'): C.append(M.rank.ilike(term))
-            if hasattr(M, 'station'): C.append(M.station.ilike(term))
-            if hasattr(M, 'ipps'): C.append(M.ipps.ilike(term))
-        if active_conds: active_query = active_query.filter(or_(*active_conds))
-        if archive_conds: archive_query = archive_query.filter(or_(*archive_conds))
 
-    active_records = sorted(active_query.all(), key=hierarchical_sort_key)
-    archive_records = sorted(archive_query.all(), key=hierarchical_sort_key)
-    
-    clean_results = []
-    sequence_counter = 1
+    active_records = []
+    archive_records = []
 
-    for r in active_records:
-        if is_invalid_roster_entry(r): continue
-        r_dict = r.__dict__.copy()
-        r_dict.pop("_sa_instance_state", None)
-        
-        fnum_val = r_dict.get('f_num') or r_dict.get('fnum') or ''
-        r_dict['fnum'] = fnum_val
-        r_dict['f_num'] = fnum_val
-        r_dict['station'] = normalize_station_name(r_dict.get('station'))
-        r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'))
-        r_dict['normalized_status'] = normalize_personnel_status(r_dict.get('status'))
-        r_dict['normalized_section'] = normalize_section_unit(r_dict.get('position') or r_dict.get('section'))
-        r_dict['age_bracket'] = calculate_age_bracket(r_dict.get('dob'))
-        dopost_raw = r_dict.get('do_post') or r_dict.get('dopost') or r_dict.get('dop')
-        dopro_raw = r_dict.get('do_pro') or r_dict.get('dopro')
-        r_dict['service_years'] = calculate_exact_years(r_dict.get('doe'))
-        r_dict['service_length_bracket'] = calculate_service_length_bracket(r_dict.get('doe'))
-        r_dict['deployment_years'] = calculate_exact_years(dopost_raw)
-        r_dict['deployment_length_bracket'] = calculate_deployment_length_bracket(dopost_raw)
-        r_dict['rank_tenure_years'] = calculate_exact_years(dopro_raw)
-        r_dict['rank_tenure_bracket'] = calculate_rank_tenure_bracket(dopro_raw)
-        r_dict['educ_level'] = normalize_education_level(r_dict.get('educlevel') or r_dict.get('educ_level'))
+    for attempt in range(2):
+        try:
+            active_query = get_scoped_nominal_query(
+                db, current_user, ActiveModel,
+                target_region=region, target_station=station
+            )
+            archive_query = get_scoped_nominal_query(
+                db, current_user, ArchiveModel,
+                target_region=region, target_station=station
+            )
 
-        if status_filter and status_filter.upper() != "ALL" and r_dict['normalized_status'].upper() != status_filter.upper():
-            continue
-        if category_filter and category_filter.upper() != "ALL" and r_dict['normalized_section'].upper() != category_filter.upper():
-            continue
+            if search:
+                term = f"%{search.strip().upper()}%"
+                active_conds = []
+                archive_conds = []
+                for M, C in [(ActiveModel, active_conds), (ArchiveModel, archive_conds)]:
+                    if hasattr(M, 'name'): C.append(M.name.ilike(term))
+                    if hasattr(M, 'fnum'): C.append(M.fnum.ilike(term))
+                    if hasattr(M, 'f_num'): C.append(M.f_num.ilike(term))
+                    if hasattr(M, 'rank'): C.append(M.rank.ilike(term))
+                    if hasattr(M, 'station'): C.append(M.station.ilike(term))
+                    if hasattr(M, 'ipps'): C.append(M.ipps.ilike(term))
+                if active_conds:
+                    active_query = active_query.filter(or_(*active_conds))
+                if archive_conds:
+                    archive_query = archive_query.filter(or_(*archive_conds))
 
-        r_dict['sn'] = sequence_counter
-        r_dict['dbAuditId'] = getattr(r, 'id', sequence_counter)
-        r_dict['is_archived'] = False
-        r_dict['status'] = r_dict.get('status') or 'ACTIVE'
-        
-        clean_results.append(r_dict)
-        sequence_counter += 1
+            active_records = sorted(active_query.all(), key=hierarchical_sort_key)
+            archive_records = sorted(archive_query.all(), key=hierarchical_sort_key)
+            break
+        except OperationalError as oe:
+            db.rollback()
+            if attempt == 1:
+                print(f"❌ [GET /nominal-roll] NeonDB OperationalError: {oe}")
+                raise HTTPException(
+                    status_code=503,
+                    detail="Database connection temporarily interrupted. Please retry."
+                )
+        except Exception as exc:
+            db.rollback()
+            print(f"❌ [GET /nominal-roll] Unexpected query error: {exc}\n{traceback.format_exc()}")
+            raise HTTPException(status_code=500, detail=f"Nominal Roll query failed: {str(exc)}")
 
-    for r in archive_records:
-        if is_invalid_roster_entry(r): continue
-        r_dict = r.__dict__.copy()
-        r_dict.pop("_sa_instance_state", None)
-        
-        fnum_val = r_dict.get('fnum') or r_dict.get('f_num') or ''
-        r_dict['fnum'] = fnum_val
-        r_dict['f_num'] = fnum_val
-        r_dict['station'] = normalize_station_name(r_dict.get('station'))
-        r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'))
-        r_dict['normalized_status'] = normalize_personnel_status(r_dict.get('status'))
-        r_dict['normalized_section'] = normalize_section_unit(r_dict.get('position') or r_dict.get('section'))
-        r_dict['age_bracket'] = calculate_age_bracket(r_dict.get('dob'))
-        r_dict['educ_level'] = normalize_education_level(r_dict.get('educlevel') or r_dict.get('educ_level'))
+    try:
+        clean_results = []
+        sequence_counter = 1
 
+        for r in active_records:
+            if is_invalid_roster_entry(r):
+                continue
+            r_dict = r.__dict__.copy()
+            r_dict.pop("_sa_instance_state", None)
 
-        if status_filter and status_filter.upper() != "ALL" and r_dict['normalized_status'].upper() != status_filter.upper():
-            continue
-        if category_filter and category_filter.upper() != "ALL" and r_dict['normalized_section'].upper() != category_filter.upper():
-            continue
+            fnum_val = r_dict.get('f_num') or r_dict.get('fnum') or ''
+            r_dict['fnum'] = fnum_val
+            r_dict['f_num'] = fnum_val
+            r_dict['station'] = normalize_station_name(r_dict.get('station'))
+            r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'))
+            r_dict['normalized_status'] = normalize_personnel_status(r_dict.get('status'))
+            r_dict['normalized_section'] = normalize_section_unit(r_dict.get('position') or r_dict.get('section'))
+            r_dict['age_bracket'] = calculate_age_bracket(r_dict.get('dob'))
+            dopost_raw = r_dict.get('do_post') or r_dict.get('dopost') or r_dict.get('dop')
+            dopro_raw = r_dict.get('do_pro') or r_dict.get('dopro')
+            r_dict['service_years'] = calculate_exact_years(r_dict.get('doe'))
+            r_dict['service_length_bracket'] = calculate_service_length_bracket(r_dict.get('doe'))
+            r_dict['deployment_years'] = calculate_exact_years(dopost_raw)
+            r_dict['deployment_length_bracket'] = calculate_deployment_length_bracket(dopost_raw)
+            r_dict['rank_tenure_years'] = calculate_exact_years(dopro_raw)
+            r_dict['rank_tenure_bracket'] = calculate_rank_tenure_bracket(dopro_raw)
+            r_dict['educ_level'] = normalize_education_level(r_dict.get('educlevel') or r_dict.get('educ_level'))
 
-        r_dict['sn'] = sequence_counter
-        r_dict['dbAuditId'] = f"ARC-{getattr(r, 'id', sequence_counter)}"
-        r_dict['is_archived'] = True
-        r_dict['status'] = r_dict.get('status') or 'ARCHIVED'
-        
-        clean_results.append(r_dict)
-        sequence_counter += 1
+            if status_filter and status_filter.upper() != "ALL" and r_dict['normalized_status'].upper() != status_filter.upper():
+                continue
+            if category_filter and category_filter.upper() != "ALL" and r_dict['normalized_section'].upper() != category_filter.upper():
+                continue
 
-    return clean_results
+            r_dict['sn'] = sequence_counter
+            r_dict['dbAuditId'] = getattr(r, 'id', sequence_counter)
+            r_dict['is_archived'] = False
+            r_dict['status'] = r_dict.get('status') or 'ACTIVE'
+
+            clean_results.append(_sanitize_json_dict(r_dict))
+            sequence_counter += 1
+
+        for r in archive_records:
+            if is_invalid_roster_entry(r):
+                continue
+            r_dict = r.__dict__.copy()
+            r_dict.pop("_sa_instance_state", None)
+
+            fnum_val = r_dict.get('fnum') or r_dict.get('f_num') or ''
+            r_dict['fnum'] = fnum_val
+            r_dict['f_num'] = fnum_val
+            r_dict['station'] = normalize_station_name(r_dict.get('station'))
+            r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'))
+            r_dict['normalized_status'] = normalize_personnel_status(r_dict.get('status'))
+            r_dict['normalized_section'] = normalize_section_unit(r_dict.get('position') or r_dict.get('section'))
+            r_dict['age_bracket'] = calculate_age_bracket(r_dict.get('dob'))
+            r_dict['educ_level'] = normalize_education_level(r_dict.get('educlevel') or r_dict.get('educ_level'))
+
+            if status_filter and status_filter.upper() != "ALL" and r_dict['normalized_status'].upper() != status_filter.upper():
+                continue
+            if category_filter and category_filter.upper() != "ALL" and r_dict['normalized_section'].upper() != category_filter.upper():
+                continue
+
+            r_dict['sn'] = sequence_counter
+            r_dict['dbAuditId'] = f"ARC-{getattr(r, 'id', sequence_counter)}"
+            r_dict['is_archived'] = True
+            r_dict['status'] = r_dict.get('status') or 'ARCHIVED'
+
+            clean_results.append(_sanitize_json_dict(r_dict))
+            sequence_counter += 1
+
+        return clean_results
+    except Exception as exc:
+        print(f"❌ [GET /nominal-roll] Serialization error: {exc}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=f"Nominal Roll serialization failed: {str(exc)}")
+
 
 class NominalReminderRequest(BaseModel):
     region: Optional[str] = None
@@ -873,6 +1021,7 @@ async def notify_missing_nominal_details(
         )
 
     return result
+
 
 @router.post("/nominal-roll/bulk-upload")
 @router.post("/nominal-roll/upload")
@@ -935,9 +1084,6 @@ def bulk_upload_nominal_roll(
             if col in combined_df.columns:
                 combined_df[col] = combined_df[col].apply(parse_safe_date)
 
-        # ------------------------------------------------------------------
-        # PASS 1: Parse & deduplicate all rows in memory (0 DB queries)
-        # ------------------------------------------------------------------
         has_active_f_num = hasattr(ActiveModel, 'f_num')
         has_active_fnum = hasattr(ActiveModel, 'fnum')
         valid_cols = {c.key for c in ActiveModel.__table__.columns}
@@ -964,6 +1110,15 @@ def bulk_upload_nominal_roll(
                 continue
 
             if rank_val and any(stn_term in rank_val for stn_term in ["STATION", "POST", "DIV", "UNIT", "HQ", "HEADQUARTERS"]):
+                continue
+
+            # Reject column-shifted spreadsheets (e.g. missing F/NO column pushing Sex into Rank and DOB into Position)
+            if rank_val in ("M", "F", "MALE", "FEMALE") or (
+                rank_val and re.match(r"^\d{4}-\d{2}-\d{2}", str(row.get("position") or "").strip())
+            ):
+                skipped_blank.append(
+                    f"[{source_filename}] Row {idx+2}: Shifted columns detected (F/No='{fnum_val}', Rank='{rank_val}')"
+                )
                 continue
 
             if not fnum_val:
@@ -1029,7 +1184,6 @@ def bulk_upload_nominal_roll(
             if has_active_fnum:
                 officer_payload['fnum'] = clean_fnum
 
-            # If duplicate Force Number appears in the same upload batch, merge non-empty fields
             if clean_fnum in parsed_by_fnum:
                 for k, v in officer_payload.items():
                     if v is not None:
@@ -1037,9 +1191,6 @@ def bulk_upload_nominal_roll(
             else:
                 parsed_by_fnum[clean_fnum] = officer_payload
 
-        # ------------------------------------------------------------------
-        # PASS 2: Pre-fetch existing Active & Archive records in 2 queries
-        # ------------------------------------------------------------------
         incoming_fnums = list(parsed_by_fnum.keys())
         existing_active_map = {}
 
@@ -1071,9 +1222,6 @@ def bulk_upload_nominal_roll(
                     if key:
                         archived_fnums_set.add(key)
 
-        # ------------------------------------------------------------------
-        # PASS 3: Apply updates + bulk insert + single commit
-        # ------------------------------------------------------------------
         to_insert = []
 
         for clean_fnum, officer_payload in parsed_by_fnum.items():
@@ -1124,6 +1272,7 @@ def bulk_upload_nominal_roll(
         db.rollback()
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=f"Bulk Nominal Roll Upload Failed: {str(e)}")
+
 
 
 @router.post("/nominal-roll")
