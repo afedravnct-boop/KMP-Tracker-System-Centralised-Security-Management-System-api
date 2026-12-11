@@ -63,22 +63,28 @@ REGIONAL_HIERARCHY = {
     "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
     "KMP EAST": ["KMP EAST HEADQUARTERS", "JINJA ROAD", "KIRA", "KIRA DIV", "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA"],
     "KMP SOUTH": ["KMP SOUTH HEADQUARTERS", "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI"],
-    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "KMP HEADQUATERS", "KMP HQ", "KMP", "FLYING SQUAD", "CRIME INTELLIGENCE"],
+    "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "FLYING SQUAD", "CRIME INTELLIGENCE"],
     "POLICE HEADQUARTERS": ["NAGURU"]
 }
 
+REQUIRED_ENTRANT_FIELDS = [
+    "f_num", "rank", "name", "sex", "position",
+    "dob", "doe", "contact", "ipps", "nin", "station", "region",
+]
+
+def clean_str(val) -> str:
+    if not val: return ''
+    return str(val).strip().upper()
+
 def normalize_region_name(region_str) -> str:
-    if not region_str:
-        return "UNASSIGNED"
+    if not region_str: return "KMP HEADQUARTERS"
     r = clean_str(region_str)
     if r in ["KMPN", "KMP/N", "KMP NORTH"]: return "KMP NORTH"
     if r in ["KMPS", "KMP/S", "KMP SOUTH"]: return "KMP SOUTH"
     if r in ["KMPE", "KMP/E", "KMP EAST"]: return "KMP EAST"
-    if r in ["KMP", "KMP HQ", "KMP HEADQUARTERS", "KMP HEADQUATERS"]: return "KMP HEADQUARTERS"
+    if r in ["KMP HQ", "KMP HEADQUARTERS"]: return "KMP HEADQUARTERS"
     if r in ["POLICE HQ", "POLICE HEADQUARTERS", "NAGURU"]: return "POLICE HEADQUARTERS"
     return r
-
-
 
 REQUIRED_ENTRANT_FIELDS = [
     "f_num", "rank", "name", "sex", "position",
@@ -280,78 +286,70 @@ def _fnum_natural_key(fnum_str: str):
         return (0, prefix, int(num_part), suffix)
     return (0, s, 0, "")
 
-def get_command_weight(officer) -> float:
+def get_command_weight(officer) -> int:
     try:
         pos = clean_str(getattr(officer, 'position', ''))
-        if pos in EMPTY_POSITION_VALUES:
-            return 60
-        if NON_COMMAND_DUTY_PATTERN.search(pos):
-            return 50
-
-        is_dep = bool(re.match(r"^(D/|DEP[\s./]|DEPUTY\b)", pos)) or bool(re.search(r"(^|[\s/])(DEP|DEPUTY|2I/C)($|[\s./])", pos))
-        is_dept = any(re.search(rf"(^|[\s/]){re.escape(m)}($|[\s/])", pos) for m in DEPT_MARKERS)
-        has_cmd = any(re.search(rf"(^|[\s/]){k}($|[\s/])", pos) for k in CMD_TERMS)
-
-        # 1–2. KMP Commander / Deputy KMP Commander, and Regional RPC / Deputy RPC
-        if not is_dept and 'KMP' in pos and (has_cmd or is_dep):
-            return 2 if is_dep else 1
-        if re.search(r"(^|[\s/])(RPC|REGIONAL POLICE COMMANDER)($|[\s/])", pos):
-            return 2 if is_dep else 1
-
-        # 3. KMP Staff Officer Admin / Regional Admin / Regional HR
-        if any(k in pos for k in ('STAFF OFFICER ADMIN', 'ADMIN KMP', 'KMP ADMIN', 'REGIONAL ADMIN', 'REGIONAL HR', 'STAFF OFFICER HR', 'KMP HR')) or re.search(r"\bRHR\b", pos):
-            return 3.5 if is_dep else 3
-
-        # 4–7. Traffic (RTO), CID (RCID), CI (RCI), CFPU (RCFPU)
-        if re.search(r"(^|[\s/])RTO($|[\s/])", pos) or ('TRAFFIC' in pos and (has_cmd or any(k in pos for k in ('REGIONAL', 'KMP', 'HEAD', 'OC')))):
-            return 4.5 if is_dep else 4
-        if re.search(r"(^|[\s/])(RCID|R/CID)($|[\s/])", pos) or ('CID' in pos and (has_cmd or any(k in pos for k in ('REGIONAL', 'KMP', 'HEAD')))):
-            return 5.5 if is_dep else 5
-        if re.search(r"(^|[\s/])(RCI|R/CI)($|[\s/])", pos) or (('CRIME INTELLIGENCE' in pos or re.search(r"(^|[\s/])CI($|[\s/])", pos)) and (has_cmd or any(k in pos for k in ('REGIONAL', 'KMP', 'HEAD')))):
-            return 6.5 if is_dep else 6
-        if re.search(r"(^|[\s/])(RCFPU|R/CFPU)($|[\s/])", pos) or ('CFPU' in pos and (has_cmd or any(k in pos for k in ('REGIONAL', 'KMP', 'HEAD')))):
-            return 7.5 if is_dep else 7
-
-        # 8. Other KMP / Regional Dept Heads (Signal, CLO, RLO, ROPS, RICT, RPRO, RCT, FFU)
-        if re.search(r"\b(RLO|ROPS|RICT|RPRO|RCT|RF&RS|RCLO)\b", pos) or (is_dept and (has_cmd or any(k in pos for k in ('REGIONAL', 'KMP', 'HEAD', 'CLO')))):
-            return 8.5 if is_dep else 8
-
-        # 9–15. DPC, Unit Commanders, OC Station/CID/CI/Post, 2I/C
-        if re.search(r"\b(DPC|DIVISION COMMANDER|DIV COMDR)\b", pos):
-            return 10 if is_dep else 9
-        if has_cmd:
-            return 11.5 if is_dep else 11
-        if any(k in pos for k in ('OC STATION', 'OC/STATION', 'O/C STATION', 'OC DIV')) or (re.search(r"\b(OC|O/C)\b", pos) and not any(k in pos for k in ('CID', 'CI', 'POST'))):
-            return 12
-        if any(k in pos for k in ('OC CID', 'O/C CID', 'HEAD CID')): return 13
-        if any(k in pos for k in ('OC CI', 'O/C CI', 'HEAD CI')): return 14
-        if any(k in pos for k in ('OC POST', 'O/C POST', 'OC/POST', 'IC POST')): return 15
-        if is_dep or 'I/C' in pos: return 16
+        if 'KMP COMMANDER' in pos or (any(k in pos for k in ['COMD', 'COMDR', 'COM', 'COMMANDER', 'CDR']) and 'KMP' in pos and not ('DEP' in pos or 'DEPUTY' in pos)):
+            return 1
+        if 'DEPUTY KMP' in pos or 'DEP KMP' in pos or 'DEP. KMP' in pos or (('DEP' in pos or 'DEPUTY' in pos) and 'KMP' in pos):
+            return 2
+        if 'ADMIN KMP' in pos or 'KMP ADMIN' in pos or 'KMP STAFF OFFICER ADMIN' in pos or 'KMP ADMIN OFFICER' in pos:
+            return 3
+        if 'RPC' in pos and not ('DEPUTY' in pos or 'DEP' in pos):
+            return 1
+        if 'DEPUTY RPC' in pos or 'DEP RPC' in pos or 'D/RPC' in pos:
+            return 2
+        if 'DPC' in pos or 'DIVISION COMMANDER' in pos or 'DIV COMDR' in pos:
+            return 4
+        if 'DEPUTY DPC' in pos or 'DEP DPC' in pos:
+            return 5
+        if (any(k in pos for k in ['COM', 'COMD', 'COMDR', 'COMMANDER', 'CDR'])) and not ('DEP' in pos or 'DEPUTY' in pos):
+            return 5
+        if 'DEP' in pos or 'DEPUTY' in pos:
+            return 6
+        if 'OC STATION' in pos or 'OC DIV' in pos or ('OC' in pos and not ('CID' in pos or 'CI' in pos)):
+            return 7
+        if 'OC CID' in pos or 'HEAD CID' in pos:
+            return 8
+        if 'OC CI' in pos or 'CRIME INTELLIGENCE' in pos:
+            return 9
+        if 'OC POST' in pos or 'O/C POST' in pos or 'IC POST' in pos:
+            return 10
+        if '2I/C' in pos or 'DEPUTY OC' in pos or 'I/C' in pos:
+            return 11
     except Exception:
         pass
     return 50
+
+
+def get_rank_weight(rank_str: str) -> int:
+    if not rank_str: return 99
+    r = clean_str(rank_str)
+    if 'DRV' in r or 'DRIVER' in r:
+        if 'SGT' in r or 'SERGEANT' in r: r = 'SGT'
+        elif 'CPL' in r or 'CORPORAL' in r: r = 'CPL'
+        else: r = 'PC'
+    if r == 'DC' or r.startswith('D/C'):
+        r = 'PC'
+    elif r.startswith('D/') or r.startswith('D-') or r.startswith('D '):
+        r = r.replace('D/', '').replace('D-', '').replace('D ', '').strip()
+        if r == 'C': r = 'PC'
+    if not r: r = 'PC'
+    return RANK_SENIORITY.get(r, 40)
+
 
 def hierarchical_sort_key(officer):
     try:
         stn = getattr(officer, 'station', '')
         reg = getattr(officer, 'region', '')
-        pos = clean_str(getattr(officer, 'position', ''))
-        r_name = getOfficialRegionForStation(stn, reg, pos)
+        r_name = getOfficialRegionForStation(stn, reg)
         reg_pri = REGION_SORT_PRIORITY.get(r_name, 50)
-        cmd = get_command_weight(officer)
         rank_w = get_rank_weight(getattr(officer, 'rank', ''))
-        fnum_key = _fnum_natural_key(getattr(officer, 'f_num', getattr(officer, 'fnum', '')))
-
-        # 1. Command & supervisory positions: Region -> Position -> Rank -> F/No
-        if cmd < 50:
-            return (reg_pri, 0, cmd, rank_w, pos, fnum_key)
-        # 2. Other uniformed staff with a duty position: Region -> Rank -> Position -> F/No
-        if cmd == 50:
-            return (reg_pri, 1, rank_w, pos, fnum_key)
-        # 3. Personnel without a position (blank / NIL): Region -> Rank -> F/No
-        return (reg_pri, 2, rank_w, fnum_key)
+        cmd = get_command_weight(officer)
+        fnum = clean_str(getattr(officer, 'f_num', getattr(officer, 'fnum', '')))
+        return (reg_pri, rank_w, cmd, fnum)
     except Exception:
-        return (50, 2, 99, (1, "", 999999999, ""))
+        return (50, 99, 50, '')
 
 def require_export_privilege(current_user: models.Users = Depends(get_current_user)):
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
@@ -443,11 +441,6 @@ def is_invalid_roster_entry(r) -> bool:
     name = str(getattr(r, 'name', '') or '').strip().upper()
     rank = str(getattr(r, 'rank', '') or '').strip().upper()
     fnum = str(getattr(r, 'fnum', getattr(r, 'f_num', '')) or '').strip().upper()
-    pos = str(getattr(r, 'position', '') or '').strip()
-    if rank in ("M", "F", "MALE", "FEMALE") or re.match(r"^\d{4}-\d{2}-\d{2}", pos):
-        return True
-    if fnum and not re.search(r"\d", fnum):
-        return True
     combined = f"{fnum} {rank} {name}"
     if "---" in combined or "___" in combined or "===" in combined: return True
     forbidden_terms = [
@@ -460,7 +453,6 @@ def is_invalid_roster_entry(r) -> bool:
         return True
     if name in ["UNKNOWN", "", "NONE", "NAN"] and not is_uniformed_rank(rank): return True
     return False
-
 
 def parse_safe_date(val) -> Optional[date]:
     if pd.isna(val) or val is None: return None
@@ -602,42 +594,29 @@ def parseStationHierarchy(rawStation):
         return {"division": parent, "station": parent, "post": type_str == "POST" and child or "", "type": type_str}
     return {"division": cleaned, "station": cleaned, "post": "", "type": "STATION"}
 
-def getOfficialRegionForStation(station_name: str, current_region: Optional[str] = None, position_name: Optional[str] = None) -> str:
+def getOfficialRegionForStation(station_name: str, current_region: Optional[str] = None) -> str:
     norm_reg = normalize_region_name(current_region)
-    station_norm = parseStationHierarchy(station_name)["station"]
-    pos_norm = clean_str(position_name)
-
-    # 1. Known divisions and KMP HQ aliases (generic "HQ" is excluded so it never overrides a region)
+    station_norm = normalize_station_name(station_name)
+    
     for reg_name, stationsList in REGIONAL_HIERARCHY.items():
         if station_norm in stationsList:
             return reg_name
+
+    if "KMP EAST" in station_norm or "KMP EAST" in norm_reg:
+        return "KMP EAST"
+    if "KMP NORTH" in station_norm or "KMP NORTH" in norm_reg:
+        return "KMP NORTH"
+    if "KMP SOUTH" in station_norm or "KMP SOUTH" in norm_reg:
+        return "KMP SOUTH"
+        
     if station_norm in STATION_GEO_MAP:
         return STATION_GEO_MAP[station_norm]["region"]
-
-    # 2. Explicit regional markers in station, region, or position (e.g. "RPC KMP EAST")
-    combined = f"{station_norm} {norm_reg} {pos_norm}"
-    for reg in ("KMP EAST", "KMP NORTH", "KMP SOUTH"):
-        if reg in combined:
-            return reg
-
-    # 3. KMP HQ command/staff positions (contains "KMP" without North/East/South)
-    if "KMP" in pos_norm or station_norm.startswith("KMP "):
-        return "KMP HEADQUARTERS"
-
-    # 4. Keep regional-only appointments out of KMP HQ if an old upload saved blank/KMP HQ
-    if norm_reg == "KMP HEADQUARTERS" and re.search(r"(^|[\s/(])(RPC|RTO|RCID|R/CID|RCI|R/CI|RCFPU|R/CFPU|DPC)($|[\s/)])", pos_norm):
-        return "UNASSIGNED"
-
+        
     return norm_reg
 
-def auto_infer_geography(
-    station_name: str,
-    current_region: Optional[str] = None,
-    current_district: Optional[str] = None,
-    fallback_region: Optional[str] = None,
-):
-    parsed = parseStationHierarchy(station_name)
-    station_norm = parsed["station"]
+
+def auto_infer_geography(station_name: str, current_region: Optional[str] = None, current_district: Optional[str] = None):
+    station_norm = normalize_station_name(station_name)
     region_norm = normalize_region_name(current_region)
     district_norm = clean_str(current_district)
 
@@ -648,23 +627,16 @@ def auto_infer_geography(
 
     if station_norm in STATION_GEO_MAP:
         geo = STATION_GEO_MAP[station_norm]
-        if region_norm in ["UNASSIGNED", "KMP HEADQUARTERS", "UNKNOWN"]:
+        if not region_norm or region_norm in ["KMP HEADQUARTERS", "UNKNOWN"]:
             region_norm = geo["region"]
-        if not district_norm or district_norm == "UNKNOWN":
+        if not district_norm or district_norm in ["UNKNOWN"]:
             district_norm = geo["district"]
-
-    if region_norm in ["UNASSIGNED", "UNKNOWN"] and district_norm == "MUKONO":
-        region_norm = "KMP EAST"
-
-    if region_norm in ["UNASSIGNED", "UNKNOWN"] and fallback_region:
-        fb = normalize_region_name(fallback_region)
-        if fb not in ["UNASSIGNED", "KMP HEADQUARTERS", "UNKNOWN"]:
-            region_norm = fb
 
     if not district_norm:
         district_norm = "KAMPALA"
 
     return region_norm, district_norm
+
 
 
 
