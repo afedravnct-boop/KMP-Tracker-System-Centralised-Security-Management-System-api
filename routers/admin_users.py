@@ -1405,6 +1405,127 @@ def set_commander_status(
         "delegatee_fnum": delegatee_fnum,
         "message": f"Command status broadcast updated successfully: {status_text}."
     }
+
+# ==========================================================
+# 17. CHARGE OFFICE PROVISIONING (ALL STATIONS/POSTS + OC IMPRINT)
+# ==========================================================
+@router.get("/charge-office-stations")
+def list_all_charge_office_eligible_stations(
+    region: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    """
+    Returns ALL main stations, smaller stations, and police posts grouped by region
+    directly from NominalRoll + Users so any station/post can be provisioned with a Charge Office.
+    """
+    delegation = verify_admin_delegation(current_user, db)
+    user_role = (current_user.role or "").strip().upper()
+    if user_role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "REGIONAL_ADMIN"] and not delegation["is_global"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Clearance Denied: Only Super Admins or Regional Commanders can view Charge Office provisioning rosters.",
+        )
+
+    NominalModel = getattr(
+        models,
+        "NominalRoll",
+        getattr(models, "Nominal_Roll", getattr(models, "nominal_roll", None)),
+    )
+
+    regions_map: Dict[str, set] = {}
+
+    def _add_pair(reg_val: Optional[str], stn_val: Optional[str]):
+        r_clean = str(reg_val or "").strip().upper()
+        s_clean = str(stn_val or "").strip().upper()
+        if not r_clean or not s_clean:
+            return
+        if s_clean in ("HQ", "HEADQUARTERS GENERAL TOTAL", "ALL", "ALL STATIONS", "N/A", "NONE"):
+            return
+        regions_map.setdefault(r_clean, set()).add(s_clean)
+
+    # 1. Pull every distinct (region, station/post) from NominalRoll
+    if NominalModel and hasattr(NominalModel, "region") and hasattr(NominalModel, "station"):
+        nr_rows = (
+            db.query(NominalModel.region, NominalModel.station)
+            .filter(NominalModel.region.isnot(None), NominalModel.station.isnot(None))
+            .distinct()
+            .all()
+        )
+        for r_val, s_val in nr_rows:
+            _add_pair(r_val, s_val)
+
+    # 2. Merge any additional stations/posts already present in Users
+    usr_rows = (
+        db.query(models.Users.region, models.Users.station)
+        .filter(models.Users.region.isnot(None), models.Users.station.isnot(None))
+        .distinct()
+        .all()
+    )
+    for r_val, s_val in usr_rows:
+        _add_pair(r_val, s_val)
+
+    # 3. Identify stations that already have a Charge Office account
+    existing_co_rows = (
+        db.query(models.Users.station, models.Users.fnum)
+        .filter(
+            or_(
+                func.upper(models.Users.role).in_(["CHARGE_OFFICE", "STATION_CHARGE_OFFICE", "CO_DESK"]),
+                func.upper(models.Users.fnum).like("CO-%"),
+            )
+        )
+        .all()
+    )
+    existing_co_map = {
+        str(stn or "").strip().upper(): str(fnum or "").strip().upper()
+        for stn, fnum in existing_co_rows
+        if stn
+    }
+
+    # 4. Scope to regional commander's region if not global
+    if not delegation["is_global"] and current_user.region:
+        allowed_reg = current_user.region.strip().upper()
+        regions_map = {k: v for k, v in regions_map.items() if k == allowed_reg}
+
+    if region and region.strip().upper() not in ("ALL", "ALL REGIONS"):
+        target_reg = region.strip().upper()
+        regions_map = {k: v for k, v in regions_map.items() if k == target_reg}
+
+    formatted_regions = {}
+    for reg_key in sorted(regions_map.keys()):
+        stns_sorted = sorted(regions_map[reg_key])
+        formatted_regions[reg_key] = [
+            {
+                "station": stn,
+                "has_charge_office": stn in existing_co_map,
+                "existing_fnum": existing_co_map.get(stn),
+            }
+            for stn in stns_sorted
+        ]
+
+    return {
+        "regions": sorted(formatted_regions.keys()),
+        "stations_by_region": formatted_regions,
+    }
+
+
+@router.get("/charge-office-oc-preview")
+def preview_charge_office_oc(
+    station: str = Query(...),
+    region: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    """
+    Previews the OC Station / OC Post from NominalRoll who will be auto-imprinted
+    when creating a Charge Office account for the selected station/post.
+    """
+    from services.charge_office_handover import resolve_station_oc_from_nominal_roll
+
+    oc_info = resolve_station_oc_from_nominal_roll(db, station, region)
+    return {"station": station.strip().upper(), "oc_station": oc_info}
+
+
 @router.post("/create-charge-office", status_code=status.HTTP_201_CREATED)
 def create_charge_office_desk_account(
     payload: dict = Body(...),
@@ -1416,34 +1537,43 @@ def create_charge_office_desk_account(
     delegation = verify_admin_delegation(current_user, db)
     user_role = (current_user.role or "").strip().upper()
     if user_role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "REGIONAL_ADMIN"] and not delegation["is_global"]:
-        raise HTTPException(status_code=403, detail="Clearance Denied: Only Super Admins or Regional Commanders can provision Charge Office desk accounts.")
+        raise HTTPException(
+            status_code=403,
+            detail="Clearance Denied: Only Super Admins or Regional Commanders can provision Charge Office desk accounts.",
+        )
 
     region = str(payload.get("region") or "").strip().upper()
     station = str(payload.get("station") or "").strip().upper()
     password = str(payload.get("password") or "").strip()
 
     if not region or not station:
-        raise HTTPException(status_code=400, detail="Region and Station are required.")
+        raise HTTPException(status_code=400, detail="Region and Station/Post are required.")
     if len(password) < 8:
         raise HTTPException(status_code=400, detail="Charge Office desk password must be at least 8 characters.")
 
     if not delegation["is_global"] and current_user.region and region != current_user.region.strip().upper():
         raise HTTPException(status_code=403, detail="Jurisdiction Denied: Station belongs outside your regional command.")
 
-        # Strip boilerplate words so the desk ID stays short and readable
+    # Strip boilerplate words so the desk ID stays short and readable (keeps POST names distinct)
     short_stn = re.sub(
-        r"\b(POLICE\s+STATION|HEADQUARTERS|DIVISION|STATION|HQ|DIV)\b",
+        r"\b(POLICE\s+STATION|POLICE\s+POST|HEADQUARTERS|DIVISION|STATION|HQ|DIV)\b",
         "",
         station,
         flags=re.IGNORECASE,
     ).strip()
     clean_stn_slug = re.sub(r"[^A-Z0-9]+", "-", (short_stn or station).upper()).strip("-")[:14].strip("-")
-    desk_fnum = f"CO-{clean_stn_slug}"  # e.g. CO-KAWEMPE, CO-OLD-KAMPALA, CO-CPS-KAMPALA
-
+    desk_fnum = f"CO-{clean_stn_slug}"
 
     existing = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == desk_fnum).first()
     if existing:
-        raise HTTPException(status_code=400, detail=f"Charge Office desk account '{desk_fnum}' already exists for {station}.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Charge Office desk account '{desk_fnum}' already exists for {station}.",
+        )
+
+    # Auto-imprint OC Station / OC Post from NominalRoll at account creation time
+    from services.charge_office_handover import resolve_station_oc_from_nominal_roll
+    imprinted_oc = resolve_station_oc_from_nominal_roll(db, station, region)
 
     from app.core import security
     new_desk = models.Users(
@@ -1475,13 +1605,20 @@ def create_charge_office_desk_account(
             "log_daily_lockup": True,
             "acc_exhibits": True,
             "log_exhibits": True,
+            "_imprinted_oc_station": imprinted_oc,
         },
+    )
+
+    oc_summary = (
+        f"{imprinted_oc.get('fnum', '')} {imprinted_oc.get('rank', '')} {imprinted_oc.get('name', '')}".strip()
+        if imprinted_oc.get("name") and imprinted_oc.get("name") != "UNASSIGNED OC STATION"
+        else "UNASSIGNED OC STATION"
     )
     append_user_audit_event(
         new_desk,
         "CHARGE_OFFICE_PROVISIONED",
         current_user.fnum,
-        f"Dedicated Charge Office desk account {desk_fnum} created for {station} ({region}).",
+        f"Dedicated Charge Office desk account {desk_fnum} created for {station} ({region}). Imprinted OC: {oc_summary}.",
     )
 
     db.add(new_desk)
@@ -1494,7 +1631,7 @@ def create_charge_office_desk_account(
         action_type="CREATE",
         module="USER_ACCOUNTS",
         target_id=desk_fnum,
-        changes_summary=f"Provisioned dedicated Charge Office desk account {desk_fnum} for {station} ({region}).",
+        changes_summary=f"Provisioned dedicated Charge Office desk account {desk_fnum} for {station} ({region}) | Imprinted OC: {oc_summary}.",
     )
 
     return {
@@ -1502,5 +1639,6 @@ def create_charge_office_desk_account(
         "fnum": desk_fnum,
         "station": station,
         "region": region,
-        "message": f"Dedicated Charge Office account '{desk_fnum}' created and active.",
+        "oc_station": imprinted_oc,
+        "message": f"Dedicated Charge Office account '{desk_fnum}' created and active (OC: {oc_summary}).",
     }
