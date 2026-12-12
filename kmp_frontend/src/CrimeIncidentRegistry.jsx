@@ -1091,7 +1091,7 @@ const StatementsDirectoryModal = ({ filterRegion, filterStation, onClose }) => {
                                     </button>
                                 </div>
 
-                                {/* Mirror of Official Statement Sheet Layout */}
+                                                                {/* Mirror of Official Statement Sheet Layout */}
                                 <div className="border border-slate-300 dark:border-slate-700 rounded-xl p-5 grid grid-cols-12 gap-4 bg-slate-50/40 dark:bg-slate-950/40">
                                     <div className="col-span-4 sm:col-span-3 border-r border-slate-300 dark:border-slate-700 pr-3 space-y-3 text-[11px]">
                                         <div>
@@ -1116,10 +1116,10 @@ const StatementsDirectoryModal = ({ filterRegion, filterStation, onClose }) => {
                                         <h4 className="text-center font-black text-sm uppercase underline underline-offset-4 text-slate-900 dark:text-slate-100">
                                             STATEMENT OF {activeStmt.statement_category}
                                         </h4>
-                                        <div className="font-bold text-xs uppercase text-slate-900 dark:text-slate-100 leading-snug">
+                                        <div className="font-bold text-xs uppercase text-slate-900 dark:text-slate-100 leading-snug text-justify">
                                             {activeStmt.person_name}
                                         </div>
-                                        <div className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed font-medium">
+                                        <div className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed font-medium text-justify">
                                             {activeStmt.content}
                                         </div>
                                         <div className="pt-4 border-t border-slate-200 dark:border-slate-800 text-[9px] text-slate-400 font-bold uppercase flex justify-between">
@@ -1136,6 +1136,7 @@ const StatementsDirectoryModal = ({ filterRegion, filterStation, onClose }) => {
         </div>
     );
 };
+
 
 export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setReports, setSidebarOpen, isReadOnlyObserver }) {
   const [serverReports, setServerReports] = useState([]);
@@ -2232,7 +2233,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                 </div>
                 <div>
                   <div className="text-[9px] font-extrabold text-slate-400 uppercase tracking-widest border-b border-slate-100 dark:border-slate-700 pb-1.5 mb-2">Official Incident Narrative</div>
-                  <div className="text-xs text-slate-800 dark:text-slate-200 leading-normal ql-editor whitespace-normal break-words overflow-wrap-anywhere w-full max-w-full p-0 min-h-[100px]" dangerouslySetInnerHTML={{ __html: selectedCase.narrative }} />
+                  <div className="text-xs text-slate-800 dark:text-slate-200 leading-normal ql-editor !whitespace-normal [word-break:normal] [overflow-wrap:break-word] text-justify w-full max-w-full p-0 min-h-[100px]" dangerouslySetInnerHTML={{ __html: String(selectedCase.narrative || '').replace(/&nbsp;|\u00A0/g, ' ') }} />
                 </div>
               </div>
 

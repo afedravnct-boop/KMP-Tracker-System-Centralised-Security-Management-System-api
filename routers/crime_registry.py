@@ -2135,6 +2135,7 @@ def export_statement_secure(
     trun.font.size = Pt(12)
 
     bio_p = right_cell.add_paragraph()
+    bio_p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
     bio_p.paragraph_format.left_indent = Inches(0.12)
     bio_p.paragraph_format.space_after = Pt(8)
     bio_run = bio_p.add_run(str(stmt.person_name or "").strip().upper())
@@ -2144,11 +2145,14 @@ def export_statement_secure(
     for para_text in (stmt.content or "").split("\n"):
         if para_text.strip():
             bp = right_cell.add_paragraph(para_text.strip())
+            bp.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             bp.paragraph_format.left_indent = Inches(0.12)
             bp.paragraph_format.space_after = Pt(6)
             bp.paragraph_format.line_spacing = 1.25
             for run in bp.runs:
                 run.font.size = Pt(10.5)
+
+
 
     sig_p = right_cell.add_paragraph()
     sig_p.paragraph_format.left_indent = Inches(0.12)
