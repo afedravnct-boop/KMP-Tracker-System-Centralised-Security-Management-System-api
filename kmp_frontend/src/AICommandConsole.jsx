@@ -101,6 +101,47 @@ const matchKnownError = (logText) => {
   return { matched: false };
 };
 
+const renderCleanAiMessage = (rawText) => {
+  if (!rawText) return null;
+
+  return String(rawText)
+    .split('\n')
+    .map((line, lineIdx) => {
+      const cleanLine = line.replace(/^\s*[\*\-]\s+/, '• ');
+      const tokens = cleanLine.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
+
+      return (
+        <div key={lineIdx} className={cleanLine.trim() === '' ? 'h-2' : 'leading-relaxed'}>
+          {tokens.map((tok, tokIdx) => {
+            if (tok.startsWith('**') && tok.endsWith('**')) {
+              return (
+                <strong key={tokIdx} className="font-bold text-white">
+                  {tok.slice(2, -2)}
+                </strong>
+              );
+            }
+            if (tok.startsWith('*') && tok.endsWith('*')) {
+              return (
+                <em key={tokIdx} className="italic text-slate-200">
+                  {tok.slice(1, -1)}
+                </em>
+              );
+            }
+            if (tok.startsWith('`') && tok.endsWith('`')) {
+              return (
+                <span key={tokIdx} className="font-mono text-amber-300 bg-slate-800/80 px-1 rounded">
+                  {tok.slice(1, -1)}
+                </span>
+              );
+            }
+            return <React.Fragment key={tokIdx}>{tok.replace(/\*/g, '')}</React.Fragment>;
+          })}
+        </div>
+      );
+    });
+};
+
+
 const AICommandConsole = ({ currentUser, onBack }) => {
   const officerFnum = currentUser?.fnum || 'N/A';
   const officerRank = currentUser?.rank || 'OFFICER';
@@ -486,7 +527,8 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
                   <div className="text-amber-400 font-bold mb-1 flex items-center gap-1.5">
                     <CheckCircle2 size={14}/> Audit Verification Output:
                   </div>
-                  {verificationResult}
+                  <div className="space-y-0.5">{renderCleanAiMessage(verificationResult)}</div>
+
                 </div>
               )}
 
@@ -575,7 +617,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
         </div>
       </div>
 
-      {/* Message Stream */}
+           {/* Message Stream */}
       <div className="flex-1 overflow-y-auto p-6 sm:px-12 space-y-6 bg-[#020617] custom-scrollbar">
         {messages.map((msg) => (
           <div key={msg.id} className={`flex items-start gap-3.5 ${msg.sender === 'user' ? 'flex-row-reverse' : 'flex-row'}`}>
@@ -594,7 +636,9 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
                     <img src={msg.image} alt="User Upload" className="w-full h-auto object-cover" />
                   </div>
                 )}
-                <div>{msg.text}</div>
+                <div className="space-y-0.5">
+                  {msg.sender === 'ai' ? renderCleanAiMessage(msg.text) : msg.text}
+                </div>
               </div>
 
               {msg.metadata && (
