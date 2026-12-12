@@ -1930,6 +1930,7 @@ const App = () => {
       Admin_Communication: checkClearance(currentUser, 'acc_comms', false),
       reports: checkClearance(currentUser, 'acc_crime', false),
       'lockup-matrix': checkClearance(currentUser, 'acc_lockup', false),
+      statistics: checkClearance(currentUser, 'acc_ops', true),
       exhibits: checkClearance(currentUser, 'acc_exhibits', false),
       charge_office_handover: canAccessChargeOfficeHandover(currentUser),
     };
@@ -1937,6 +1938,8 @@ const App = () => {
       setCurrentPage('home');
     }
   }, [currentUser, currentPage]);
+
+
 
   // 🟢 UNIVERSAL READ-ONLY GLOBAL OBSERVER LOCK (DOM + Event Level)
   useEffect(() => {
@@ -2200,6 +2203,9 @@ const App = () => {
       try {
         const isCO = isChargeOfficeAccount(currentUser);
         const [resUsers, resStats, resStories, resEst, resNom, resArc, resCommsPing, resDocs] = await Promise.all([
+          authFetch('/api/v1/users', { signal: controller.signal }).catch(() => null),
+          authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null),
+
           authFetch('/api/v1/users', { signal: controller.signal }).catch(() => null),
           isCO ? Promise.resolve(null) : authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null),
           isCO ? Promise.resolve(null) : authFetch('/api/v1/stories', { signal: controller.signal }).catch(() => null),

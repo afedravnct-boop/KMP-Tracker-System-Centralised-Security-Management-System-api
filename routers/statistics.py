@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, text
+from sqlalchemy.exc import IntegrityError
 
 from app import models
 from app.database import get_db, get_logs_db
@@ -175,9 +176,53 @@ def _normalize_station_key(name: Optional[str]) -> str:
     raw = re.sub(r"\s+", " ", str(name or "").strip().upper())
     if not raw:
         return ""
+    for suffix in (" CHARGE OFFICE", " POLICE STATION", " POL STN", " P/STN", " STATION"):
+        if raw.endswith(suffix):
+            raw = raw[:-len(suffix)].strip()
     if raw in ("KIRA", "KIRA DIV", "KIRA DIVISION"):
         return "KIRA DIV"
     return raw
+
+def _assert_no_station_duplicate(
+    db: Session,
+    ModelClass,
+    target_station: str,
+    record_date: str,
+    module_label: str,
+    extra_col_name: Optional[str] = None,
+    extra_val: Optional[str] = None,
+    exclude_record_id: Optional[int] = None,
+):
+    """
+    Blocks duplicate submissions for the same station + date (+ optional nature/report),
+    regardless of whether submitted by a Data Officer, Charge Office Desk, or any other officer.
+    """
+    if not ModelClass or not target_station or not record_date:
+        return
+
+    norm_target = _normalize_station_key(target_station)
+    q = db.query(ModelClass).filter(ModelClass.date == record_date)
+
+    if extra_col_name and extra_val is not None and hasattr(ModelClass, extra_col_name):
+        q = q.filter(
+            func.upper(func.trim(getattr(ModelClass, extra_col_name))) == str(extra_val).strip().upper()
+        )
+
+    for rec in q.all():
+        if exclude_record_id is not None:
+            rec_id = getattr(rec, "id", getattr(rec, "sn", None))
+            if rec_id == exclude_record_id:
+                continue
+        if _normalize_station_key(getattr(rec, "station", "")) == norm_target:
+            submitter = getattr(rec, "last_updated_by", None) or "another officer/desk"
+            extra_desc = f" ({extra_val})" if extra_val else ""
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Duplicate Blocked: {module_label}{extra_desc} for {norm_target} on {record_date} "
+                    f"was already submitted by {submitter}. Do not repeat this entry—use 'Update' if a correction is needed."
+                ),
+            )
 
 
 def _resolve_region_for_station(station_key: str, db_region: Optional[str]) -> str:
@@ -255,6 +300,7 @@ def can_mutate_target(user, target_station: str) -> bool:
             return True
 
     return is_station_eq(user_stn, stn_clean)
+
 
 
 def apply_scope_and_filters(query, ModelClass, current_user, region, station, start_date, end_date):
@@ -527,6 +573,14 @@ def _create_suspect_domain_record(
     if not can_mutate_target(current_user, target_station):
         raise HTTPException(status_code=403, detail="Jurisdiction Denied: Cannot submit statistics for this station.")
 
+    _assert_no_station_duplicate(
+        db=db,
+        ModelClass=ModelClass,
+        target_station=target_station,
+        record_date=payload.date,
+        module_label=module_name.replace("_", " ").title(),
+    )
+
     actor_sig = format_officer_sig(current_user)
     data = payload.model_dump()
     data["region"] = _resolve_region_for_station(target_station, target_region)
@@ -555,6 +609,12 @@ def _create_suspect_domain_record(
     except HTTPException:
         db.rollback()
         raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate Blocked: {module_name.replace('_', ' ').title()} for {target_station} on {payload.date} already exists.",
+        )
     except Exception as e:
         db.rollback()
         try:
@@ -940,6 +1000,17 @@ def create_agric_summary(
     if not can_mutate_target(current_user, target_station):
         raise HTTPException(status_code=403, detail="Jurisdiction Denied: Cannot submit produce entries for this station.")
 
+    clean_report = (payload.agric_crime_report or "").strip().upper()
+    _assert_no_station_duplicate(
+        db=db,
+        ModelClass=AgricSummaryModel,
+        target_station=target_station,
+        record_date=payload.date,
+        module_label="Agricultural Produce Summary",
+        extra_col_name="agric_crime_report",
+        extra_val=clean_report,
+    )
+
     actor_sig = format_officer_sig(current_user)
     data = payload.model_dump()
     data["region"] = _resolve_region_for_station(target_station, target_region)
@@ -965,6 +1036,12 @@ def create_agric_summary(
     except HTTPException:
         db.rollback()
         raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate Blocked: Agricultural summary ({clean_report}) for {target_station} on {payload.date} already exists.",
+        )
     except Exception as e:
         db.rollback()
         try:
@@ -974,7 +1051,6 @@ def create_agric_summary(
         print(f"❌ [AGRICULTURAL_STATISTICS] Create error: {repr(e)}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Failed to save agricultural summary: {str(e)}")
-
 
 # ====================================================================
 # 4. TRAFFIC & ACCIDENTS STATISTICS (/api/v1/accidents)
@@ -1010,6 +1086,17 @@ def create_accident_stats(
     if not can_mutate_target(current_user, target_station):
         raise HTTPException(status_code=403, detail="Jurisdiction Denied: Cannot submit accident statistics for this station.")
 
+    clean_nature = (payload.nature_of_accident or "UNSPECIFIED").strip().upper()
+    _assert_no_station_duplicate(
+        db=db,
+        ModelClass=AccidentModel,
+        target_station=target_station,
+        record_date=payload.date,
+        module_label="Traffic Accident Statistics",
+        extra_col_name="nature_of_accident",
+        extra_val=clean_nature,
+    )
+
     actor_sig = format_officer_sig(current_user)
     data = payload.model_dump()
     data["region"] = _resolve_region_for_station(target_station, target_region)
@@ -1038,6 +1125,12 @@ def create_accident_stats(
     except HTTPException:
         db.rollback()
         raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate Blocked: Accident statistics ({clean_nature}) for {target_station} on {payload.date} already exists.",
+        )
     except Exception as e:
         db.rollback()
         try:
@@ -1159,6 +1252,17 @@ def create_fire_stats(
     if not can_mutate_target(current_user, target_station):
         raise HTTPException(status_code=403, detail="Jurisdiction Denied: Cannot submit fire statistics for this station.")
 
+    clean_fire = (payload.nature_of_fire or "UNSPECIFIED").strip().upper()
+    _assert_no_station_duplicate(
+        db=db,
+        ModelClass=FireModel,
+        target_station=target_station,
+        record_date=payload.date,
+        module_label="Fire & Rescue Statistics",
+        extra_col_name="nature_of_fire",
+        extra_val=clean_fire,
+    )
+
     actor_sig = format_officer_sig(current_user)
     data = payload.model_dump()
     data["region"] = _resolve_region_for_station(target_station, target_region)
@@ -1187,6 +1291,12 @@ def create_fire_stats(
     except HTTPException:
         db.rollback()
         raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate Blocked: Fire statistics ({clean_fire}) for {target_station} on {payload.date} already exists.",
+        )
     except Exception as e:
         db.rollback()
         try:
@@ -1196,6 +1306,7 @@ def create_fire_stats(
         print(f"❌ [FIRE_STATISTICS] Create error: {repr(e)}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Failed to save fire statistics: {str(e)}")
+
 
 
 @router.put("/fires/{record_id}")

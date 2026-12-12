@@ -88,8 +88,31 @@ def _parse_permissions(user) -> dict:
 
 def _normalize_station_name(name: str) -> str:
     s = str(name or "").strip().upper()
-    s = s.replace(" HEADQUARTERS", "").replace(" HQ", "").replace(" DIVISION", "").replace(" DIV", "").strip()
-    return s
+    for suffix in (
+        " CHARGE OFFICE",
+        " POLICE STATION",
+        " POL STN",
+        " P/STN",
+        " STATION",
+        " HEADQUARTERS",
+        " HQ",
+        " DIVISION",
+        " DIV",
+    ):
+        s = s.replace(suffix, "")
+    return " ".join(s.split()).strip()
+
+def _is_charge_office_account(user) -> bool:
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    return (
+        role in ("CHARGE_OFFICE", "STATION_CHARGE_OFFICE", "CO_DESK")
+        or "CHARGE OFFICE" in pos
+        or fnum.startswith("CO-")
+        or fnum.startswith("CO_")
+    )
+
 
 def _extract_alert_stations(target_fnum_raw) -> List[str]:
     if not target_fnum_raw:
@@ -197,6 +220,7 @@ def check_global_view(user):
 def can_user_view_compliance_alert(user, target_region: Optional[str], target_fnum: Optional[str]) -> bool:
     role = str(getattr(user, "role", "") or "").strip().upper()
     pos = str(getattr(user, "position", "") or "").strip().upper()
+    user_fnum = str(getattr(user, "fnum", "") or "").strip().upper()
     user_reg = str(getattr(user, "region", "") or "").strip().upper()
     user_stn = str(getattr(user, "station", "") or "").strip().upper()
     perms = _parse_permissions(user)
@@ -205,6 +229,31 @@ def can_user_view_compliance_alert(user, target_region: Optional[str], target_fn
         return True
 
     if _is_clearance_revoked(user, "ANY"):
+        return False
+
+    alert_region = str(target_region or "").strip().upper()
+    alert_stations = _extract_alert_stations(target_fnum)
+    raw_targets = {
+        t.strip().upper()
+        for t in str(target_fnum or "").replace("[", "").replace("]", "").replace('"', "").split(",")
+        if t.strip()
+    }
+
+    # 0. Charge Office terminals strictly receive compliance alerts for their own station
+    if _is_charge_office_account(user):
+        if _is_clearance_revoked(user, "STATION"):
+            return False
+        if user_fnum and user_fnum in raw_targets:
+            return True
+        co_inferred_stn = user_fnum.split("-", 1)[1].strip() if "-" in user_fnum else ""
+        station_candidates = [s for s in (user_stn, co_inferred_stn) if s]
+        for st in alert_stations:
+            if any(_station_matches_jurisdiction(st, cand, user_reg) for cand in station_candidates):
+                return True
+        # Also match if target_fnum listed the station name directly without "STATION:" prefix
+        norm_user_stns = {_normalize_station_name(c) for c in station_candidates if c}
+        if any(_normalize_station_name(t) in norm_user_stns for t in raw_targets):
+            return True
         return False
 
     # 1. KMP-wide command / prefix-or-suffix KMP / global clearance sees all KMP defaulters
@@ -225,9 +274,6 @@ def can_user_view_compliance_alert(user, target_region: Optional[str], target_fn
     )
     if is_kmp_command:
         return not _is_clearance_revoked(user, "KMP_WIDE")
-
-    alert_region = str(target_region or "").strip().upper()
-    alert_stations = _extract_alert_stations(target_fnum)
 
     # 2. Regional user sees all stations/divisions in their region
     is_regional_user = (
@@ -252,10 +298,13 @@ def can_user_view_compliance_alert(user, target_region: Optional[str], target_fn
     # 3. Station / Division user sees own station/division and smaller stations under it
     if _is_clearance_revoked(user, "STATION"):
         return False
+    if user_fnum and user_fnum in raw_targets:
+        return True
     if any(_station_matches_jurisdiction(st, user_stn, user_reg) for st in alert_stations):
         return True
 
     return False
+
 
 def is_regional_admin_or_above(user):
     role = str(user.role or "").strip().upper()

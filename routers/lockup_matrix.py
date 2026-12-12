@@ -81,16 +81,38 @@ def get_model_safe(*names):
             return getattr(models, name)
     return None
 
+def normalize_station_key(station_name: Optional[str]) -> str:
+    raw = " ".join(str(station_name or "").strip().upper().split())
+    if not raw:
+        return ""
+    if raw in ("HEADQUARTERS GENERAL TOTAL", "KMP HEADQUARTERS", "POLICE HEADQUARTERS"):
+        return raw
+    for suffix in (" CHARGE OFFICE", " POLICE STATION", " POL STN", " P/STN", " STATION"):
+        if raw.endswith(suffix):
+            raw = raw[:-len(suffix)].strip()
+    if raw in ("KIRA", "KIRA DIV", "KIRA DIVISION"):
+        return "KIRA DIV"
+    return raw
+
+
+def _infer_station_from_co_fnum(fnum: Optional[str]) -> str:
+    clean = str(fnum or "").strip().upper()
+    if clean.startswith("CO-") or clean.startswith("CO_"):
+        return normalize_station_key(clean[3:].replace("_", " "))
+    return ""
+
+
 def is_station_equivalent(stat_a: str, stat_b: str) -> bool:
-    a = (stat_a or "").strip().upper()
-    b = (stat_b or "").strip().upper()
+    a = normalize_station_key(stat_a)
+    b = normalize_station_key(stat_b)
     if not a or not b:
         return False
     if a == b:
         return True
-    clean_a = a.replace(" HEADQUARTERS", "").replace(" HQ", "")
-    clean_b = b.replace(" HEADQUARTERS", "").replace(" HQ", "")
+    clean_a = a.replace(" HEADQUARTERS", "").replace(" HQ", "").strip()
+    clean_b = b.replace(" HEADQUARTERS", "").replace(" HQ", "").strip()
     return clean_a == clean_b and len(clean_a) > 0
+
 
 fn = lambda v: v.isoformat() if hasattr(v, 'isoformat') else v
 def serialize_model_row(row):
@@ -244,26 +266,45 @@ def run_core_compliance_sweep(db: Session):
             LockupModel.date.in_([today_str, today_dmy])
         ).all()
 
-        submitted_stations = {log[0].strip().upper() for log in submitted_logs if log and log[0]}
+        submitted_stations = {
+            normalize_station_key(log[0])
+            for log in submitted_logs
+            if log and log[0]
+        }
 
         # Pre-load stations already flagged today to avoid redundant queries/inserts
         already_flagged = {
-            row[0].strip().upper()
+            normalize_station_key(row[0])
             for row in db.query(TrackerModel.station)
             .filter(TrackerModel.date == today_str)
             .all()
             if row and row[0]
         }
 
+        # Pre-load all approved non-revoked users (including Charge Office desks, Data Officers, OCs)
+        approved_users = db.query(
+            models.Users.fnum,
+            models.Users.station,
+            models.Users.email,
+            models.Users.role,
+        ).filter(
+            models.Users.is_approved == True,
+            or_(models.Users.role.is_(None), func.upper(models.Users.role) != "REVOKED"),
+        ).all()
+
         defaulting_stations = []
+        seen_expected = set()
         for region, stations in REGIONAL_HIERARCHY.items():
             if region in ["KMP HEADQUARTERS", "POLICE HEADQUARTERS"]:
                 continue
 
             for stn in stations:
-                stn_upper = stn.strip().upper()
-                if stn_upper not in submitted_stations:
-                    defaulting_stations.append({"region": region, "station": stn_upper})
+                stn_norm = normalize_station_key(stn)
+                if not stn_norm or stn_norm in seen_expected:
+                    continue
+                seen_expected.add(stn_norm)
+                if stn_norm not in submitted_stations:
+                    defaulting_stations.append({"region": region, "station": stn_norm})
 
         if not defaulting_stations:
             return {"status": "success", "message": "100% System Compliance. No alerts dispatched.", "count": 0}
@@ -294,12 +335,27 @@ def run_core_compliance_sweep(db: Session):
             already_flagged.add(stn_name)
             newly_flagged_count += 1
 
-            target_fnum_val = json.dumps([f"STATION:{stn_name}"])
+            # Collect Charge Office terminal + Data Officers + all authorized users for this station
+            station_fnums = []
+            defaulter_emails = []
+            for u_fnum, u_stn, u_email, _u_role in approved_users:
+                u_stn_norm = normalize_station_key(u_stn)
+                co_stn_norm = _infer_station_from_co_fnum(u_fnum)
+                if is_station_equivalent(u_stn_norm, stn_name) or (co_stn_norm and is_station_equivalent(co_stn_norm, stn_name)):
+                    if u_fnum:
+                        station_fnums.append(str(u_fnum).strip().upper())
+                    if u_email and "@" in str(u_email):
+                        defaulter_emails.append(str(u_email).strip())
+
+            # Target both the station tag AND explicit station/Charge Office FNUMs
+            targets_list = [f"STATION:{stn_name}"] + sorted(set(station_fnums))
+            target_fnum_val = json.dumps(targets_list)
+
             alert_html = (
                 f"<p><strong>COMMAND COMPLIANCE ALERT:</strong> Your station <strong>({stn_name})</strong> "
                 f"has failed to submit the Daily Suspect Lock-up Matrix by the 1100Hrs deadline for {today_str}. "
                 f"You have been officially recorded in the Headquarters Defaulters Ledger.</p>"
-                f"<p>Please submit your census immediately to clear the active violation.</p>"
+                f"<p>Please submit your census immediately (via either the Charge Office Desk or Station Data Officer) to clear the active violation.</p>"
             )
 
             alert = AdminCommsModel(
@@ -316,19 +372,12 @@ def run_core_compliance_sweep(db: Session):
             )
             db.add(alert)
 
-            defaulter_emails = [
-                u[0]
-                for u in db.query(models.Users.email).filter(
-                    models.Users.is_approved == True,
-                    models.Users.email.isnot(None),
-                    func.upper(models.Users.station) == stn_name,
-                ).all()
-                if u[0] and "@" in u[0]
-            ]
-            if defaulter_emails:
-                pending_emails.append((defaulter_emails, stn_name, alert_html))
+            unique_emails = sorted(set(defaulter_emails))
+            if unique_emails:
+                pending_emails.append((unique_emails, stn_name, alert_html))
 
         db.commit()
+
 
         # Dispatch emails only after DB commit succeeds
         for emails, stn, msg in pending_emails:
@@ -440,9 +489,12 @@ def create_lockup_entry(
     current_user: models.Users = Depends(get_current_user)
 ):
     try:
-        station_val = data.get('station', '').strip().upper()
-        date_val = data.get('date', date.today().isoformat())
-        req_region = data.get('region', current_user.region).strip().upper()
+        raw_station = data.get('station') or current_user.station or ''
+        station_val = normalize_station_key(raw_station)
+        raw_date = str(data.get('date') or date.today().isoformat()).strip()
+        date_val = raw_date.split("T")[0].split(" ")[0]
+        req_region = (data.get('region') or current_user.region or '').strip().upper()
+
         user_reg = str(current_user.region or "").strip().upper()
         user_role = str(current_user.role or "").strip().upper()
         user_pos = str(current_user.position or "").strip().upper()
@@ -505,13 +557,20 @@ def create_lockup_entry(
                 pass # Ignore date parsing failure here; the database will catch invalid formats below
         # ==========================================================
 
-        existing = db.query(models.LockupMatrix).filter(
-            func.upper(models.LockupMatrix.station) == station_val,
+        # Watertight cross-user duplicate check (catches Charge Office vs. Data Officer variants)
+        same_day_rows = db.query(models.LockupMatrix).filter(
             func.date(models.LockupMatrix.date) == date_val
-        ).first()
-
-        if existing:
-            raise HTTPException(status_code=400, detail=f"Census for {station_val} on {date_val} already exists. Please update the existing entry.")
+        ).all()
+        for rec in same_day_rows:
+            if is_station_equivalent(getattr(rec, "station", ""), station_val):
+                submitter = getattr(rec, "last_updated_by", None) or "another station officer/desk"
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Duplicate Blocked: Daily Lock-up Census for {station_val} on {date_val} "
+                        f"was already submitted by {submitter}. Do not repeat—edit the existing entry if a correction is needed."
+                    ),
+                )
 
         new_entry = models.LockupMatrix(
             sd_ref=data.get('sd_ref', f"POP-{station_val[:3]}-{int(datetime.now().timestamp())}"),
@@ -547,10 +606,17 @@ def create_lockup_entry(
     except HTTPException as he:
         db.rollback()
         raise he
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate Blocked: Daily Lock-up Census for {station_val} on {date_val} already exists.",
+        )
     except Exception as e:
         db.rollback()
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to log cell population: {str(e)}")
+
 
 @router.get("/lockup-matrix/master-history")
 def get_master_lockup_history(
@@ -910,6 +976,31 @@ def create_suspect_register_entry(
             data["region"] = current_user.region
             data["station"] = current_user.station
 
+        norm_stn = normalize_station_key(data.get("station") or current_user.station)
+        data["station"] = norm_stn
+        clean_name = " ".join(str(data.get("name") or "").strip().upper().split())
+        clean_ref = " ".join(str(data.get("reference") or "").strip().upper().split())
+        clean_date_in = str(data.get("date_in") or "").strip().split("T")[0]
+
+        if clean_name:
+            dup_q = db.query(SuspectRegModel).filter(
+                func.upper(func.trim(SuspectRegModel.name)) == clean_name
+            )
+            for rec in dup_q.all():
+                if not is_station_equivalent(getattr(rec, "station", ""), norm_stn):
+                    continue
+                rec_ref = " ".join(str(getattr(rec, "reference", "") or "").strip().upper().split())
+                rec_date = str(getattr(rec, "date_in", "") or "").strip().split("T")[0]
+                if (clean_ref and rec_ref == clean_ref) or (clean_date_in and rec_date == clean_date_in):
+                    entered_by = getattr(rec, "entered_by", None) or "another station officer/desk"
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"Duplicate Blocked: Suspect '{clean_name}' (Ref: {clean_ref or 'N/A'}) at {norm_stn} "
+                            f"was already registered by {entered_by}."
+                        ),
+                    )
+
         data["entered_by"] = get_officer_signature(current_user)
         data["created_at"] = datetime.now().isoformat()
 
@@ -930,10 +1021,20 @@ def create_suspect_register_entry(
             changes_summary=f"Registered detailed suspect {data.get('name')} for station {data.get('station')}."
         )
         return serialize_model_row(new_record)
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Duplicate Blocked: This suspect record already exists for your station.",
+        )
     except Exception as e:
         db.rollback()
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.put("/suspect-register/{record_id}")
 def update_suspect_register_entry(
