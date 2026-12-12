@@ -1954,6 +1954,73 @@ def upgrade_case_reference(
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to upgrade reference: {str(e)}")
 
+@router.get("/reports/statements")
+def list_all_statements(
+    search: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    region: Optional[str] = Query(default=None),
+    station: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, le=500),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    CrimeModel = get_model_safe("Crime_Reports", "CrimeReports", "crime_reports", "Reports", "reports")
+    StatementModel = get_model_safe("Case_Statements", "CaseStatements")
+    if not StatementModel or not CrimeModel:
+        return []
+
+    # Scope through parent Crime_Reports so OPSEC jurisdiction rules remain intact
+    report_query = apply_opsec_scope(current_user, db.query(CrimeModel.id, CrimeModel.station, CrimeModel.region, CrimeModel.offence), CrimeModel)
+
+    if region and region.upper() not in ["ALL REGIONS", "ALL"] and hasattr(CrimeModel, "region"):
+        report_query = report_query.filter(func.upper(CrimeModel.region) == region.upper())
+
+    if station and station.upper() not in ["ALL STATIONS", "ALL"] and hasattr(CrimeModel, "station"):
+        clean_stn = station.upper().replace(" HEADQUARTERS", "").replace(" HQ", "")
+        report_query = report_query.filter(
+            or_(
+                func.upper(CrimeModel.station) == station.upper(),
+                func.upper(CrimeModel.station) == clean_stn,
+                func.upper(CrimeModel.station) == f"{clean_stn} HEADQUARTERS",
+            )
+        )
+
+    scoped_reports = {r.id: r for r in report_query.all()}
+    if not scoped_reports:
+        return []
+
+    stmt_query = db.query(StatementModel).filter(StatementModel.report_id.in_(list(scoped_reports.keys())))
+
+    if category and category.upper() not in ["ALL", ""]:
+        stmt_query = stmt_query.filter(func.upper(StatementModel.statement_category) == category.strip().upper())
+    else:
+        stmt_query = stmt_query.filter(func.upper(StatementModel.statement_category) != "REFERENCE_UPGRADE")
+
+    if search:
+        term = f"%{search.strip()}%"
+        stmt_query = stmt_query.filter(
+            or_(
+                StatementModel.person_name.ilike(term),
+                StatementModel.sd_ref.ilike(term),
+                StatementModel.place_recorded.ilike(term),
+                StatementModel.content.ilike(term),
+            )
+        )
+
+    order_col = getattr(StatementModel, "created_at", getattr(StatementModel, "id", None))
+    if order_col is not None:
+        stmt_query = stmt_query.order_by(order_col.desc())
+
+    results = []
+    for s in stmt_query.limit(limit).all():
+        d = clean_model_dict(s)
+        parent = scoped_reports.get(s.report_id)
+        d["station"] = getattr(parent, "station", d.get("place_recorded", ""))
+        d["region"] = getattr(parent, "region", "")
+        d["offence"] = getattr(parent, "offence", "")
+        results.append(d)
+
+    return results
 
 # ====================================================================
 # 8. AES-256 SECURE STATEMENT EXPORT
@@ -1966,7 +2033,7 @@ def export_statement_secure(
     current_user: models.Users = Depends(get_current_user)
 ):
     import docx
-    from docx.shared import Inches, Pt
+    from docx.shared import Inches, Pt, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement, parse_xml
     from docx.oxml.ns import qn, nsdecls
@@ -1987,99 +2054,109 @@ def export_statement_secure(
 
     doc = docx.Document()
     section = doc.sections[0]
-    section.top_margin = Inches(0.75)
-    section.bottom_margin = Inches(0.75)
-    section.left_margin = Inches(0.6)
-    section.right_margin = Inches(0.6)
+    section.top_margin = Inches(0.65)
+    section.bottom_margin = Inches(0.6)
+    section.left_margin = Inches(0.55)
+    section.right_margin = Inches(0.55)
 
-    # Enable continuation-page header (Page 2+ displays SD REF / CRB NO automatically)
+    # Continuation-page header (Page 2+ displays SD REF / CRB NO automatically)
     section.different_first_page_header_footer = True
-    ref_label = stmt.sd_ref if any(k in (stmt.sd_ref or "").upper() for k in ["SD", "CRB"]) else f"SD REF: {stmt.sd_ref}"
+    ref_label = stmt.sd_ref if any(k in (stmt.sd_ref or "").upper() for k in ["SD", "CRB", "CRR", "DEF", "GEF", "TAR", "CID"]) else f"SD REF: {stmt.sd_ref}"
 
     cont_header = section.header
     hp = cont_header.paragraphs[0]
     hp.alignment = WD_ALIGN_PARAGRAPH.LEFT
     hrun = hp.add_run(ref_label.upper())
     hrun.bold = True
-    hrun.font.size = Pt(10)
+    hrun.font.size = Pt(9.5)
 
-    # Page numbers in continuation footer
-    cont_footer = section.footer
-    fp = cont_footer.paragraphs[0]
-    fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    fldSimple = OxmlElement('w:fldSimple')
-    fldSimple.set(qn('w:instr'), 'PAGE')
-    fp._p.append(fldSimple)
+    # Minified OPSEC footer on Page 1 & continuation pages
+    muted_gray = RGBColor(107, 114, 128)
+    for footer_obj, include_page_num in [(section.first_page_footer, False), (section.footer, True)]:
+        fp = footer_obj.paragraphs[0]
+        fp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        frun = fp.add_run(
+            f"KMP-CSDMS | {ref_label.upper()} | Exported by: {get_officer_signature(current_user)} | {timestamp_str}"
+        )
+        frun.font.size = Pt(7.5)
+        frun.font.color.rgb = muted_gray
+        if include_page_num:
+            fp.add_run("   |   Page ").font.size = Pt(7.5)
+            fldSimple = OxmlElement('w:fldSimple')
+            fldSimple.set(qn('w:instr'), 'PAGE')
+            fp._p.append(fldSimple)
 
-    # Forensic OPSEC Stamp (Top of Page 1)
-    stamp = doc.add_paragraph()
-    stamp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    srun = stamp.add_run(f"RESTRICTED LAW ENFORCEMENT RECORD — STAMPED: {get_officer_signature(current_user)} | {timestamp_str}")
-    srun.font.size = Pt(8)
-    srun.bold = True
-
-    # Centered Underlined Title: STATEMENT OF COMPLAINANT / WITNESS / SUSPECT
-    title_p = doc.add_paragraph()
-    title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    trun = title_p.add_run(f"STATEMENT OF {stmt.statement_category}")
-    trun.bold = True
-    trun.underline = True
-    trun.font.size = Pt(12)
-
-    # 2-Column Borderless Table (Left Margin Metadata | Right Statement Body)
+    # 2-Column Layout matching Statement Recording UI (Left Margin Metadata | Right Statement Sheet)
     table = doc.add_table(rows=1, cols=2)
     table.autofit = False
 
-    # Remove table borders
+    # Fixed XML border definition (properly quoted w:val="none")
     tblPr = table._tbl.tblPr
     borders = parse_xml(
         f'<w:tblBorders {nsdecls("w")}>'
-        '<w:top w:val="none"/><w:left w:val="none"/><w:bottom w:none"/>'
-        '<w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="single" w:sz="4" w:color="CCCCCC"/>'
+        '<w:top w:val="none"/><w:left w:val="none"/><w:bottom w:val="none"/>'
+        '<w:right w:val="none"/><w:insideH w:val="none"/><w:insideV w:val="single" w:sz="6" w:color="9CA3AF"/>'
         '</w:tblBorders>'
     )
     tblPr.append(borders)
 
     left_cell = table.cell(0, 0)
     right_cell = table.cell(0, 1)
-    left_cell.width = Inches(1.8)
-    right_cell.width = Inches(5.5)
+    left_cell.width = Inches(1.75)
+    right_cell.width = Inches(5.65)
 
-    # Left Margin: DATE, TIME, PLACE, SD REF
-    for label, val in [
-        ("DATE:", stmt.date_recorded),
-        ("TIME:", stmt.time_recorded),
-        ("PLACE:", stmt.place_recorded),
-        ("REF:", ref_label)
-    ]:
-        p = left_cell.add_paragraph()
-        p.paragraph_format.space_after = Pt(10)
+    # Left Margin: ONLY Date, Time, Place, Ref (no Statement Category, no Notifier/Dispatch text)
+    meta_items = [
+        ("DATE", stmt.date_recorded),
+        ("TIME", stmt.time_recorded),
+        ("PLACE", stmt.place_recorded),
+        ("REF", ref_label),
+    ]
+    for idx, (label, val) in enumerate(meta_items):
+        p = left_cell.paragraphs[0] if idx == 0 else left_cell.add_paragraph()
+        p.paragraph_format.space_before = Pt(2 if idx == 0 else 4)
+        p.paragraph_format.space_after = Pt(8)
         r_lbl = p.add_run(f"{label}\n")
         r_lbl.bold = True
-        r_lbl.font.size = Pt(9.5)
+        r_lbl.font.size = Pt(8.5)
+        r_lbl.font.color.rgb = RGBColor(75, 85, 99)
         r_val = p.add_run(str(val or "N/A").upper())
+        r_val.bold = (label == "REF")
         r_val.font.size = Pt(9.5)
 
-    # Right Column: Opening Bio + Narrative + Recorded By
-    bio_p = right_cell.paragraphs[0]
+    # Right Column: Centered Underlined Heading -> Person Particulars -> Narrative -> Recorded By
+    title_p = right_cell.paragraphs[0]
+    title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    title_p.paragraph_format.left_indent = Inches(0.12)
+    title_p.paragraph_format.space_after = Pt(12)
+    trun = title_p.add_run(f"STATEMENT OF {str(stmt.statement_category or 'COMPLAINANT').strip().upper()}")
+    trun.bold = True
+    trun.underline = True
+    trun.font.size = Pt(12)
+
+    bio_p = right_cell.add_paragraph()
+    bio_p.paragraph_format.left_indent = Inches(0.12)
     bio_p.paragraph_format.space_after = Pt(8)
-    bio_run = bio_p.add_run(f"{stmt.person_name} STATES THAT;")
+    bio_run = bio_p.add_run(str(stmt.person_name or "").strip().upper())
     bio_run.bold = True
     bio_run.font.size = Pt(10.5)
 
     for para_text in (stmt.content or "").split("\n"):
         if para_text.strip():
             bp = right_cell.add_paragraph(para_text.strip())
+            bp.paragraph_format.left_indent = Inches(0.12)
             bp.paragraph_format.space_after = Pt(6)
             bp.paragraph_format.line_spacing = 1.25
             for run in bp.runs:
                 run.font.size = Pt(10.5)
 
     sig_p = right_cell.add_paragraph()
-    sig_p.paragraph_format.space_before = Pt(14)
+    sig_p.paragraph_format.left_indent = Inches(0.12)
+    sig_p.paragraph_format.space_before = Pt(16)
     sig_run = sig_p.add_run(f"RECORDED BY: {stmt.recorded_by}")
     sig_run.bold = True
-    sig_run.font.size = Pt(9.5)
+    sig_run.font.size = Pt(8.5)
+    sig_run.font.color.rgb = muted_gray
 
     docx_buffer = io.BytesIO()
     doc.save(docx_buffer)

@@ -350,47 +350,60 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
         }
     };
 
-    const generatePDF = () => {
+        const generatePDF = () => {
         const doc = new jsPDF();
         doc.setFont("helvetica");
 
-        const leftMargin = 15;
-        const contentLeft = 48;
-        const rightMargin = 195;
+        const leftMargin = 14;
+        const dividerX = 52;
+        const contentLeft = 57;
+        const rightMargin = 196;
         const maxLineWidth = rightMargin - contentLeft;
-        const pageBottomLimit = 274;
-        let currentY = 20;
+        const rightCenterX = contentLeft + (maxLineWidth / 2);
+        const pageBottomLimit = 272;
 
-        doc.setFontSize(14);
-        doc.setFont("helvetica", "bold");
-        doc.text(dynamicTitle, 105, currentY, { align: "center" });
-
-        currentY += 14;
-        doc.setFontSize(9.5);
-        doc.setFont("helvetica", "bold");
-        doc.text("DATE:", leftMargin, currentY);
-        doc.setFont("helvetica", "normal");
-        doc.text(meta.date, leftMargin, currentY + 5);
-
-        doc.setFont("helvetica", "bold");
-        doc.text("TIME:", leftMargin, currentY + 14);
-        doc.setFont("helvetica", "normal");
-        doc.text(meta.time, leftMargin, currentY + 19);
-
-        doc.setFont("helvetica", "bold");
-        doc.text("PLACE:", leftMargin, currentY + 28);
-        doc.setFont("helvetica", "normal");
-        doc.text(doc.splitTextToSize(meta.place, 28), leftMargin, currentY + 33);
-
-        doc.setFont("helvetica", "bold");
-        doc.text("REF:", leftMargin, currentY + 50);
-        doc.setFont("helvetica", "normal");
-        doc.text(doc.splitTextToSize(formattedRefHeader, 28), leftMargin, currentY + 55);
-
+        // Vertical margin divider on Page 1
         doc.setDrawColor(180);
-        doc.line(contentLeft - 4, 30, contentLeft - 4, 276);
+        doc.line(dividerX, 16, dividerX, 276);
 
-        const profileHeader = `${personName.trim().toUpperCase()} STATES THAT;`;
+        // Left Margin: ONLY Date, Time, Place, Ref (starting at top, no Category or Dispatch text)
+        let leftY = 22;
+        const leftMeta = [
+            { label: "DATE", val: meta.date },
+            { label: "TIME", val: meta.time },
+            { label: "PLACE", val: meta.place },
+            { label: "REF", val: formattedRefHeader }
+        ];
+        leftMeta.forEach(({ label, val }) => {
+            doc.setFontSize(8);
+            doc.setFont("helvetica", "bold");
+            doc.setTextColor(90, 98, 110);
+            doc.text(label, leftMargin, leftY);
+            leftY += 4.5;
+
+            doc.setFontSize(9);
+            doc.setFont("helvetica", label === "REF" ? "bold" : "normal");
+            doc.setTextColor(20, 20, 20);
+            const wrappedMeta = doc.splitTextToSize(String(val || "N/A").toUpperCase(), dividerX - leftMargin - 4);
+            doc.text(wrappedMeta, leftMargin, leftY);
+            leftY += (wrappedMeta.length * 4.5) + 5;
+        });
+
+        // Right Column: Centered Underlined Heading -> Particulars -> Narrative
+        let currentY = 22;
+        doc.setTextColor(20, 20, 20);
+        doc.setFontSize(12);
+        doc.setFont("helvetica", "bold");
+        doc.text(dynamicTitle, rightCenterX, currentY, { align: "center" });
+        const titleWidth = doc.getTextWidth(dynamicTitle);
+        doc.setDrawColor(20);
+        doc.setLineWidth(0.4);
+        doc.line(rightCenterX - (titleWidth / 2), currentY + 1.5, rightCenterX + (titleWidth / 2), currentY + 1.5);
+        doc.setLineWidth(0.2);
+
+        currentY += 10;
+
+        const profileHeader = personName.trim().toUpperCase();
         doc.setFontSize(10);
         doc.setFont("helvetica", "bold");
         const headerLines = doc.splitTextToSize(profileHeader, maxLineWidth);
@@ -410,10 +423,11 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
                 doc.addPage();
                 pageNum += 1;
                 doc.setDrawColor(180);
-                doc.line(contentLeft - 4, 22, contentLeft - 4, 276);
+                doc.line(dividerX, 22, dividerX, 276);
 
                 doc.setFontSize(8.5);
                 doc.setFont("helvetica", "bold");
+                doc.setTextColor(20, 20, 20);
                 doc.text(formattedRefHeader, leftMargin, 16);
                 doc.text(`${dynamicTitle} (CONT. — PAGE ${pageNum})`, contentLeft, 16);
 
@@ -425,28 +439,34 @@ const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) =
             currentY += 6;
         });
 
-        currentY += 12;
-        if (currentY > pageBottomLimit - 10) {
+        // Minified Recorded By line
+        currentY += 10;
+        if (currentY > pageBottomLimit - 6) {
             doc.addPage();
             pageNum += 1;
             currentY = 26;
         }
+        doc.setFontSize(8);
         doc.setFont("helvetica", "bold");
-        doc.text("RECORDED BY:", contentLeft, currentY);
-        doc.setFont("helvetica", "normal");
-        doc.text(`${currentUser?.fnum || ''} ${currentUser?.rank || ''} ${currentUser?.name || ''}`.trim(), contentLeft + 32, currentY);
+        doc.setTextColor(107, 114, 128);
+        const officerSig = `${currentUser?.fnum || ''} ${currentUser?.rank || ''} ${currentUser?.name || ''}`.trim().toUpperCase();
+        doc.text(`RECORDED BY: ${officerSig}`, contentLeft, currentY);
 
+        // Minified System Footer on all pages
         const totalPdfPages = doc.internal.getNumberOfPages();
         for (let i = 1; i <= totalPdfPages; i++) {
             doc.setPage(i);
-            doc.setFontSize(8);
-            doc.setFont("helvetica", "italic");
-            doc.text(`Page ${i} of ${totalPdfPages}`, 105, 288, { align: "center" });
+            doc.setFontSize(7);
+            doc.setFont("helvetica", "normal");
+            doc.setTextColor(120, 126, 138);
+            doc.text(`KMP-CSDMS | ${formattedRefHeader} | ${officerSig}`, leftMargin, 288);
+            doc.text(`Page ${i} of ${totalPdfPages}`, rightMargin, 288, { align: "right" });
         }
 
         const safeName = personName.trim().slice(0, 35).replace(/[^a-zA-Z0-9]/g, '_');
         doc.save(`${meta.sdRef.replace(/[\/:\s]+/g, '_')}_${category}_${safeName || 'STATEMENT'}.pdf`);
     };
+
 
     return (
         <div className="fixed inset-0 bg-slate-950/85 z-[99999] flex items-center justify-center p-2 sm:p-4">
@@ -893,6 +913,229 @@ const ReferenceEscalator = ({ report, onClose, onEscalationComplete }) => {
     );
 };
 
+// 🟢 EMBEDDED COMPONENT: Direct Statements Directory (Browse & Fetch without Case Ref)
+const StatementsDirectoryModal = ({ filterRegion, filterStation, onClose }) => {
+    const [statements, setStatements] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [searchTerm, setSearchTerm] = useState('');
+    const [categoryFilter, setCategoryFilter] = useState('ALL');
+    const [activeStmt, setActiveStmt] = useState(null);
+    const [downloadingId, setDownloadingId] = useState(null);
+
+    const fetchStatements = useCallback(async () => {
+        setLoading(true);
+        try {
+            const params = new URLSearchParams();
+            if (filterRegion && filterRegion !== 'ALL REGIONS') params.append('region', filterRegion);
+            if (filterStation && filterStation !== 'ALL STATIONS') params.append('station', filterStation);
+            if (categoryFilter && categoryFilter !== 'ALL') params.append('category', categoryFilter);
+            if (searchTerm.trim()) params.append('search', searchTerm.trim());
+            params.append('limit', '150');
+
+            const res = await authFetch(`/api/v1/reports/statements?${params.toString()}`);
+            if (res.ok) {
+                const data = await res.json();
+                setStatements(Array.isArray(data) ? data : []);
+            }
+        } catch (err) {
+            console.error('Failed to load statements directory:', err);
+        } finally {
+            setLoading(false);
+        }
+    }, [filterRegion, filterStation, categoryFilter, searchTerm]);
+
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            fetchStatements();
+        }, 300);
+        return () => clearTimeout(timer);
+    }, [fetchStatements]);
+
+    const handleDownloadSheet = async (stmt) => {
+        setDownloadingId(stmt.id);
+        try {
+            const response = await authFetch(`/api/v1/reports/statements/${stmt.id}/export`);
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                throw new Error(errData.detail || 'Failed to export statement.');
+            }
+            const blob = await response.blob();
+            const url = URL.createObjectURL(blob);
+            const disposition = response.headers.get('Content-Disposition');
+            let filename = `SECURE_STATEMENT_${String(stmt.sd_ref || stmt.id).replace(/[^A-Za-z0-9]+/g, '_')}.zip`;
+            if (disposition && disposition.indexOf('filename=') !== -1) {
+                filename = disposition.split('filename=')[1].replace(/["']/g, '').trim();
+            }
+            const link = document.createElement('a');
+            link.href = url;
+            link.setAttribute('download', filename);
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(url);
+        } catch (err) {
+            alert(`Download Failed: ${err.message}`);
+        } finally {
+            setDownloadingId(null);
+        }
+    };
+
+    return (
+        <div className="fixed inset-0 bg-slate-950/85 z-[99990] flex items-center justify-center p-2 sm:p-4 animate-in fade-in">
+            <div className="bg-white dark:bg-slate-900 w-[96vw] max-w-[1250px] h-[90vh] rounded-xl shadow-2xl border border-amber-500/60 overflow-hidden flex flex-col">
+                <div className="bg-slate-900 px-5 py-3 flex justify-between items-center text-white border-b border-amber-500 shrink-0">
+                    <div className="flex items-center gap-2.5">
+                        <FileText className="w-4 h-4 text-amber-400" />
+                        <h3 className="font-black text-xs sm:text-sm uppercase tracking-wider">
+                            Statements Repository ({statements.length})
+                        </h3>
+                    </div>
+                    <button onClick={onClose} className="hover:bg-slate-700 p-1.5 rounded transition cursor-pointer">
+                        <X size={18} />
+                    </button>
+                </div>
+
+                {/* Search & Category Filter Bar */}
+                <div className="p-3 bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-wrap gap-2.5 items-center shrink-0">
+                    <div className="relative flex-1 min-w-[220px]">
+                        <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 w-3.5 h-3.5" />
+                        <input
+                            type="text"
+                            placeholder="Search by person name, station, content, or ref..."
+                            value={searchTerm}
+                            onChange={(e) => setSearchTerm(stripHtmlTags(e.target.value))}
+                            className="w-full pl-8 pr-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500"
+                        />
+                    </div>
+                    <select
+                        value={categoryFilter}
+                        onChange={(e) => setCategoryFilter(e.target.value)}
+                        className="px-3 py-1.5 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500 cursor-pointer"
+                    >
+                        <option value="ALL">ALL CATEGORIES</option>
+                        <option value="COMPLAINANT">COMPLAINANT</option>
+                        <option value="WITNESS">WITNESS</option>
+                        <option value="SUSPECT">SUSPECT</option>
+                        <option value="ACCUSED">ACCUSED</option>
+                        <option value="CHARGE AND CAUTION">CHARGE AND CAUTION</option>
+                    </select>
+                </div>
+
+                {/* Split Pane: List on Left | Statement Sheet Preview on Right */}
+                <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
+                    <div className="lg:col-span-5 border-r border-slate-200 dark:border-slate-800 overflow-y-auto custom-scrollbar bg-slate-50 dark:bg-slate-950/60 divide-y divide-slate-200 dark:divide-slate-800">
+                        {loading ? (
+                            <div className="p-8 text-center text-xs text-slate-500">
+                                <Loader2 className="w-5 h-5 mx-auto animate-spin mb-2 text-amber-500" />
+                                Loading statements...
+                            </div>
+                        ) : statements.length === 0 ? (
+                            <div className="p-8 text-center text-xs text-slate-500 font-medium">
+                                No recorded statements found for this filter.
+                            </div>
+                        ) : (
+                            statements.map((stmt) => {
+                                const isSelected = activeStmt?.id === stmt.id;
+                                return (
+                                    <div
+                                        key={stmt.id}
+                                        onClick={() => setActiveStmt(stmt)}
+                                        className={`p-3.5 cursor-pointer transition-colors ${
+                                            isSelected
+                                                ? 'bg-amber-50 dark:bg-amber-950/40 border-l-4 border-l-amber-600'
+                                                : 'hover:bg-white dark:hover:bg-slate-900'
+                                        }`}
+                                    >
+                                        <div className="flex justify-between items-start gap-2">
+                                            <span className="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-[9px] font-black uppercase">
+                                                {stmt.statement_category}
+                                            </span>
+                                            <span className="text-[10px] font-mono font-bold text-slate-500">
+                                                {stmt.date_recorded} • {stmt.time_recorded}
+                                            </span>
+                                        </div>
+                                        <div className="mt-1.5 text-xs font-extrabold text-slate-900 dark:text-slate-100 uppercase line-clamp-2">
+                                            {stmt.person_name}
+                                        </div>
+                                        <div className="mt-1 flex justify-between items-center text-[10px] text-slate-500 font-bold">
+                                            <span className="text-blue-700 dark:text-blue-400">{stmt.sd_ref}</span>
+                                            <span>{stmt.station || stmt.place_recorded}</span>
+                                        </div>
+                                    </div>
+                                );
+                            })
+                        )}
+                    </div>
+
+                    <div className="lg:col-span-7 overflow-y-auto custom-scrollbar p-5 sm:p-6 bg-white dark:bg-slate-900">
+                        {!activeStmt ? (
+                            <div className="h-full flex flex-col items-center justify-center text-slate-400 text-xs space-y-2">
+                                <FileText className="w-10 h-10 opacity-40" />
+                                <p className="font-bold">Select any statement on the left to inspect or fetch its sheet.</p>
+                            </div>
+                        ) : (
+                            <div className="space-y-4">
+                                <div className="flex justify-end">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleDownloadSheet(activeStmt)}
+                                        disabled={downloadingId === activeStmt.id}
+                                        className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white rounded-lg text-xs font-black uppercase shadow flex items-center cursor-pointer"
+                                    >
+                                        {downloadingId === activeStmt.id ? (
+                                            <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                                        ) : (
+                                            <Download className="w-3.5 h-3.5 mr-1.5" />
+                                        )}
+                                        Fetch Sheet (.zip)
+                                    </button>
+                                </div>
+
+                                {/* Mirror of Official Statement Sheet Layout */}
+                                <div className="border border-slate-300 dark:border-slate-700 rounded-xl p-5 grid grid-cols-12 gap-4 bg-slate-50/40 dark:bg-slate-950/40">
+                                    <div className="col-span-4 sm:col-span-3 border-r border-slate-300 dark:border-slate-700 pr-3 space-y-3 text-[11px]">
+                                        <div>
+                                            <div className="text-[9px] font-black text-slate-400 uppercase">Date</div>
+                                            <div className="font-mono font-bold text-slate-800 dark:text-slate-200">{activeStmt.date_recorded}</div>
+                                        </div>
+                                        <div>
+                                            <div className="text-[9px] font-black text-slate-400 uppercase">Time</div>
+                                            <div className="font-mono font-bold text-slate-800 dark:text-slate-200">{activeStmt.time_recorded}</div>
+                                        </div>
+                                        <div>
+                                            <div className="text-[9px] font-black text-slate-400 uppercase">Place</div>
+                                            <div className="font-bold text-slate-800 dark:text-slate-200 uppercase">{activeStmt.place_recorded}</div>
+                                        </div>
+                                        <div>
+                                            <div className="text-[9px] font-black text-slate-400 uppercase">Ref</div>
+                                            <div className="font-extrabold text-blue-700 dark:text-blue-400 uppercase break-words">{activeStmt.sd_ref}</div>
+                                        </div>
+                                    </div>
+
+                                    <div className="col-span-8 sm:col-span-9 pl-1 space-y-3">
+                                        <h4 className="text-center font-black text-sm uppercase underline underline-offset-4 text-slate-900 dark:text-slate-100">
+                                            STATEMENT OF {activeStmt.statement_category}
+                                        </h4>
+                                        <div className="font-bold text-xs uppercase text-slate-900 dark:text-slate-100 leading-snug">
+                                            {activeStmt.person_name}
+                                        </div>
+                                        <div className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed font-medium">
+                                            {activeStmt.content}
+                                        </div>
+                                        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 text-[9px] text-slate-400 font-bold uppercase flex justify-between">
+                                            <span>Recorded By: {activeStmt.recorded_by}</span>
+                                            <span>KMP-CSDMS</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+};
 
 export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setReports, setSidebarOpen, isReadOnlyObserver }) {
   const [serverReports, setServerReports] = useState([]);
@@ -960,6 +1203,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   
   const [showStatementRecorder, setShowStatementRecorder] = useState(false);
   const [showReferenceEscalator, setShowReferenceEscalator] = useState(false);
+  const [showStatementsDirectory, setShowStatementsDirectory] = useState(false);
     
   const [showHqGrandModal, setShowHqGrandModal] = useState(false);
   const [hqGrandTotalInput, setHqGrandTotalInput] = useState('');
@@ -1197,10 +1441,11 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   }, [fetchAutoNextReference]);
      
   const resetFormToBlank = () => {
-    const nextRegion = isSuperAdmin ? (formData.region || 'KMP NORTH') : userRegClean;
-    const nextStation = isSuperAdmin
+    const nextRegion = canViewGlobalActive ? (formData.region || 'KMP NORTH') : userRegClean;
+    const nextStation = canViewGlobalActive
       ? (formData.station || REGIONAL_HIERARCHY[nextRegion]?.[0] || '')
       : stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || '');
+
 
     setRefMode('AUTO');
     setFormData({
@@ -2148,6 +2393,17 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
          />
       )}
 
+
+            {/* 🟢 MODAL: DIRECT STATEMENTS REPOSITORY */}
+      {showStatementsDirectory && (
+         <StatementsDirectoryModal
+             filterRegion={filterRegion}
+             filterStation={filterStation}
+             onClose={() => setShowStatementsDirectory(false)}
+         />
+      )}
+
+
       {/* --- MAIN UI SECTION --- */}
       <div className="text-center mb-3 flex flex-col items-center">
         <img src="/upf_badge.png" alt="UPF Logo" className="w-10 h-10 mb-1 object-contain contrast-200 brightness-75 drop-shadow-sm" onError={(e) => { e.target.style.display = 'none'; }} />
@@ -2648,6 +2904,15 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
             <button type="button" onClick={handleExportFilteredData} className="px-3 py-1.5 text-xs font-black rounded-lg border transition-all flex items-center whitespace-nowrap shadow-sm cursor-pointer bg-emerald-700 text-white border-emerald-800 hover:bg-emerald-800 ring-2 ring-emerald-500/20">
               <HardDrive className="w-3.5 h-3.5 mr-1" />
               Export Secure Excel (.zip)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowStatementsDirectory(true)}
+              className="px-3 py-1.5 text-xs font-black rounded-lg border transition-all flex items-center whitespace-nowrap shadow-sm cursor-pointer bg-amber-600 text-white border-amber-700 hover:bg-amber-700 ring-2 ring-amber-500/20"
+            >
+              <FileText className="w-3.5 h-3.5 mr-1" />
+              View Statements
             </button>
           </div>
 
