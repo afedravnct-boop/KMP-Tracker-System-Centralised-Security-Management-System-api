@@ -83,13 +83,19 @@ def is_valid_force_or_file_num(val: Optional[str]) -> bool:
     return bool(s and FORCE_OR_FILE_NUM_PATTERN.match(s))
 
 def normalize_region_name(region_str) -> str:
-    if not region_str: return "KMP HEADQUARTERS"
-    r = clean_str(region_str)
-    if r in ["KMPN", "KMP/N", "KMP NORTH"]: return "KMP NORTH"
-    if r in ["KMPS", "KMP/S", "KMP SOUTH"]: return "KMP SOUTH"
-    if r in ["KMPE", "KMP/E", "KMP EAST"]: return "KMP EAST"
-    if r in ["KMP HQ", "KMP HEADQUARTERS"]: return "KMP HEADQUARTERS"
-    if r in ["POLICE HQ", "POLICE HEADQUARTERS", "NAGURU"]: return "POLICE HEADQUARTERS"
+    if not region_str:
+        return "KMP HEADQUARTERS"
+    r = re.sub(r"[\s/\-_]+", " ", clean_str(region_str)).strip()
+    if r in ("KMPN", "KMP N", "KMP NORTH") or "KMP NORTH" in r:
+        return "KMP NORTH"
+    if r in ("KMPS", "KMP S", "KMP SOUTH") or "KMP SOUTH" in r:
+        return "KMP SOUTH"
+    if r in ("KMPE", "KMP E", "KMP EAST", "KMP/E", "KMPE") or "KMP EAST" in r:
+        return "KMP EAST"
+    if r in ("KMP HQ", "KMP HEADQUARTERS", "KMP HEADQUATERS") or "KMP HEADQUARTER" in r:
+        return "KMP HEADQUARTERS"
+    if r in ("POLICE HQ", "POLICE HEADQUARTERS", "NAGURU") or "POLICE HEADQUARTER" in r:
+        return "POLICE HEADQUARTERS"
     return r
 
 def normalize_station_name(station_str) -> str:
@@ -625,6 +631,10 @@ def parseStationHierarchy(rawStation):
     return {"division": cleaned, "station": cleaned, "post": "", "type": "STATION"}
 
 # 2. Keep KMP HQ and Regions strictly separated
+REGIONAL_POS_PATTERN = re.compile(
+    r"(^|[\s/\.])(RPC|RTO|RCID|R/CID|RCI|R/CI|RFFU|R/FFU|RCFPU|R/CFPU|RCLO|ROPS|RICT|RPRO|DPC)([\s/\.]|$)"
+)
+
 def getOfficialRegionForStation(
     station_name: str,
     current_region: Optional[str] = None,
@@ -634,29 +644,29 @@ def getOfficialRegionForStation(
     station_norm = parseStationHierarchy(station_name)["station"]
     pos_norm = clean_str(position_name)
 
+    # 1. Normalize slashes/hyphens so "KMP/EAST", "KMP-NORTH", "KMP/SOUTH" are always caught
+    combined = re.sub(r"[\s/\-_]+", " ", f"{station_norm} {norm_reg} {pos_norm}").strip()
+    for reg in ("KMP NORTH", "KMP EAST", "KMP SOUTH"):
+        if reg in combined:
+            return reg
+
+    # 2. Check specific divisions/stations in REGIONAL_HIERARCHY & STATION_GEO_MAP
     for reg_name, stationsList in REGIONAL_HIERARCHY.items():
-        if station_norm in stationsList:
+        if reg_name != "KMP HEADQUARTERS" and station_norm in stationsList:
             return reg_name
 
     if station_norm in STATION_GEO_MAP:
         return STATION_GEO_MAP[station_norm]["region"]
 
-    combined = f"{station_norm} {norm_reg} {pos_norm}"
-    for reg in ("KMP EAST", "KMP NORTH", "KMP SOUTH"):
-        if reg in combined:
-            return reg
+    # 3. Never let regional appointments (RPC, R/CID, R/CI, R/FFU, RTO, DPC) sit in KMP HQ
+    if REGIONAL_POS_PATTERN.search(pos_norm):
+        return norm_reg if norm_reg in ("KMP NORTH", "KMP EAST", "KMP SOUTH") else "UNASSIGNED"
 
-    if "KMP" in pos_norm or station_norm.startswith("KMP "):
+    # 4. Now safely assign KMP Headquarters
+    if station_norm in REGIONAL_HIERARCHY["KMP HEADQUARTERS"] or "KMP" in pos_norm:
         return "KMP HEADQUARTERS"
 
-    # Never let a regional appointment (RPC, RTO, RCID, RCI, RCFPU, DPC) sit inside KMP HQ
-    if norm_reg == "KMP HEADQUARTERS" and re.search(
-        r"(^|[\s/(])(RPC|RTO|RCID|R/CID|RCI|R/CI|RCFPU|R/CFPU|DPC)($|[\s/)])", pos_norm
-    ):
-        return "UNASSIGNED"
-
     return norm_reg
-
 
 def auto_infer_geography(station_name: str, current_region: Optional[str] = None, current_district: Optional[str] = None):
     station_norm = normalize_station_name(station_name)
