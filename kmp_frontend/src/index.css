@@ -395,7 +395,7 @@ body, html {
    ========================================================= */
 @layer base {
   html {
-    font-size: 12px !important;
+    font-size: 11px !important;
     -webkit-font-smoothing: auto !important;
     -moz-osx-font-smoothing: auto !important;
     text-rendering: optimizeLegibility;
@@ -420,47 +420,8 @@ body, html {
     background-color: #f8fafc;
     color: #0f172a;
     overflow-x: hidden;
-    line-height: 1.45;
+    line-height: 1.35;
     letter-spacing: 0;
-  }
-
-  h1 {
-    font-size: 1.4rem !important;
-    font-weight: 700 !important;
-    letter-spacing: 0.01em !important;
-  }
-
-  h2 {
-    font-size: 1.15rem !important;
-    font-weight: 700 !important;
-  }
-
-  h3, h4 {
-    font-size: 0.95rem !important;
-    font-weight: 700 !important;
-  }
-
-  table th {
-    font-size: 11px !important;
-    font-weight: 700 !important;
-    letter-spacing: 0.02em !important;
-  }
-
-  table td {
-    font-size: 12px !important;
-    line-height: 1.4 !important;
-  }
-
-  input,
-  select,
-  textarea {
-    font-size: 12px !important;
-    border-radius: 3px !important;
-  }
-
-  button {
-    font-size: 12px !important;
-    border-radius: 4px !important;
   }
 }
 
@@ -487,11 +448,17 @@ body, html {
 .ql-editor,
 .ql-editor p,
 .ql-editor span {
-  font-size: 12.5px !important;
   word-break: normal !important;
   overflow-wrap: break-word !important;
 }
 
+/* Preserve Receipt & Monospace Fonts (Overrides Tahoma on .font-mono elements) */
+.font-mono,
+.font-mono *,
+.receipt-font,
+.receipt-font * {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
+}
 
 /* ============================================================
    UNIVERSAL READ-ONLY GLOBAL OBSERVER VISUAL LOCK
@@ -516,10 +483,3 @@ body.readonly-observer-mode main .ql-container {
   cursor: not-allowed !important;
 }
 
-/* Preserve Receipt & Monospace Fonts (Overrides Tahoma on .font-mono elements) */
-.font-mono,
-.font-mono *,
-.receipt-font,
-.receipt-font * {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
-}
