@@ -76,6 +76,12 @@ def clean_str(val) -> str:
     if not val: return ''
     return str(val).strip().upper()
 
+FORCE_OR_FILE_NUM_PATTERN = re.compile(r"^(?:\d+|[A-Z]{1,5}/\d+)$")
+
+def is_valid_force_or_file_num(val: Optional[str]) -> bool:
+    s = clean_str(val)
+    return bool(s and FORCE_OR_FILE_NUM_PATTERN.match(s))
+
 def normalize_region_name(region_str) -> str:
     if not region_str: return "KMP HEADQUARTERS"
     r = clean_str(region_str)
@@ -86,15 +92,6 @@ def normalize_region_name(region_str) -> str:
     if r in ["POLICE HQ", "POLICE HEADQUARTERS", "NAGURU"]: return "POLICE HEADQUARTERS"
     return r
 
-REQUIRED_ENTRANT_FIELDS = [
-    "f_num", "rank", "name", "sex", "position",
-    "dob", "doe", "contact", "ipps", "nin", "station", "region",
-]
-
-def clean_str(val) -> str:
-    if not val: return ''
-    return str(val).strip().upper()
-
 def normalize_station_name(station_str) -> str:
     if not station_str: return "UNKNOWN"
     val = clean_str(station_str)
@@ -104,7 +101,6 @@ def normalize_station_name(station_str) -> str:
     if val.endswith(" P") and len(val) > 2:  
         val = val[:-2].strip()
     return val
-
 
 def _station_matches_target(raw_station: Optional[str], target_station: str) -> bool:
     if not target_station or target_station in {"ALL STATIONS", "ALL STATIONS / POSTS", "ALL"}:
@@ -471,10 +467,13 @@ def is_uniformed_rank(rank_str: str) -> bool:
     return r in uniformed_ranks
 
 def is_invalid_roster_entry(r) -> bool:
-    name = str(getattr(r, 'name', '') or '').strip().upper()
-    rank = str(getattr(r, 'rank', '') or '').strip().upper()
-    fnum = str(getattr(r, 'fnum', getattr(r, 'f_num', '')) or '').strip().upper()
+    fnum = clean_str(getattr(r, 'f_num', getattr(r, 'fnum', '')))
+    if not is_valid_force_or_file_num(fnum):
+        return True
+    rank = clean_str(getattr(r, 'rank', ''))
+    name = clean_str(getattr(r, 'name', ''))
     combined = f"{fnum} {rank} {name}"
+
     if "---" in combined or "___" in combined or "===" in combined: return True
     forbidden_terms = [
         "POLICE STATION", "CANINE UNIT", "ATTACHED", "DEPARTMENT", 
@@ -661,7 +660,6 @@ def getOfficialRegionForStation(
     return norm_reg
 
 
-
 def auto_infer_geography(station_name: str, current_region: Optional[str] = None, current_district: Optional[str] = None):
     station_norm = normalize_station_name(station_name)
     region_norm = normalize_region_name(current_region)
@@ -771,9 +769,10 @@ def get_scoped_nominal_query(db: Session, current_user: models.Users, Model, tar
                 func.upper(Model.station) == user_station,
                 func.upper(Model.station) == clean_user_stn,
                 func.upper(Model.station) == f"{clean_user_stn} HEADQUARTERS",
-                func.upper(Model.station).ilike(f"{clean_user_stn}%") # Catches posts
+                func.upper(Model.station).ilike(f"{clean_user_stn}%")
             )
         )
+
             
     elif hasattr(Model, 'station'):
         # Standard local officer/post is permanently locked to their exact station.
@@ -907,7 +906,8 @@ def get_Nominal_Rolls(
             r_dict['fnum'] = fnum_val
             r_dict['f_num'] = fnum_val
             r_dict['station'] = normalize_station_name(r_dict.get('station'))
-            r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'))
+            r_dict['region'] = getOfficialRegionForStation(r_dict.get('station'), r_dict.get('region'), r_dict.get('position'))
+
             r_dict['normalized_status'] = normalize_personnel_status(r_dict.get('status'))
             r_dict['normalized_section'] = normalize_section_unit(r_dict.get('position') or r_dict.get('section'))
             r_dict['age_bracket'] = calculate_age_bracket(r_dict.get('dob'))
@@ -1113,7 +1113,13 @@ def bulk_upload_nominal_roll(
                     continue
 
             clean_fnum = fnum_val
+            if not is_valid_force_or_file_num(clean_fnum):
+                skipped_blank.append(
+                    f"[{source_filename}] Row {idx+2}: Invalid Force/File No ('{clean_fnum}') for {name_val or 'Unknown'}"
+                )
+                continue
             stn_val = normalize_station_name(row.get("station") or current_user.station or "HQ")
+
             reg_val, dist_val = auto_infer_geography(stn_val, aggressive_clean_text(row.get("region")), aggressive_clean_text(row.get("district")))
 
             dob_val = row.get("dob") if isinstance(row.get("dob"), date) else parse_safe_date(row.get("dob") or row.get("dateofbirth"))
@@ -2542,7 +2548,7 @@ def audit_missing_preview(
             contact = getattr(r, 'contact', None)
             nin = getattr(r, 'nin', None)
             ipps = getattr(r, 'ipps', None)
-            dopro = getattr(r, 'do_post', getattr(r, 'dopro', None))
+            dopro = getattr(r, 'do_pro', getattr(r, 'dopro', None))
 
             missing_fields = []
             if not dob: missing_fields.append("DOB")
