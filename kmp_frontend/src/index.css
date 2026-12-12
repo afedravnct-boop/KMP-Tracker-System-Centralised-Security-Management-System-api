@@ -515,3 +515,11 @@ body.readonly-observer-mode main .ql-container {
   background-color: #e2e8f0 !important;
   cursor: not-allowed !important;
 }
+
+/* Preserve Receipt & Monospace Fonts (Overrides Tahoma on .font-mono elements) */
+.font-mono,
+.font-mono *,
+.receipt-font,
+.receipt-font * {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
+}
