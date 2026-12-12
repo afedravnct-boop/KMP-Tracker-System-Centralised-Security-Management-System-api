@@ -248,20 +248,32 @@ def normalize_section_unit(pos_str) -> str:
     if any(k in val for k in ["GD", "G.D", "G/D", "OPERATIONS", "OPS"]): return "OPERATIONS / GD"
     return val
 
-def get_rank_weight(rank_str: str) -> int:
-    if not rank_str: return 99
+def get_rank_weight(rank_str: str) -> float:
+    if not rank_str:
+        return 99
     r = clean_str(rank_str)
-    if 'DRV' in r or 'DRIVER' in r:
-        if 'SGT' in r or 'SERGEANT' in r: r = 'SGT'
-        elif 'CPL' in r or 'CORPORAL' in r: r = 'CPL'
-        else: r = 'PC'
-    if r == 'DC' or r.startswith('D/C'):
-        r = 'PC'
-    elif r.startswith('D/') or r.startswith('D-') or r.startswith('D '):
-        r = r.replace('D/', '').replace('D-', '').replace('D ', '').strip()
-        if r == 'C': r = 'PC'
-    if not r: r = 'PC'
+
+    # Strip detective prefixes: D/ASP, D-SP, D.IP, D SGT, D / SSP, DET. CPL
+    r = re.sub(r"^(?:DET(?:ECTIVE)?[\.\s/-]+|D\s*[/\.\-\s]\s*)", "", r).strip()
+
+    # Detective Constable variants (DC, D/C -> C after prefix strip)
+    if r in ("DC", "C", "CONSTABLE"):
+        r = "PC"
+
+    # Police Drivers keep their substantive rank
+    if "DRV" in r or "DRIVER" in r:
+        if "SGT" in r or "SERGEANT" in r:
+            r = "SGT"
+        elif "CPL" in r or "CORPORAL" in r:
+            r = "CPL"
+        else:
+            r = "PC"
+
+    r = re.sub(r"\s+", "", r)
+    if not r:
+        r = "PC"
     return RANK_SENIORITY.get(r, 40)
+
 
 
 EMPTY_POSITION_VALUES = {
@@ -377,7 +389,8 @@ def hierarchical_sort_key(officer):
         cmd_w = get_command_weight(officer)
         pos = clean_str(raw_pos)
         blank_pos_flag = 1 if pos in EMPTY_POSITION_VALUES else 0
-        fnum = clean_str(getattr(officer, "f_num", getattr(officer, "fnum", "")))
+        fnum = clean_str(getattr(officer, "f_num", None) or getattr(officer, "fnum", ""))
+
 
         return (reg_pri, rank_w, cmd_w, blank_pos_flag, pos, fnum)
     except Exception:
