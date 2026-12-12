@@ -267,15 +267,13 @@ NON_COMMAND_DUTY_PATTERN = re.compile(
 )
 
 CMD_WORDS = r"(?:COMD|COMDR|CMDR|COM|COMMANDER|CDR|HEAD|OC|O/C|RPC|RTO|RCID|R/CID|RCI|R/CI|RCFPU|R/CFPU|RCLO|ROPS|RICT|RPRO|RLO|DPC)"
-DEP_PATTERN = re.compile(r"(^|[\s/\.])(DEP|DEPUTY|D/|2I/C)([\s/\.|$]|$)")
-
+DEP_PATTERN = re.compile(r"(^|[\s/\.])(DEP|DEPUTY|2I/C)([\s/\.|$]|$)|(^|[\s\.])D/")
 
 def _has_position_token(pos: str, tokens: tuple[str, ...]) -> bool:
     for tok in tokens:
         if re.search(rf"(^|[\s/\.]){re.escape(tok)}([\s/\.|$]|$)", pos):
             return True
     return False
-
 
 def get_command_weight(officer) -> float:
     """
@@ -355,30 +353,30 @@ def get_command_weight(officer) -> float:
 
 def hierarchical_sort_key(officer):
     """
-    Compares each region independently using the `region` column first:
-      Region -> Command Tier (`position`) -> Rank Seniority (`rank`) -> Position -> Force Number (`f_num`)
+    1. Region: KMP HEADQUARTERS first, then KMP NORTH, KMP EAST, KMP SOUTH, POLICE HEADQUARTERS
+    2. Rank: Superiority from IGP/ACP down to PC/PPC/SPC
+    3. Position Hierarchy: Breaks ties within the same rank (e.g., KMP Comdr -> Dep Comdr -> Heads -> Deputies)
+    4. Positioned before Blank/NIL within the same rank
+    5. Force/File Number as final tie-breaker
     """
     try:
+        raw_stn = getattr(officer, "station", "")
         raw_reg = getattr(officer, "region", "")
-        r_name = normalize_region_name(raw_reg)
+        raw_pos = getattr(officer, "position", "")
+
+        r_name = getOfficialRegionForStation(raw_stn, raw_reg, raw_pos)
         reg_pri = REGION_SORT_PRIORITY.get(r_name, 50)
 
-        cmd = get_command_weight(officer)
         rank_w = get_rank_weight(getattr(officer, "rank", ""))
-        pos = clean_str(getattr(officer, "position", ""))
+        cmd_w = get_command_weight(officer)
+        pos = clean_str(raw_pos)
+        blank_pos_flag = 1 if pos in EMPTY_POSITION_VALUES else 0
         fnum = clean_str(getattr(officer, "f_num", getattr(officer, "fnum", "")))
 
-        has_pos = pos not in EMPTY_POSITION_VALUES
-        # Group 0: Command positions (sorted by command weight, then rank, position, f_num)
-        # Group 1: Positioned staff without command weight (sorted by rank, position, f_num)
-        # Group 2: Blank / NIL position staff (sorted by rank, f_num)
-        if cmd < 50:
-            return (reg_pri, 0, cmd, rank_w, pos, fnum)
-        if has_pos:
-            return (reg_pri, 1, rank_w, pos, fnum)
-        return (reg_pri, 2, rank_w, fnum)
+        return (reg_pri, rank_w, cmd_w, blank_pos_flag, pos, fnum)
     except Exception:
-        return (50, 2, 99, "", "")
+        return (50, 99, 50.0, 1, "", "")
+
 
 def require_export_privilege(current_user: models.Users = Depends(get_current_user)):
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
