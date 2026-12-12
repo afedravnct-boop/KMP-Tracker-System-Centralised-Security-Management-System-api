@@ -90,13 +90,14 @@ def normalize_region_name(region_str) -> str:
         return "KMP NORTH"
     if r in ("KMPS", "KMP S", "KMP SOUTH") or "KMP SOUTH" in r:
         return "KMP SOUTH"
-    if r in ("KMPE", "KMP E", "KMP EAST", "KMP/E", "KMPE") or "KMP EAST" in r:
+    if r in ("KMPE", "KMP E", "KMP EAST") or "KMP EAST" in r:
         return "KMP EAST"
-    if r in ("KMP HQ", "KMP HEADQUARTERS", "KMP HEADQUATERS") or "KMP HEADQUARTER" in r:
+    if r in ("KMP", "KMP HQ", "KMP HQS", "KMP HEADQUARTERS", "KMP HEADQUATERS") or "KMP HEADQUARTER" in r:
         return "KMP HEADQUARTERS"
     if r in ("POLICE HQ", "POLICE HEADQUARTERS", "NAGURU") or "POLICE HEADQUARTER" in r:
         return "POLICE HEADQUARTERS"
     return r
+
 
 def normalize_station_name(station_str) -> str:
     if not station_str: return "UNKNOWN"
@@ -371,30 +372,40 @@ def get_command_weight(officer) -> float:
 
 def hierarchical_sort_key(officer):
     """
-    1. Region: KMP HEADQUARTERS first, then KMP NORTH, KMP EAST, KMP SOUTH, POLICE HEADQUARTERS
-    2. Rank: Superiority from IGP/ACP down to PC/PPC/SPC
-    3. Position Hierarchy: Breaks ties within the same rank (e.g., KMP Comdr -> Dep Comdr -> Heads -> Deputies)
-    4. Positioned before Blank/NIL within the same rank
-    5. Force/File Number as final tie-breaker
+    1. Region: ALL KMP HEADQUARTERS personnel first, then KMP NORTH, KMP EAST, KMP SOUTH, POLICE HEADQUARTERS
+    2. Top-2 Command Lock: Commander/RPC (#1) and Deputy Commander/Deputy RPC (#2) always lead their region
+    3. Rank: Superiority from IGP/ACP down to PC/PPC/SPC
+    4. Position Hierarchy: Breaks ties within the same rank
+    5. Positioned before Blank/NIL within the same rank
+    6. Force/File Number as final tie-breaker
     """
     try:
         raw_stn = getattr(officer, "station", "")
         raw_reg = getattr(officer, "region", "")
         raw_pos = getattr(officer, "position", "")
 
-        r_name = getOfficialRegionForStation(raw_stn, raw_reg, raw_pos)
+        norm_reg = normalize_region_name(raw_reg)
+        if norm_reg == "KMP HEADQUARTERS":
+            r_name = "KMP HEADQUARTERS"
+        else:
+            r_name = getOfficialRegionForStation(raw_stn, raw_reg, raw_pos)
+
         reg_pri = REGION_SORT_PRIORITY.get(r_name, 50)
 
         rank_w = get_rank_weight(getattr(officer, "rank", ""))
         cmd_w = get_command_weight(officer)
+
+        # Guarantee RPC / KMP Commander is #1 and Deputy RPC / Deputy KMP Commander is #2 in their region
+        top_cmd_tier = 0 if cmd_w == 1.0 else (1 if cmd_w == 2.0 else 2)
+
         pos = clean_str(raw_pos)
         blank_pos_flag = 1 if pos in EMPTY_POSITION_VALUES else 0
         fnum = clean_str(getattr(officer, "f_num", None) or getattr(officer, "fnum", ""))
 
-
-        return (reg_pri, rank_w, cmd_w, blank_pos_flag, pos, fnum)
+        return (reg_pri, top_cmd_tier, rank_w, cmd_w, blank_pos_flag, pos, fnum)
     except Exception:
-        return (50, 99, 50.0, 1, "", "")
+        return (50, 2, 99, 50.0, 1, "", "")
+
 
 
 def require_export_privilege(current_user: models.Users = Depends(get_current_user)):

@@ -896,6 +896,7 @@ def export_master_database(
     current_user: models.Users = Depends(require_export_privilege)
 ):
     import tempfile
+    from routers.nominal_roll import hierarchical_sort_key, is_invalid_roster_entry
 
     xlsx_path = None
     zip_path = None
@@ -906,6 +907,68 @@ def export_master_database(
                 os.remove(path)
         except Exception:
             pass
+
+    # Explicit UI-aligned column order (only keys present in the model are included)
+    NOMINAL_COL_ORDER = [
+        "sn", "f_num", "fnum", "rank", "name", "sex", "position", "contact", "email",
+        "ipps", "nin", "tin", "dob", "doe", "do_post", "dopost", "do_pro", "dopro",
+        "educ_level", "educlevel", "home_dist", "homedist", "tribe",
+        "bank_branch", "bankbranch", "acc_no", "accno",
+        "section", "dir", "station", "district", "region", "status",
+        "archive_reason", "archive_date", "last_updated_by"
+    ]
+
+    CRIME_COL_ORDER = [
+        "sn", "sd_ref", "date", "time", "region", "station", "category", "offence",
+        "narrative", "suspects", "status", "court_hearing_date",
+        "complainant_name", "client_phone", "client_email",
+        "initial_notification_text", "last_updated_by"
+    ]
+
+    # Internal technical columns excluded from all sheets unless explicitly wanted
+    ALWAYS_DROP_COLS = {"id", "profile_photo_path", "fingerprints", "created_at", "updated_at"}
+
+    def build_ordered_headers(available_keys: list[str], preferred_order: Optional[list[str]] = None) -> list[str]:
+        avail_lower_map = {k.lower(): k for k in available_keys}
+        ordered = []
+        seen = set()
+
+        # 1. Always start with SN
+        if "sn" in avail_lower_map:
+            ordered.append(avail_lower_map["sn"])
+            seen.add("sn")
+        else:
+            ordered.append("sn")
+            seen.add("sn")
+
+        # 2. Add preferred columns in exact UI order (saving last_updated_by for the very end)
+        if preferred_order:
+            for col in preferred_order:
+                cl = col.lower()
+                if cl in ("sn", "last_updated_by") or cl in seen or cl in ALWAYS_DROP_COLS:
+                    continue
+                if cl in avail_lower_map:
+                    ordered.append(avail_lower_map[cl])
+                    seen.add(cl)
+
+        # 3. Append any remaining non-internal columns before last_updated_by
+        for k in available_keys:
+            kl = k.lower()
+            if kl not in seen and kl != "last_updated_by" and kl not in ALWAYS_DROP_COLS:
+                ordered.append(k)
+                seen.add(kl)
+
+        # 4. Always place last_updated_by as the final column (if present in model)
+        if "last_updated_by" in avail_lower_map:
+            ordered.append(avail_lower_map["last_updated_by"])
+
+        return ordered
+
+    def format_cell_val(val):
+        if val is None:
+            return ""
+        s = clean_html_for_export(str(val))
+        return "" if s.lower() in ("none", "nan", "nat") else s
 
     try:
         log_independent_activity(
@@ -933,7 +996,15 @@ def export_master_database(
                 cells.append(cell)
             return cells
 
-        def create_sheets(full_title, *model_names, print_title=None, print_exclude_cols=None, unlimited=False):
+        def create_sheets(
+            full_title,
+            *model_names,
+            print_title=None,
+            print_exclude_cols=None,
+            preferred_cols=None,
+            is_nominal_roll=False,
+            unlimited=False
+        ):
             ModelClass = get_model_safe(*model_names)
             if not ModelClass:
                 return
@@ -942,26 +1013,42 @@ def export_master_database(
             ws_full = wb.create_sheet(title=full_title)
 
             query = apply_opsec_scope(current_user, db.query(ModelClass), ModelClass)
-            if not unlimited and hasattr(ModelClass, 'id'):
-                query = query.order_by(ModelClass.id.desc()).limit(3000)
 
-            exclude_set = {c.lower() for c in (print_exclude_cols or [])}
+            # Nominal Roll & Archives: filter invalid/corrupt rows & sort with exact UI hierarchy
+            if is_nominal_roll:
+                raw_records = [r for r in query.all() if not is_invalid_roster_entry(r)]
+                records_iter = sorted(raw_records, key=hierarchical_sort_key)
+            else:
+                if not unlimited and hasattr(ModelClass, 'id'):
+                    query = query.order_by(ModelClass.id.desc()).limit(3000)
+                records_iter = query.yield_per(500)
+
+            # Always strip last_updated_by from every (Print) sheet
+            exclude_set = {"last_updated_by", "created_at", "updated_at", "id"}
+            exclude_set.update(c.lower() for c in (print_exclude_cols or []))
+
             full_headers = None
             print_headers = None
+            row_seq = 0
 
-            # Single database query & single row cleaning feeds both sheets
-            for record in query.yield_per(500):
+            for record in records_iter:
                 row_data = serialize_model_row(record)
+                row_seq += 1
 
                 if full_headers is None:
-                    full_headers = list(row_data.keys())
+                    full_headers = build_ordered_headers(list(row_data.keys()), preferred_cols)
                     ws_full.append(make_header_cells(ws_full, full_headers))
 
                     if ws_print is not None:
                         print_headers = [h for h in full_headers if h.lower() not in exclude_set]
                         ws_print.append(make_header_cells(ws_print, print_headers))
 
-                cleaned_row = {h: clean_html_for_export(str(row_data.get(h, ''))) for h in full_headers}
+                cleaned_row = {}
+                for h in full_headers:
+                    if h.lower() == "sn" and (is_nominal_roll or row_data.get(h) is None):
+                        cleaned_row[h] = row_seq
+                    else:
+                        cleaned_row[h] = format_cell_val(row_data.get(h))
 
                 if ws_print is not None:
                     ws_print.append([cleaned_row[h] for h in print_headers])
@@ -980,37 +1067,41 @@ def export_master_database(
         create_sheets(
             "Crime Registry", "Crime_Reports",
             print_title="Crime Registry (Print)",
-            print_exclude_cols=["id", "narrative", "daily_lock_up", "created_at"]
+            print_exclude_cols=["narrative", "daily_lock_up", "initial_notification_text"],
+            preferred_cols=CRIME_COL_ORDER
         )
 
         create_sheets(
             "Documents & Reports", "General_Documents", "GeneralDocuments", "Documents",
             print_title="Documents & Reports (Print)",
-            print_exclude_cols=["id", "file_path"]
+            print_exclude_cols=["file_path"]
         )
 
         user_role = str(current_user.role).strip().upper() if current_user.role else ""
         if user_role == "SUPER_ADMIN":
             create_sheets(
                 "AI Command", "AI_Logs", "AILogs", "AICommandLogs", "AI_Command_Logs",
-                print_title="AI Command (Print)",
-                print_exclude_cols=["id", "created_at", "updated_at"]
+                print_title="AI Command (Print)"
             )
 
         # Single sheets
         create_sheets("Success Stories", "Success_Stories", "SuccessStories")
 
-        # Nominal Roll paired sheets (1 query -> 2 sheets)
+        # Nominal Roll paired sheets (sorted by Region -> RPC/Dep RPC -> Rank -> Position -> F/No)
         create_sheets(
             "Nominal Roll", "Nominal_Roll", "NominalRoll",
             print_title="Nominal Roll (Print)",
-            print_exclude_cols=["id", "profile_photo_path", "fingerprints"],
+            print_exclude_cols=["migration_flag", "reminder_sent_at"],
+            preferred_cols=NOMINAL_COL_ORDER,
+            is_nominal_roll=True,
             unlimited=True
         )
 
         create_sheets(
             "Archived Personnel",
             "NominalRollArchive", "Nominal_Roll_Archives", "NominalRollArchives", "Archived_Personnel",
+            preferred_cols=NOMINAL_COL_ORDER,
+            is_nominal_roll=True,
             unlimited=True
         )
 
@@ -1054,6 +1145,7 @@ def export_master_database(
         cleanup_file(xlsx_path)
         cleanup_file(zip_path)
         raise HTTPException(status_code=500, detail=f"Failed to generate master export: {str(e)}")
+
 
 # ====================================================================
 # 7. EXTERNAL CRON TRIGGERS (TO BYPASS RENDER SLEEP)
