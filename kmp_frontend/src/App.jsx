@@ -2087,18 +2087,24 @@ const App = () => {
       });
     };
 
+    let debounceTimer = null;
     fixFormInputs();
     const observer = new MutationObserver(() => {
-      fixFormInputs();
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(fixFormInputs, 250);
     });
 
     observer.observe(document.body, { childList: true, subtree: true });
 
-    return () => observer.disconnect();
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      observer.disconnect();
+    };
   }, []);
 
   useEffect(() => {
     const applyThemeBasedOnTime = () => {
+
       const hour = new Date().getHours();
       const isNightShift = hour >= 19 || hour < 7;
       if (isNightShift) {
@@ -2205,9 +2211,6 @@ const App = () => {
         const [resUsers, resStats, resStories, resEst, resNom, resArc, resCommsPing, resDocs] = await Promise.all([
           authFetch('/api/v1/users', { signal: controller.signal }).catch(() => null),
           authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null),
-
-          authFetch('/api/v1/users', { signal: controller.signal }).catch(() => null),
-          isCO ? Promise.resolve(null) : authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null),
           isCO ? Promise.resolve(null) : authFetch('/api/v1/stories', { signal: controller.signal }).catch(() => null),
           isCO ? Promise.resolve(null) : authFetch('/api/v1/establishments', { signal: controller.signal }).catch(() => null),
           isCO ? Promise.resolve(null) : authFetch('/api/v1/nominal-roll', { signal: controller.signal }).catch(() => null),
@@ -2215,6 +2218,7 @@ const App = () => {
           authFetch('/api/v1/communications/ping-unread', { signal: controller.signal }).catch(() => null),
           isCO ? Promise.resolve(null) : authFetch('/api/v1/general-documents', { signal: controller.signal }).catch(() => null)
         ]);
+
 
         const allResponses = [resUsers, resStats, resStories, resEst, resNom, resArc, resCommsPing, resDocs];
 
@@ -2404,9 +2408,52 @@ const App = () => {
     setAdminCommsData({ hasUnread: false });
   };
 
-  const handlePageChange = (pageId) => { setCurrentPage(pageId); setIsViewingConsolidated(false); setIsViewingHR(false); };
+  const handlePageChange = (pageId, pushHistory = true) => {
+    setCurrentPage(pageId);
+    setIsViewingConsolidated(false);
+    setIsViewingHR(false);
+    if (pushHistory && typeof window !== 'undefined') {
+      try {
+        window.history.pushState({ page: pageId }, '', window.location.pathname);
+      } catch (e) {}
+    }
+  };
+
+  // 🟢 MOBILE HARDWARE/BROWSER BACK-BUTTON GUARD
+  useEffect(() => {
+    if (!currentUser) return;
+
+    try {
+      window.history.replaceState({ page: currentPage }, '', window.location.pathname);
+    } catch (e) {}
+
+    const handlePopState = (event) => {
+      if (isViewingConsolidated || isViewingHR) {
+        setIsViewingConsolidated(false);
+        setIsViewingHR(false);
+        try {
+          window.history.pushState({ page: currentPage }, '', window.location.pathname);
+        } catch (e) {}
+        return;
+      }
+
+      const targetPage = event.state?.page || 'home';
+      if (currentPage !== 'home') {
+        handlePageChange(targetPage === currentPage ? 'home' : targetPage, false);
+        return;
+      }
+
+      try {
+        window.history.pushState({ page: 'home' }, '', window.location.pathname);
+      } catch (e) {}
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [currentUser, currentPage, isViewingConsolidated, isViewingHR]);
 
   const renderPage = () => {
+
     const canViewGlobal = canViewGlobalJurisdiction(currentUser);
    
     switch (currentPage) {

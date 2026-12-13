@@ -20,6 +20,8 @@ from app import database, models
 CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS = 5
 CHARGE_OFFICE_SHIFT_HOURS = 12
 DESK_OTP_EXPIRY_MINUTES = 10
+CHARGE_OFFICE_IDLE_RELEASE_MINUTES = 35
+
 
 _CHARGE_OFFICE_LOCK = threading.RLock()
 
@@ -579,7 +581,18 @@ def _prune_expired_db_sessions(
             row.ended_reason = "DESK_GATE_TIMEOUT"
             dirty = True
             continue
+        if (
+            row.is_verified
+            and row.last_seen_at
+            and now_dt >= (row.last_seen_at + timedelta(minutes=CHARGE_OFFICE_IDLE_RELEASE_MINUTES))
+        ):
+            row.active = False
+            row.ended_at = now_dt
+            row.ended_reason = "SESSION_INACTIVITY_TIMEOUT"
+            dirty = True
+            continue
         active.append(row)
+
 
     if dirty:
         db.commit()
@@ -720,6 +733,49 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
     with _CHARGE_OFFICE_LOCK:
         active_rows = _prune_expired_db_sessions(db, station, now_dt)
         verified_rows = [r for r in active_rows if r.is_verified]
+        incoming_fnum = normalize_co_fnum(body.get("desk_officer_fnum"))
+
+        occupied_verified_desks = {int(r.desk_number) for r in verified_rows}
+        requested_desk_raw = body.get("desk_number")
+        if requested_desk_raw is not None and str(requested_desk_raw).strip().isdigit():
+            desk_number = int(str(requested_desk_raw).strip())
+        else:
+            own_row = next(
+                (r for r in verified_rows if incoming_fnum and normalize_co_fnum(r.desk_officer_fnum) == incoming_fnum),
+                None,
+            )
+            if own_row:
+                desk_number = int(own_row.desk_number)
+            else:
+                free = [
+                    i for i in range(1, CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS + 1)
+                    if i not in occupied_verified_desks
+                ]
+                desk_number = free[0] if free else 1
+
+        if desk_number < 1 or desk_number > CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS:
+            return {
+                "allowed": False,
+                "detail": f"Invalid Desk Number. Select Desk 1 to Desk {CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS}.",
+            }
+
+        if desk_number in occupied_verified_desks:
+            holder = next(r for r in verified_rows if int(r.desk_number) == desk_number)
+            if incoming_fnum and normalize_co_fnum(holder.desk_officer_fnum) == incoming_fnum:
+                holder.active = False
+                holder.ended_at = now_dt
+                holder.ended_reason = "SAME_OFFICER_RELOGIN"
+                verified_rows = [r for r in verified_rows if r.jti != holder.jti]
+                occupied_verified_desks.discard(desk_number)
+            else:
+                return {
+                    "allowed": False,
+                    "detail": (
+                        f"{station} DESK {desk_number} is already toggled and locked by "
+                        f"{holder.desk_officer_rank} {holder.desk_officer_name} ({holder.desk_officer_fnum}) "
+                        f"until {holder.shift_expires_at.strftime('%H:%M')} EAT. It cannot be toggled again until shift expiry or handover."
+                    ),
+                }
 
         if len(verified_rows) >= CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS:
             return {
@@ -730,22 +786,6 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
                 ),
             }
 
-        occupied_verified_desks = {int(r.desk_number) for r in verified_rows}
-        requested_desk_raw = body.get("desk_number")
-        if requested_desk_raw is not None and str(requested_desk_raw).strip().isdigit():
-            desk_number = int(str(requested_desk_raw).strip())
-        else:
-            free = [
-                i for i in range(1, CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS + 1)
-                if i not in occupied_verified_desks
-            ]
-            desk_number = free[0]
-
-        if desk_number < 1 or desk_number > CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS:
-            return {
-                "allowed": False,
-                "detail": f"Invalid Desk Number. Select Desk 1 to Desk {CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS}.",
-            }
 
         if desk_number in occupied_verified_desks:
             holder = next(r for r in verified_rows if int(r.desk_number) == desk_number)
@@ -1141,7 +1181,17 @@ def get_all_active_charge_office_stations(db: Session) -> List[Dict[str, Any]]:
             row.ended_reason = "12_HOUR_SHIFT_COMPLETED"
             dirty = True
             continue
+        if (
+            row.last_seen_at
+            and now_dt >= (row.last_seen_at + timedelta(minutes=CHARGE_OFFICE_IDLE_RELEASE_MINUTES))
+        ):
+            row.active = False
+            row.ended_at = now_dt
+            row.ended_reason = "SESSION_INACTIVITY_TIMEOUT"
+            dirty = True
+            continue
         grouped.setdefault(row.station, []).append(row)
+
 
     if dirty:
         db.commit()
