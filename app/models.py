@@ -290,10 +290,11 @@ class Users(Base):
     phone = Column(String, nullable=True)
     hashed_password = Column(String, nullable=False)
     role = Column(String, default="USER")
+    status = Column(String(32), default="ACTIVE", nullable=False)
     is_approved = Column(Boolean, default=False)
     profile_photo_path = Column(String, nullable=True)
     created_at = Column(DateTime, default=get_eat_time)
-    permissions = Column(JSON, default={})
+    permissions = Column(JSON, default=dict)
     last_active_at = Column(DateTime, nullable=True)
     comments = Column(Text, nullable=True) 
     policy_accepted = Column(Boolean, default=False, nullable=False)
@@ -763,6 +764,7 @@ ChargeOfficeShiftStates = ChargeOfficeShiftState
 
 class PrisonerPropertyAPP(Base):
     __tablename__ = "prisoner_property_app"
+    __table_args__ = {'extend_existing': True}
 
     id = Column(Integer, primary_key=True, index=True)  # Serves as SN
     report_id = Column(Integer, index=True, nullable=True)

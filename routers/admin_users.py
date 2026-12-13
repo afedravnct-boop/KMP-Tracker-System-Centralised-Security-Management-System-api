@@ -1263,10 +1263,14 @@ def heartbeat(db: Session = Depends(get_db), current_user: models.Users = Depend
         eat_tz = pytz.timezone('Africa/Nairobi')
         current_user.last_active_at = datetime.now(eat_tz).replace(tzinfo=None)
         db.commit()
-        return {"status": "alive"}
+
+        from app.core import security
+        new_token = security.create_access_token(data={"sub": current_user.fnum})
+        return {"status": "alive", "access_token": new_token}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.get("/users/online")
 def get_online_users(db: Session = Depends(get_db), current_user: models.Users = Depends(get_current_user)):

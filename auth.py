@@ -235,22 +235,20 @@ def get_current_user(
     if user is None:
         raise credentials_exception
 
-    user_role = str(user.role).strip().upper()
+    user_role = str(user.role or "").strip().upper()
+    user_status = str(getattr(user, "status", "") or "").strip().upper()
+
+    if user_status == "BLOCKED":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access Denied: Account is currently blocked pending Command/Super Admin review."
+        )
 
     if user_role == "REVOKED" or not user.is_approved:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access Denied: Account is revoked or pending approval."
         )
-
-    if is_charge_office_user(user):
-        co_jti = payload.get("co_jti")
-        matched = validate_active_charge_office_session(db, user, co_jti)
-        if co_jti and not matched:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Charge Office 12-hour shift window completed or shift handed over. Please sign in to start a shift."
-            )
         setattr(user, "_charge_office_session", matched)
         setattr(user, "_charge_office_oc", resolve_station_oc_from_nominal_roll(db, user.station, user.region))
 
@@ -339,12 +337,14 @@ def get_current_user(
     if not is_lockdown_exempt(user):
         ConfigModel = getattr(models, 'SystemConfig', None)
         if ConfigModel:
+            user_reg = (user.region or "").strip().upper()
+            user_stn = (user.station or "").strip().upper()
             active_locks = db.query(ConfigModel).filter(
                 ConfigModel.config_value == 'ACTIVE',
                 or_(
                     ConfigModel.config_key == 'LOCKDOWN_SYSTEM',
-                    ConfigModel.config_key == f"LOCKDOWN_REGION_{func.upper(user.region)}",
-                    ConfigModel.config_key == f"LOCKDOWN_STATION_{func.upper(user.station)}"
+                    ConfigModel.config_key == f"LOCKDOWN_REGION_{user_reg}",
+                    ConfigModel.config_key == f"LOCKDOWN_STATION_{user_stn}"
                 )
             ).all()
 
@@ -1426,6 +1426,7 @@ def log_frontend_session_activity(
 def log_user_logout(
     request: Request,
     token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(database.get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
@@ -1440,7 +1441,7 @@ def log_user_logout(
         current_sess = getattr(current_user, "_charge_office_session", None)
         if current_sess and current_sess.get("officer_signature"):
             desk_sig = f" [{current_sess['officer_signature']}]"
-        close_charge_office_session(current_user, co_jti, reason="LOGOUT")
+        close_charge_office_session(db, current_user, co_jti, reason="LOGOUT")
 
     log_independent_activity(
         logs_db=logs_db,
@@ -1450,7 +1451,6 @@ def log_user_logout(
         details=f"Officer {current_user.fnum}{desk_sig} {current_user.rank or ''} {current_user.name or ''} securely logged out.".strip()
     )
     return {"status": "success", "message": "Logout recorded."}
-
 
 @router.post("/log-timeout")
 @router.post("/api/auth/log-timeout")

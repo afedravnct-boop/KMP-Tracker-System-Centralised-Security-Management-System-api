@@ -377,7 +377,7 @@ def health_check():
 try:
     models.Base.metadata.create_all(bind=engine, checkfirst=True)
     with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMP"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'ACTIVE'"))
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS charge_office_desk_sessions (
                 id SERIAL PRIMARY KEY,
@@ -503,12 +503,15 @@ def enforce_system_lockdown(db: Session, current_user: models.Users):
     if not ConfigModel:
         return
 
+    user_reg = (current_user.region or "").strip().upper()
+    user_stn = (current_user.station or "").strip().upper()
+
     active_locks = db.query(ConfigModel).filter(
         ConfigModel.config_value == 'ACTIVE',
         or_(
             ConfigModel.config_key == 'LOCKDOWN_SYSTEM',
-            ConfigModel.config_key == f"LOCKDOWN_REGION_{func.upper(current_user.region)}",
-            ConfigModel.config_key == f"LOCKDOWN_STATION_{func.upper(current_user.station)}"
+            ConfigModel.config_key == f"LOCKDOWN_REGION_{user_reg}",
+            ConfigModel.config_key == f"LOCKDOWN_STATION_{user_stn}"
         )
     ).all()
 
@@ -518,6 +521,7 @@ def enforce_system_lockdown(db: Session, current_user: models.Users):
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"🚨 SECURITY LOCKDOWN ACTIVE: System operations for your jurisdiction are currently frozen by High Command [{highest_lock}]. Access is restricted to Supreme Command."
         )
+
 
 def get_secure_current_user(
     db: Session = Depends(get_db), 
@@ -731,15 +735,21 @@ def heartbeat(
                     func.trim(func.upper(models.Users.fnum)) == str(token_fnum).strip().upper()
                 ).first()
         except JWTError:
-            pass
-
-    if not user and payload and payload.fnum:
-        user = db.query(models.Users).filter(
-            func.trim(func.upper(models.Users.fnum)) == str(payload.fnum).strip().upper()
-        ).first()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session token expired or invalid. Please sign in again."
+            )
 
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid session credentials")
+
+    user_role = (user.role or "").strip().upper()
+    user_status = (getattr(user, "status", "") or "").strip().upper()
+    if not user.is_approved or user_role == "REVOKED" or user_status == "BLOCKED":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account access has been blocked or revoked by Command."
+        )
 
     try:
         eat_tz = pytz.timezone('Africa/Nairobi')
@@ -794,16 +804,19 @@ def heartbeat(
 
 
 @app.get("/api/v1/users/online")
-def get_online_users(db: Session = Depends(database.get_db)):
+def get_online_users(
+    db: Session = Depends(database.get_db),
+    current_user: models.Users = Depends(get_current_user)
+):
     eat_tz = pytz.timezone('Africa/Nairobi')
     now_eat = datetime.now(eat_tz).replace(tzinfo=None)
     threshold = now_eat - timedelta(minutes=2)
-    
+
     active_users = db.query(models.Users).filter(
         models.Users.is_approved == True,
         models.Users.last_active_at >= threshold
     ).all()
-    
+
     return [
         {
             "fnum": u.fnum,
@@ -822,6 +835,7 @@ def get_online_users(db: Session = Depends(database.get_db)):
             "permissions": u.permissions
         } for u in active_users
     ]
+
 
 # ====================================================================
 # 6. FULLY DYNAMIC INTELLIGENCE & EVENT-DRIVEN SCHEDULER

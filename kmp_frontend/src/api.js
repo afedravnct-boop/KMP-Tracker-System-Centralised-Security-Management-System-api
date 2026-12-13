@@ -220,11 +220,14 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     if (retries > 0) {
       isRefreshing = true;
       try {
-        const hbCheck = await fetch(`${BASE_URL}/api/v1/users/heartbeat`, {
+        const hbCheck = await fetch(`${BASE_URL}/api/v1/admin/users/heartbeat`, {
+          method: 'POST',
           headers: { 'Authorization': `Bearer ${currentToken}` },
           credentials: 'include',
           signal: activeSessionController.signal
         });
+
+
 
         if (hbCheck.status === 401 || hbCheck.status === 403) {
           isRefreshing = false;
@@ -245,6 +248,19 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
       }
       isRefreshing = false;
     }
+
+        if (hbCheck.ok) {
+          const hbData = await hbCheck.json().catch(() => ({}));
+          const activeToken = hbData.access_token || currentToken;
+          if (hbData.access_token) {
+            setAuthSession(hbData.access_token, currentFNum);
+          }
+          isRefreshing = false;
+          processQueue(null, activeToken);
+          headers['Authorization'] = `Bearer ${activeToken}`;
+          return fetch(url, { ...options, headers, credentials: 'include', signal: options.signal || activeSessionController.signal });
+        }
+
 
     console.warn("🔒 Verified Session Expiration. Routing to secure lock.");
     clearAuthSession();

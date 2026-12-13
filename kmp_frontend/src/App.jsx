@@ -1086,7 +1086,7 @@ const GrandTotalBreakdownModal = ({ isOpen, onClose, allSubmissions, grandTotals
   );
 };
 
-const WorkspaceSecurityCurtain = () => {
+const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
   const [isWorkspaceIdle, setIsWorkspaceIdle] = useState(false);
   const [isReadingMode, setIsReadingMode] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
@@ -1160,12 +1160,10 @@ const WorkspaceSecurityCurtain = () => {
       await authFetch('/api/v1/auth/log-timeout', { method: 'POST' });
     } catch (e) {}
 
-    localStorage.removeItem('kmp_authToken');
-    localStorage.removeItem('kmp_currentUser');
-    localStorage.removeItem('kmp_currentPage');
-    sessionStorage.clear();
+    clearAuthSession();
     window.location.replace('/');
   };
+
 
   if (!isWorkspaceIdle && !showIdleWarning && !isTimedOut) {
     return (
@@ -1301,18 +1299,40 @@ const WorkspaceSecurityCurtain = () => {
               <p className="text-xs sm:text-sm text-slate-600 leading-relaxed font-medium mb-6">
                 Your session will expire in <span className="font-bold text-red-600">{idleCountdown}s</span> due to inactivity. Click below to continue working.
               </p>
-              <button 
+              <button
                 type="button"
-                onClick={() => {
+                onClick={async (e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+
                   activityRef.current = Date.now();
-                  setShowIdleWarning(false);
                   setIdleCountdown(60);
+                  setIsTimedOut(false);
+                  setShowIdleWarning(false);
                   setIsWorkspaceIdle(false);
+
+                  try {
+                    const res = await authFetch('/api/v1/users/heartbeat', { method: 'POST' });
+                    if (res.ok) {
+                      const data = await res.json().catch(() => ({}));
+                      const renewedToken = data.new_token || data.access_token || getAuthToken();
+                      if (renewedToken && currentUser?.fnum) {
+                        setAuthSession(renewedToken, currentUser.fnum);
+                      }
+                    }
+                  } catch (err) {
+                    console.warn('Session renewal ping failed:', err);
+                  }
+
+                  if (typeof onSessionContinued === 'function') {
+                    onSessionContinued();
+                  }
                 }}
                 className="w-full py-3.5 bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl shadow-md transition cursor-pointer"
               >
                 Continue Session
               </button>
+
             </>
           )}
         </div>
@@ -1901,6 +1921,8 @@ const App = () => {
   const [isViewingConsolidated, setIsViewingConsolidated] = useState(false);
   const [consolidatedData, setConsolidatedData] = useState(null);
   const [adminCommsData, setAdminCommsData] = useState([]);  
+  const [sessionReloadTick, setSessionReloadTick] = useState(0);
+
 
   const [filterRegion, setFilterRegion] = useState('ALL REGIONS');
   const [filterStation, setFilterStation] = useState('ALL STATIONS');
@@ -2203,8 +2225,13 @@ const App = () => {
       if (document.hidden || !hasValidSession()) return;
       if (fetchInFlightRef.current || Date.now() < fetchBackoffUntilRef.current) return;
 
-      const isUserIdle = (Date.now() - lastActivityRef.current) > 60000;
-      if (isUserIdle) return;
+const forceReload = sessionReloadTick > 0;
+const isUserIdle = !forceReload && (Date.now() - lastActivityRef.current) > 60000;
+if (isUserIdle) return;
+if (forceReload) {
+  fetchBackoffUntilRef.current = 0;
+}
+
 
       fetchInFlightRef.current = true;
       try {
@@ -2335,7 +2362,7 @@ const App = () => {
       clearInterval(pollingInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [currentUser?.fnum, currentUser?.is_desk_verified, isInitializing]);
+  }, [currentUser?.fnum, currentUser?.is_desk_verified, isInitializing, sessionReloadTick]);
 
 
   const handleSecureLogout = async () => {
@@ -3020,7 +3047,16 @@ const App = () => {
         />
       </DashboardLayout>
 
-      <WorkspaceSecurityCurtain />
+      <WorkspaceSecurityCurtain
+        currentUser={currentUser}
+        onSessionContinued={() => {
+          lastActivityRef.current = Date.now();
+          fetchBackoffUntilRef.current = 0;
+          fetchInFlightRef.current = false;
+          setSessionReloadTick((t) => t + 1);
+       }}
+      />
+
     </>
   );
 };
