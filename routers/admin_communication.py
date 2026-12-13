@@ -113,6 +113,90 @@ def _is_charge_office_account(user) -> bool:
         or fnum.startswith("CO_")
     )
 
+def _is_admin_tier_account(user) -> bool:
+    if _is_charge_office_account(user):
+        return False
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    reg = str(getattr(user, "region", "") or "").strip().upper()
+    admin_roles = {
+        "SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "ADMIN",
+        "RPC", "DEPUTY_RPC", "DEPUTY COMMANDER",
+        "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN",
+        "STATION_ADMIN", "DIVISION_ADMIN", "DPC", "OC_STATION",
+        "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER",
+    }
+    admin_keywords = (
+        "COMMANDER", "RPC", "DPC", "OC ", "O/C", "ADMIN", "HEAD", "DIRECTOR", "IGP", "DIGP"
+    )
+    return (
+        role in admin_roles
+        or reg in {"KMP HEADQUARTERS", "POLICE HEADQUARTERS"}
+        or any(kw in pos for kw in admin_keywords)
+    )
+
+
+def _resolve_charge_office_admin_tier_fnums(db: Session, current_user) -> List[str]:
+    """Resolves Station/Division Command, Regional Command, KMP HQ, and Super Admins for a Charge Office."""
+    user_reg = str(getattr(current_user, "region", "") or "").strip().upper()
+    user_stn = str(getattr(current_user, "station", "") or "").strip().upper()
+    user_fnum = str(getattr(current_user, "fnum", "") or "").strip().upper()
+
+    co_inferred = ""
+    if "-" in user_fnum:
+        co_inferred = user_fnum.split("-", 1)[1].strip()
+    elif "_" in user_fnum:
+        co_inferred = user_fnum.split("_", 1)[1].strip()
+
+    norm_desk_stn = _normalize_station_name(user_stn or co_inferred)
+
+    # Include parent division if this is a sub-station (e.g., SEETA -> MUKONO)
+    jurisdiction_stations = {norm_desk_stn} if norm_desk_stn else set()
+    for div_name, subs in DIVISION_SUB_STATIONS.items():
+        if any(_normalize_station_name(s) == norm_desk_stn for s in subs):
+            jurisdiction_stations.add(_normalize_station_name(div_name))
+
+    # Infer region from hierarchy if user.region is blank
+    if not user_reg and norm_desk_stn:
+        for reg_name, stns in REGIONAL_HIERARCHY.items():
+            if any(_normalize_station_name(s) == norm_desk_stn for s in stns):
+                user_reg = reg_name
+                break
+
+    all_active = db.query(models.Users).filter(
+        models.Users.is_approved == True,
+        models.Users.role != "REVOKED",
+    ).all()
+
+    matched_fnums = []
+    for u in all_active:
+        u_fnum = str(getattr(u, "fnum", "") or "").strip().upper()
+        if not u_fnum or u_fnum == user_fnum or not _is_admin_tier_account(u):
+            continue
+
+        u_role = str(getattr(u, "role", "") or "").strip().upper()
+        u_reg = str(getattr(u, "region", "") or "").strip().upper()
+        u_stn = _normalize_station_name(getattr(u, "station", "") or "")
+
+        # 1. Super Admins & KMP/Police HQ Command
+        if u_role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"} or u_reg in {"KMP HEADQUARTERS", "POLICE HEADQUARTERS"}:
+            matched_fnums.append(u_fnum)
+            continue
+
+        # 2. Regional Command for this Charge Office's region
+        if user_reg and u_reg == user_reg and (
+            u_role in {"RPC", "DEPUTY_RPC", "DEPUTY COMMANDER", "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN", "SYSTEM_MANAGER"}
+            or "HEADQUARTERS" in str(getattr(u, "station", "") or "").upper()
+        ):
+            matched_fnums.append(u_fnum)
+            continue
+
+        # 3. Station / Division Command covering this Charge Office
+        if jurisdiction_stations and u_stn in jurisdiction_stations:
+            matched_fnums.append(u_fnum)
+
+    return sorted(set(matched_fnums))
+
 
 def _extract_alert_stations(target_fnum_raw) -> List[str]:
     if not target_fnum_raw:
@@ -591,11 +675,22 @@ def create_admin_communication(
                     reason = t_perms.get("absence_reason", "On Official Leave")
                     absence_notices.append(f"Notice: {tu.rank} {tu.name} ({tu.fnum}) is currently away ({reason}). Communication routed to acting delegate.")
 
-        if not is_regional_admin_or_above(current_user) and comm.target_audience in ["ALL_USERS", "RPC_ONLY", "ADMINS_ONLY"]:
-            if comm.target_audience not in ["SPECIFIC_REGION", "SPECIFIC_USER"]:
-                raise HTTPException(status_code=403, detail="Standard regional officers cannot broadcast universally. Scope restricted to region/station.")
+        if comm.target_audience == "MY_ADMIN_TIERS":
+            admin_tier_fnums = _resolve_charge_office_admin_tier_fnums(db, current_user)
+            if not admin_tier_fnums:
+                raise HTTPException(status_code=404, detail="No active administration-tier officers found for this station/region.")
+            target_fnum_val = ",".join(admin_tier_fnums)
+            if not comm.target_region or comm.target_region == "ALL":
+                comm.target_region = (getattr(current_user, "region", None) or "KMP").strip().upper()
 
-        if pos in ["IGP", "DIGP"]:
+        if not is_regional_admin_or_above(current_user) and comm.target_audience in [
+            "ALL_USERS", "RPC_ONLY", "ADMINS_ONLY", "ALL_CHARGE_OFFICES", "REGION_CHARGE_OFFICES"
+        ]:
+            raise HTTPException(status_code=403, detail="Only regional/HQ command can broadcast to that audience.")
+
+        if _is_charge_office_account(current_user):
+            origin_tag = f"UPF/OPS/{reg}/{stat}/CO"
+        elif pos in ["IGP", "DIGP"]:
             origin_tag = "UPF/HQTRS/GENPOL"
         elif "DIRECTOR OPS" in pos or "DIRECTOR OPERATIONS" in pos:
             origin_tag = "UPF/HQTRS/DIR/OPS"
@@ -612,6 +707,7 @@ def create_admin_communication(
         else:
             clean_pos_stat = f"{pos.replace(' ', '')}{stat}"
             origin_tag = f"UPF/OPS/{reg}/DHQTRS/{clean_pos_stat}"
+
              
         count = db.query(CommModel).filter(CommModel.msg_ref.like(f"{origin_tag}/%")).count()
         generated_msg_ref = f"{origin_tag}/{count + 1:03d}"
@@ -671,6 +767,7 @@ def create_admin_communication(
             elif comm.target_audience == 'SPECIFIC_USER' and target_fnum_val: 
                 target_fnums = [f.strip().upper() for f in str(target_fnum_val).split(',') if f.strip()]
                 query = query.filter(func.upper(models.Users.fnum).in_(target_fnums))
+
              
             raw_emails = [u[0] for u in query.all() if u[0] and "@" in u[0]]
             
@@ -732,10 +829,20 @@ def _build_base_visibility_conditions(CommModel, current_user):
         CommModel.sender_fnum == current_user.fnum,
         CommModel.message_type == "COMPLIANCE_ALERT",
         and_(
-            CommModel.target_audience == "SPECIFIC_USER",
+            CommModel.target_audience.in_(["SPECIFIC_USER", "MY_ADMIN_TIERS"]),
             or_(*individual_match_conditions)
         )
     ]
+
+    if _is_charge_office_account(current_user):
+        visibility_conditions.append(CommModel.target_audience == "ALL_CHARGE_OFFICES")
+        if user_region:
+            visibility_conditions.append(
+                and_(
+                    CommModel.target_audience == "REGION_CHARGE_OFFICES",
+                    func.upper(CommModel.target_region) == user_region
+                )
+            )
 
     if check_global_view(current_user):
         visibility_conditions.append(
@@ -746,7 +853,9 @@ def _build_base_visibility_conditions(CommModel, current_user):
                 CommModel.target_audience == "ADMINS_ONLY",
                 CommModel.target_audience == "RPC_ONLY",
                 CommModel.target_audience == "REGIONAL_BROADCAST",
-                CommModel.target_audience == "SPECIFIC_REGION"
+                CommModel.target_audience == "SPECIFIC_REGION",
+                CommModel.target_audience == "ALL_CHARGE_OFFICES",
+                CommModel.target_audience == "REGION_CHARGE_OFFICES",
             )
         )
     else:
@@ -769,6 +878,7 @@ def _build_base_visibility_conditions(CommModel, current_user):
             visibility_conditions.append(CommModel.target_audience == "ADMINS_ONLY")
         if user_role in ["RPC", "DEPUTY COMMANDER"]:
             visibility_conditions.append(CommModel.target_audience.in_(["RPC_ONLY", "ADMINS_ONLY"]))
+
 
     return visibility_conditions
 

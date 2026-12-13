@@ -276,6 +276,255 @@ def verify_admin_delegation(current_user: models.Users, db: Session):
         "region": current_user.region
     }
 
+def _parse_perms_dict(user: models.Users) -> dict:
+    perms = getattr(user, "permissions", None) or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
+    return perms if isinstance(perms, dict) else {}
+
+
+def is_charge_office_account(user: models.Users) -> bool:
+    role = (getattr(user, "role", None) or "").strip().upper()
+    pos = (getattr(user, "position", None) or "").strip().upper()
+    fnum = (getattr(user, "fnum", None) or "").strip().upper()
+    return (
+        role in ("CHARGE_OFFICE", "STATION_CHARGE_OFFICE", "CO_DESK")
+        or "CHARGE OFFICE" in pos
+        or fnum.startswith("CO-")
+        or fnum.startswith("CO_")
+    )
+
+
+def is_rpc_or_deputy_rpc(user: models.Users) -> bool:
+    role = (getattr(user, "role", None) or "").strip().upper()
+    pos = (getattr(user, "position", None) or "").strip().upper()
+    return (
+        role in ("RPC", "DEPUTY_RPC", "DEPUTY COMMANDER")
+        or "RPC" in pos
+    )
+
+
+def is_established_by_super_admin(target_user: models.Users, db: Session) -> bool:
+    """Checks if an account or Charge Office desk was created/established by a Super Admin."""
+    perms = _parse_perms_dict(target_user)
+    if perms.get("_established_by_super_admin") is True:
+        return True
+    if str(perms.get("created_by_role", "")).strip().upper() == "SUPER_ADMIN":
+        return True
+    if "A/2408" in str(perms.get("created_by", "")).strip().upper():
+        return True
+
+    # Check created_by column if present on model
+    created_by_col = str(getattr(target_user, "created_by", "") or "").strip().upper()
+    if created_by_col:
+        if "A/2408" in created_by_col:
+            return True
+        creator = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == created_by_col).first()
+        if creator and (creator.role or "").strip().upper() == "SUPER_ADMIN":
+            return True
+
+    # Check audit history for creation/approval by Super Admin
+    audit_history = perms.get("_audit_history", [])
+    if isinstance(audit_history, list):
+        for entry in audit_history:
+            if str(entry.get("action", "")).upper() in ("ACCOUNT_CREATED", "ACCOUNT_APPROVED", "DESK_CREATED", "REGISTER"):
+                actor = str(entry.get("actor", "")).strip().upper()
+                if "A/2408" in actor:
+                    return True
+                actor_user = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == actor).first()
+                if actor_user and (actor_user.role or "").strip().upper() == "SUPER_ADMIN":
+                    return True
+
+    # Charge Office terminals are system-established under Super Admin authority by default
+    if is_charge_office_account(target_user):
+        return True
+
+    return False
+
+
+def _enforce_target_jurisdiction(current_user: models.Users, target_user: models.Users, delegation: dict):
+    """Ensures non-global admins only act within their region (regional admins) or station (station admins)."""
+    if delegation["is_global"]:
+        return
+
+    user_role = (current_user.role or "").strip().upper()
+    user_pos = (current_user.position or "").strip().upper()
+    is_regional = (
+        user_role in ("RPC", "DEPUTY_RPC", "DEPUTY COMMANDER", "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN", "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER")
+        or "RPC" in user_pos
+        or delegation.get("scope_level") == "REGIONAL"
+    )
+
+    if is_regional:
+        if not current_user.region or not target_user.region or target_user.region.strip().upper() != current_user.region.strip().upper():
+            raise HTTPException(status_code=403, detail="Delegation Denied: Officer/desk belongs outside your regional command scope.")
+    else:
+        if not current_user.station or not target_user.station or target_user.station.strip().upper() != current_user.station.strip().upper():
+            raise HTTPException(status_code=403, detail="Delegation Denied: Officer/desk belongs outside your station jurisdiction.")
+
+
+def get_revocation_review_recipients(db: Session, target_region: Optional[str]) -> Dict[str, List[str]]:
+    """
+    Fetches FNums and Emails for:
+    RPC, Deputy RPC (of target region), KMP Commander, Deputy KMP Commander,
+    KMP Admin, Assistant Super Admin, and Super Admin.
+    """
+    clean_region = (target_region or "").strip().upper()
+    active_users = db.query(models.Users).filter(
+        models.Users.is_approved == True,
+        models.Users.role != "REVOKED"
+    ).all()
+
+    fnums = set()
+    emails = set()
+
+    for u in active_users:
+        u_fnum = (u.fnum or "").strip().upper()
+        u_role = (u.role or "").strip().upper()
+        u_pos = (u.position or "").strip().upper()
+        u_reg = (u.region or "").strip().upper()
+
+        is_hq_reviewer = (
+            u_role in ("SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "KMP_ADMIN", "ADMIN_KMP", "COMD_KMP", "DEPUTY_COMD_KMP")
+            or "A/2408" in u_fnum
+            or "SUPER ADMIN" in u_pos
+            or "ASSISTANT SUPER ADMIN" in u_pos
+            or "KMP COMMANDER" in u_pos
+            or "DEPUTY KMP COMMANDER" in u_pos
+            or "KMP ADMIN" in u_pos
+            or "ADMIN KMP" in u_pos
+        )
+
+        is_regional_rpc = (
+            (u_role in ("RPC", "DEPUTY_RPC", "DEPUTY COMMANDER") or "RPC" in u_pos)
+            and (not clean_region or u_reg == clean_region)
+        )
+
+        if is_hq_reviewer or is_regional_rpc:
+            if u_fnum:
+                fnums.add(u_fnum)
+            if u.email and "@" in u.email:
+                emails.add(u.email.strip())
+
+    return {"fnums": sorted(fnums), "emails": sorted(emails)}
+
+
+def dispatch_revocation_recommendation_alert(
+    db: Session,
+    background_tasks: BackgroundTasks,
+    actor: models.Users,
+    target_user: models.Users,
+    reason: str,
+    action_label: str = "ACCESS BLOCKED & RECOMMENDED FOR REVOCATION"
+):
+    """Sends in-app Command Communication + SMTP Email to RPC, Deputy RPC, KMP Command, Asst. Super Admin, and Super Admin."""
+    recipients = get_revocation_review_recipients(db, target_user.region)
+    eat_tz = pytz.timezone("Africa/Nairobi")
+    now_eat = datetime.now(eat_tz).replace(tzinfo=None)
+    now_str = datetime.now(eat_tz).strftime("%A, %d %b %Y @ %H:%M:%S EAT")
+
+    subject = f"🚨 {action_label}: {target_user.fnum} ({target_user.name})"
+    html_body = f"""
+    <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #fecaca; border-left: 5px solid #dc2626; border-radius: 8px; background: #fff;">
+        <h2 style="color: #b91c1c; margin-top: 0;">{action_label}</h2>
+        <p><strong>{actor.rank or ''} {actor.name} ({actor.fnum})</strong> [{actor.role} — {actor.station}, {actor.region}] has placed an access block and submitted a formal recommendation for revocation:</p>
+        <ul style="line-height: 1.7; background: #f8fafc; padding: 14px 28px; border-radius: 6px; border: 1px solid #e2e8f0;">
+            <li><strong>Target Account:</strong> {target_user.fnum} — {target_user.rank or ''} {target_user.name}</li>
+            <li><strong>Account Type / Role:</strong> {target_user.role} ({'Charge Office Terminal' if is_charge_office_account(target_user) else 'Officer Account'})</li>
+            <li><strong>Station / Region:</strong> {target_user.station} / {target_user.region}</li>
+            <li><strong>Stated Reason / Intention:</strong> {reason}</li>
+            <li><strong>Timestamp:</strong> {now_str}</li>
+        </ul>
+        <p style="font-size: 12px; color: #334155;">
+            <strong>Governance Rule:</strong> Accounts established by the Super Admin (including Charge Office terminals) cannot be revoked or deleted directly by regional users.
+            The account is currently <strong>BLOCKED</strong> pending <strong>Super Admin acknowledgment</strong> before any permanent revocation or deletion can occur.
+        </p>
+    </div>
+    """
+
+    CommModel = getattr(models, "Admin_Communication", getattr(models, "AdminCommunication", None))
+    if CommModel and recipients["fnums"]:
+        comm_entry = CommModel(
+            msg_ref=f"UPF/SEC/REV-REC/{now_eat.strftime('%Y%m%d%H%M%S')}",
+            sender_fnum=actor.fnum,
+            sender_name=f"{actor.fnum}, {actor.rank or ''}, {actor.name} ({actor.station})",
+            target_audience="SPECIFIC_USER",
+            target_region=target_user.region or "KMP HEADQUARTERS",
+            target_fnum=",".join(recipients["fnums"]),
+            message_type="CRITICAL_ALERT",
+            subject=subject,
+            message=html_body,
+            created_at=now_eat
+        )
+        db.add(comm_entry)
+
+    if recipients["emails"]:
+        background_tasks.add_task(send_email_notification, recipients["emails"], subject, html_body)
+
+
+def apply_regional_access_block(
+    db: Session,
+    logs_db: Session,
+    background_tasks: BackgroundTasks,
+    current_user: models.Users,
+    target_user: models.Users,
+    reason: str
+):
+    """Blocks access without deleting or permanently revoking, and notifies Super Admin + Command Chain."""
+    eat_tz = pytz.timezone("Africa/Nairobi")
+    now_iso = datetime.now(eat_tz).isoformat()
+
+    perms = _parse_perms_dict(target_user)
+    perms["_access_block"] = {
+        "is_blocked": True,
+        "blocked_by_fnum": (current_user.fnum or "").strip().upper(),
+        "blocked_by_name": current_user.name,
+        "blocked_by_role": current_user.role,
+        "reason": reason,
+        "blocked_at": now_iso
+    }
+    perms["_revocation_recommendation"] = {
+        "status": "PENDING_SUPER_ADMIN_ACK",
+        "recommended_by_fnum": (current_user.fnum or "").strip().upper(),
+        "recommended_by_name": current_user.name,
+        "recommended_by_role": current_user.role,
+        "recommended_by_region": current_user.region,
+        "reason": reason,
+        "recommended_at": now_iso,
+        "acknowledged_by": None,
+        "acknowledged_at": None
+    }
+
+    target_user.permissions = perms
+    target_user.is_approved = False
+    if hasattr(target_user, "status"):
+        target_user.status = "BLOCKED"
+    if hasattr(target_user, "is_active"):
+        target_user.is_active = False
+
+    append_user_audit_event(
+        target_user,
+        "ACCESS_BLOCKED_REVOCATION_RECOMMENDED",
+        current_user.fnum,
+        f"Access blocked by {current_user.fnum} ({current_user.role}). Recommended for revocation to Super Admin & Command Chain. Reason: {reason}"
+    )
+    flag_modified(target_user, "permissions")
+
+    dispatch_revocation_recommendation_alert(db, background_tasks, current_user, target_user, reason)
+    db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="BLOCK",
+        module="USER_ACCOUNTS",
+        target_id=target_user.fnum,
+        changes_summary=f"{current_user.fnum} blocked {target_user.fnum} and sent revocation recommendation to Super Admin & Command Chain. Reason: {reason}"
+    )
+
 # 1. PENDING USERS ROSTER
 @router.get("/pending-users")
 @router.get("/users/pending")
@@ -356,7 +605,16 @@ def approve_pending_user(
     if hasattr(target_user, 'is_active'):
         target_user.is_active = True
 
+    if (current_user.role or "").strip().upper() == "SUPER_ADMIN" or "A/2408" in (current_user.fnum or "").upper():
+        u_perms = _parse_perms_dict(target_user)
+        u_perms["_established_by_super_admin"] = True
+        u_perms["created_by"] = (current_user.fnum or "").strip().upper()
+        u_perms["created_by_role"] = "SUPER_ADMIN"
+        target_user.permissions = u_perms
+
     append_user_audit_event(target_user, "ACCOUNT_APPROVED", current_user.fnum, f"Account successfully approved and authorized by {current_user.fnum}")
+    flag_modified(target_user, "permissions")
+
 
     db.commit()
 
@@ -385,7 +643,17 @@ def get_all_active_users(
     current_user: models.Users = Depends(get_current_user)
 ):
     try:
-        query = db.query(models.Users).filter(models.Users.is_approved == True)
+        if hasattr(models.Users, "status"):
+            query = db.query(models.Users).filter(
+                or_(
+                    models.Users.is_approved == True,
+                    func.upper(models.Users.status) == "BLOCKED"
+                )
+            )
+        else:
+            query = db.query(models.Users).filter(models.Users.is_approved == True)
+
+
         delegation = verify_admin_delegation(current_user, db)
         
         if not delegation["is_global"]:
@@ -426,6 +694,7 @@ def get_all_active_users(
 @router.put("/users/{fnum:path}/access")
 def update_user_access(
     fnum: str,
+    background_tasks: BackgroundTasks,
     payload: dict = Body(...),
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
@@ -441,11 +710,32 @@ def update_user_access(
     if not target_user:
         raise HTTPException(status_code=404, detail=f"User {clean_fnum} not found.")
 
-    if not delegation["is_global"]:
-        if target_user.station and current_user.station and target_user.station.upper() != current_user.station.upper():
-            raise HTTPException(status_code=403, detail="Delegation Denied: Officer is outside your station jurisdiction.")
+    _enforce_target_jurisdiction(current_user, target_user, delegation)
+
+    actor_role = (current_user.role or "").strip().upper()
+    is_super_admin = actor_role == "SUPER_ADMIN" or "A/2408" in (current_user.fnum or "").upper()
+    is_protected_account = is_charge_office_account(target_user) or is_established_by_super_admin(target_user, db)
+    exempt_regional_commander = is_super_admin or is_rpc_or_deputy_rpc(current_user)
+
+    attempting_revocation_or_block = (
+        str(payload.get("role", "")).strip().upper() == "REVOKED"
+        or payload.get("is_approved") is False
+    )
+    if attempting_revocation_or_block and is_protected_account and not exempt_regional_commander:
+        block_reason = str(payload.get("reason") or "Access blocked via access matrix; recommended for revocation.").strip()
+        apply_regional_access_block(db, logs_db, background_tasks, current_user, target_user, block_reason)
+        return {
+            "status": "blocked_pending_acknowledgment",
+            "requires_super_admin_ack": True,
+            "message": f"Account {clean_fnum} is protected (established by Super Admin / Charge Office). Access has been BLOCKED and a revocation recommendation was sent to RPC, Deputy RPC, KMP Command, Assistant Super Admin, and Super Admin."
+        }
 
     if "role" in payload:
+        if is_charge_office_account(target_user) and not is_super_admin:
+            raise HTTPException(
+                status_code=403,
+                detail="Security Violation: Charge Office terminal roles cannot be altered by regional users."
+            )
         old_role = target_user.role
         target_user.role = payload["role"]
         if old_role != payload["role"]:
@@ -453,6 +743,8 @@ def update_user_access(
 
     if "is_approved" in payload:
         target_user.is_approved = payload["is_approved"]
+
+
 
     if "permissions" in payload:
         new_perms = payload["permissions"]
@@ -505,10 +797,16 @@ def update_user_access(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail=f"Security Violation: Clearance '{perm_key}' was locked by a superior command authority. You lack sufficient clearance rank to reinstate it."
                         )
-                
+
                 if perm_key in clearance_locks:
+
                     del clearance_locks[perm_key]
                 append_user_audit_event(target_user, "PERMISSION_REINSTATED", actor_fnum, f"Granular clearance '{perm_key}' was checked/reinstated.")
+
+        # Preserve all internal system metadata (_established_by_super_admin, _imprinted_oc_station, _access_block, _revocation_recommendation, etc.)
+        for meta_key, meta_val in current_perms.items():
+            if meta_key.startswith("_") or meta_key in ("created_by", "created_by_role"):
+                new_perms[meta_key] = meta_val
 
         new_perms["_clearance_locks"] = clearance_locks
         new_perms["_audit_history"] = current_perms.get("_audit_history", [])
@@ -520,8 +818,10 @@ def update_user_access(
                     detail="Security Violation: Only Principal Super Admins, Super Admins, Assistant Super Admins, KMP Commanders, Deputy KMP Commanders, and KMP Admin Officers can grant Global Full Access / Bypass Clearance."
                 )
         target_user.permissions = new_perms
+        flag_modified(target_user, "permissions")
 
     db.commit()
+
 
     record_neon_activity(
         logs_db=logs_db, fnum=current_user.fnum, action_type="UPDATE", module="USER_ACCESS",
@@ -554,7 +854,49 @@ def toggle_my_delegation(
     }
 
 
-# 6. REVOKE / REJECT USER ACCESS (MOVE TO VAULT)
+# 6A. BLOCK ACCOUNT & RECOMMEND FOR REVOCATION (REGIONAL USERS)
+@router.post("/users/{fnum:path}/block")
+@router.post("/users/{fnum:path}/recommend-revocation")
+def block_and_recommend_revocation(
+    fnum: str,
+    background_tasks: BackgroundTasks,
+    payload: Optional[dict] = Body(default=None),
+    reason: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user)
+):
+    enforce_mutation_clearance(current_user)
+    delegation = verify_admin_delegation(current_user, db)
+    if not delegation["is_admin"]:
+        raise HTTPException(status_code=403, detail="Clearance Denied: Unauthorized to block user access.")
+
+    clean_fnum = unquote(fnum).strip().upper()
+    target_user = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == clean_fnum).first()
+    if not target_user:
+        raise HTTPException(status_code=404, detail=f"User {clean_fnum} not found.")
+
+    _enforce_target_jurisdiction(current_user, target_user, delegation)
+
+    if get_command_tier(current_user) < get_command_tier(target_user):
+        raise HTTPException(status_code=403, detail="Security Violation: Cannot block a superior command account.")
+
+    final_reason = (
+        (payload or {}).get("reason")
+        or reason
+        or "Blocked by regional administration; recommended for revocation review."
+    ).strip()
+
+    apply_regional_access_block(db, logs_db, background_tasks, current_user, target_user, final_reason)
+
+    return {
+        "status": "blocked_pending_acknowledgment",
+        "requires_super_admin_ack": True,
+        "message": f"Account {clean_fnum} has been BLOCKED. Notification and revocation recommendation dispatched to RPC, Deputy RPC, KMP Command, Assistant Super Admin, and Super Admin."
+    }
+
+
+# 6B. REVOKE USER ACCESS (ENFORCES SUPER ADMIN / CHARGE OFFICE BLOCK-ONLY RULE FOR REGIONAL USERS)
 @router.delete("/users/{fnum:path}/revoke")
 def revoke_user_access(
     fnum: str,
@@ -564,7 +906,7 @@ def revoke_user_access(
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
-    enforce_mutation_clearance(current_user) # 🟢 NO OBSERVERS
+    enforce_mutation_clearance(current_user)
     delegation = verify_admin_delegation(current_user, db)
     if not delegation["is_admin"]:
         raise HTTPException(status_code=403, detail="Clearance Denied: Unauthorized to revoke user access.")
@@ -574,23 +916,193 @@ def revoke_user_access(
     if not target_user:
         raise HTTPException(status_code=404, detail=f"User {clean_fnum} not found.")
 
+    _enforce_target_jurisdiction(current_user, target_user, delegation)
+
+    actor_role = (current_user.role or "").strip().upper()
+    is_super_admin = actor_role == "SUPER_ADMIN" or "A/2408" in (current_user.fnum or "").upper()
+
+    if not is_super_admin and get_command_tier(current_user) < get_command_tier(target_user):
+        raise HTTPException(status_code=403, detail="Security Violation: You cannot revoke a superior command authority.")
+
+    is_protected_account = is_charge_office_account(target_user) or is_established_by_super_admin(target_user, db)
+    exempt_from_regional_restriction = is_super_admin or is_rpc_or_deputy_rpc(current_user)
+
+    # Regional users (except RPC and Deputy RPC) cannot revoke Charge Office or Super-Admin-established accounts -> Block + Notify instead
+    if is_protected_account and not exempt_from_regional_restriction:
+        apply_regional_access_block(db, logs_db, background_tasks, current_user, target_user, reason)
+        return {
+            "status": "blocked_pending_acknowledgment",
+            "requires_super_admin_ack": True,
+            "message": f"Account {clean_fnum} was established by Super Admin / Charge Office and cannot be revoked or deleted directly. Access has been BLOCKED and a revocation recommendation has been sent to RPC, Deputy RPC, KMP Command, Assistant Super Admin, and Super Admin."
+        }
+
+    # If RPC / Deputy RPC revokes a Super-Admin-established account, record pending Super Admin acknowledgment before deletion is ever allowed
+    perms = _parse_perms_dict(target_user)
+    if is_protected_account and not is_super_admin:
+        eat_tz = pytz.timezone("Africa/Nairobi")
+        perms["_revocation_recommendation"] = {
+            "status": "PENDING_SUPER_ADMIN_ACK",
+            "recommended_by_fnum": (current_user.fnum or "").strip().upper(),
+            "recommended_by_name": current_user.name,
+            "recommended_by_role": current_user.role,
+            "recommended_by_region": current_user.region,
+            "reason": reason,
+            "recommended_at": datetime.now(eat_tz).isoformat(),
+            "acknowledged_by": None,
+            "acknowledged_at": None
+        }
+        target_user.permissions = perms
+        dispatch_revocation_recommendation_alert(
+            db, background_tasks, current_user, target_user, reason,
+            action_label="RPC REVOCATION NOTICE (AWAITING SUPER ADMIN ACKNOWLEDGMENT FOR DELETION)"
+        )
+
     target_user.role = "REVOKED"
     target_user.is_approved = False
-    if hasattr(target_user, 'is_active'):
+    if hasattr(target_user, "status"):
+        target_user.status = "REVOKED"
+    if hasattr(target_user, "is_active"):
         target_user.is_active = False
 
-    append_user_audit_event(target_user, "ACCOUNT_REVOKED", current_user.fnum, f"Account access revoked. Reason: {reason}")
+    append_user_audit_event(target_user, "ACCOUNT_REVOKED", current_user.fnum, f"Account access revoked by {current_user.fnum} ({current_user.role}). Reason: {reason}")
+    flag_modified(target_user, "permissions")
+    db.commit()
 
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="REVOKE",
+        module="USER_ACCOUNTS",
+        target_id=clean_fnum,
+        changes_summary=f"{current_user.fnum} ({current_user.role}) revoked access for {clean_fnum}. Reason: {reason}"
+    )
+
+    if target_user.email:
+        background_tasks.add_task(notify_user_approval_status, target_user.email, target_user.name, False, reason)
+
+    return {"status": "success", "message": f"Officer/Account {clean_fnum} access revoked."}
+
+
+# 6C. SUPER ADMIN ACKNOWLEDGMENT OF REVOCATION RECOMMENDATION
+@router.post("/users/{fnum:path}/acknowledge-revocation")
+def acknowledge_revocation_recommendation(
+    fnum: str,
+    background_tasks: BackgroundTasks,
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user)
+):
+    """
+    Super Admin acknowledges/approves a regional revocation recommendation (enabling deletion if needed)
+    or rejects the block and restores access.
+    """
+    enforce_mutation_clearance(current_user)
+    actor_role = (current_user.role or "").strip().upper()
+    is_super_admin = actor_role == "SUPER_ADMIN" or "A/2408" in (current_user.fnum or "").upper()
+    if not is_super_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Security Restriction: Only the Super Admin can acknowledge and finalize revocation recommendations."
+        )
+
+    clean_fnum = unquote(fnum).strip().upper()
+    target_user = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == clean_fnum).first()
+    if not target_user:
+        raise HTTPException(status_code=404, detail=f"User {clean_fnum} not found.")
+
+    decision = str(payload.get("decision", "ACKNOWLEDGE_REVOCATION")).strip().upper()
+    remarks = str(payload.get("remarks", "")).strip()
+    eat_tz = pytz.timezone("Africa/Nairobi")
+    now_iso = datetime.now(eat_tz).isoformat()
+
+    perms = _parse_perms_dict(target_user)
+    rec = perms.get("_revocation_recommendation") or {}
+
+    if decision in ("REJECT", "UNBLOCK", "RESTORE"):
+        perms.pop("_access_block", None)
+        rec["status"] = "REJECTED_BY_SUPER_ADMIN"
+        rec["acknowledged_by"] = current_user.fnum
+        rec["acknowledged_at"] = now_iso
+        rec["super_admin_remarks"] = remarks
+        perms["_revocation_recommendation"] = rec
+        target_user.permissions = perms
+
+        target_user.is_approved = True
+        if hasattr(target_user, "status"):
+            target_user.status = "ACTIVE"
+        if hasattr(target_user, "is_active"):
+            target_user.is_active = True
+
+        append_user_audit_event(
+            target_user,
+            "BLOCK_LIFTED_BY_SUPER_ADMIN",
+            current_user.fnum,
+            f"Super Admin {current_user.fnum} lifted regional block and restored access. Remarks: {remarks or 'Cleared'}"
+        )
+        flag_modified(target_user, "permissions")
+        db.commit()
+
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action_type="UNBLOCK",
+            module="USER_ACCOUNTS",
+            target_id=clean_fnum,
+            changes_summary=f"Super Admin {current_user.fnum} rejected revocation recommendation and unblocked {clean_fnum}."
+        )
+        return {"status": "unblocked", "message": f"Block lifted and access restored for {clean_fnum}."}
+
+    # Default: ACKNOWLEDGE_REVOCATION -> officially revokes account and unlocks permanent deletion by Super Admin
+    perms.pop("_access_block", None)
+    rec["status"] = "ACKNOWLEDGED_BY_SUPER_ADMIN"
+    rec["acknowledged_by"] = current_user.fnum
+    rec["acknowledged_at"] = now_iso
+    rec["super_admin_remarks"] = remarks
+    perms["_revocation_recommendation"] = rec
+    target_user.permissions = perms
+
+    target_user.role = "REVOKED"
+    target_user.is_approved = False
+    if hasattr(target_user, "status"):
+        target_user.status = "REVOKED"
+    if hasattr(target_user, "is_active"):
+        target_user.is_active = False
+
+    append_user_audit_event(
+        target_user,
+        "REVOCATION_ACKNOWLEDGED_BY_SUPER_ADMIN",
+        current_user.fnum,
+        f"Super Admin {current_user.fnum} acknowledged revocation recommendation. Account is now officially revoked and eligible for deletion."
+    )
+    flag_modified(target_user, "permissions")
     db.commit()
 
     if target_user.email:
-        # NATIVE FASTAPI ASYNC QUEUE - SAFE
-        background_tasks.add_task(notify_user_approval_status, target_user.email, target_user.name, False, reason)
+        background_tasks.add_task(
+            notify_user_approval_status,
+            target_user.email,
+            target_user.name,
+            False,
+            remarks or rec.get("reason") or "Revocation acknowledged by Super Admin."
+        )
 
-    return {"status": "success", "message": f"Officer {clean_fnum} access revoked."}
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="ACKNOWLEDGE_REVOCATION",
+        module="USER_ACCOUNTS",
+        target_id=clean_fnum,
+        changes_summary=f"Super Admin {current_user.fnum} acknowledged revocation for {clean_fnum}."
+    )
+    return {
+        "status": "revocation_acknowledged",
+        "can_delete": True,
+        "message": f"Revocation for {clean_fnum} acknowledged by Super Admin. Account can now be permanently deleted if required."
+    }
 
 
-# 7. PERMANENT DELETE USER RECORD
+# 7. PERMANENT DELETE USER RECORD (SUPER ADMIN ONLY + REQUIRES ACKNOWLEDGMENT IF BLOCKED/RECOMMENDED)
 @router.delete("/users/{fnum:path}/permanent-delete")
 def permanent_delete_user(
     fnum: str,
@@ -598,18 +1110,39 @@ def permanent_delete_user(
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
-    enforce_mutation_clearance(current_user) # 🟢 NO OBSERVERS
+    enforce_mutation_clearance(current_user)
     user_role = (current_user.role or "").strip().upper()
-    if user_role != "SUPER_ADMIN":
-        raise HTTPException(status_code=403, detail="Security Restriction: Only Super Admins can permanently purge records.")
+    is_super_admin = user_role == "SUPER_ADMIN" or "A/2408" in (current_user.fnum or "").upper()
+    if not is_super_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Security Restriction: Only Super Admins can permanently purge records."
+        )
 
     clean_fnum = unquote(fnum).strip().upper()
     target_user = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)) == clean_fnum).first()
     if not target_user:
         raise HTTPException(status_code=404, detail=f"User {clean_fnum} not found.")
 
+    perms = _parse_perms_dict(target_user)
+    rec = perms.get("_revocation_recommendation") or {}
+    if rec.get("status") == "PENDING_SUPER_ADMIN_ACK":
+        raise HTTPException(
+            status_code=409,
+            detail="Pending Revocation Recommendation: Please acknowledge the regional revocation recommendation via /acknowledge-revocation before permanently deleting this account."
+        )
+
     db.delete(target_user)
     db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="DELETE",
+        module="USER_ACCOUNTS",
+        target_id=clean_fnum,
+        changes_summary=f"Super Admin {current_user.fnum} permanently deleted account {clean_fnum}."
+    )
     return {"status": "success", "message": f"Record {clean_fnum} permanently purged."}
 
 
@@ -1763,6 +2296,9 @@ def create_charge_office_desk_account(
             "acc_ops": True,
             "log_ops": True,
             "_imprinted_oc_station": imprinted_oc,
+            "_established_by_super_admin": (current_user.role or "").strip().upper() == "SUPER_ADMIN" or "A/2408" in (current_user.fnum or "").upper(),
+            "created_by": (current_user.fnum or "").strip().upper(),
+            "created_by_role": (current_user.role or "").strip().upper(),
         },
     )
 

@@ -127,6 +127,19 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
     (currentUser?.position || '').toUpperCase().includes('RPC') ||
     (currentUser?.position || '').toUpperCase().includes('COMMANDER');
 
+  const isChargeOfficeUser = (u) => {
+    const role = (u?.role || '').toUpperCase();
+    const pos = (u?.position || '').toUpperCase();
+    const fnum = (u?.fnum || '').toUpperCase();
+    return ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(role) ||
+      pos.includes('CHARGE OFFICE') ||
+      fnum.startsWith('CO-') ||
+      fnum.startsWith('CO_');
+  };
+
+  const isCurrentChargeOffice = isChargeOfficeUser(currentUser);
+
+
   const [unreadInboxCount, setUnreadInboxCount] = useState(0);
 
   const [activeTab, setActiveTab] = useState(
@@ -285,9 +298,10 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
       setFormData({ 
         ...formData, 
         targetAudience: value, 
-        targetRegion: value === 'SPECIFIC_REGION' ? 'KMP NORTH' : 'ALL',
+        targetRegion: (value === 'SPECIFIC_REGION' || value === 'REGION_CHARGE_OFFICES') ? 'KMP NORTH' : 'ALL',
         targetFnum: [] 
       });
+
     } else if (name === 'subject') {
       setFormData({ ...formData, subject: autoCapitalize(value) });
     } else {
@@ -323,9 +337,13 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
     const region = (user.region || "").toUpperCase();
     const station = (user.station || "").toUpperCase();
     
+    const isTargetCO = isChargeOfficeUser(user);
+    if (selectedCategoryFilter === 'CHARGE_OFFICES' && !isTargetCO) return false;
+    if (selectedCategoryFilter === 'ADMIN_TIERS' && isTargetCO) return false;
     if (selectedCategoryFilter === 'POLICE_HQ' && !region.includes("POLICE HEADQUARTERS")) return false;
     if (selectedCategoryFilter === 'KMP_HQ' && !region.includes("KMP HEADQUARTERS")) return false;
-    if (selectedCategoryFilter === 'FIELD_COMMAND' && region.includes("HEADQUARTERS")) return false;
+    if (selectedCategoryFilter === 'FIELD_COMMAND' && (region.includes("HEADQUARTERS") || isTargetCO)) return false;
+
     
     if (selectedRegionFilter !== 'ALL') {
       const belongsToTargetRegion = region === selectedRegionFilter || 
@@ -525,7 +543,19 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
             return uReg === region || (REGIONAL_HIERARCHY[region] && REGIONAL_HIERARCHY[region].some(s => isStationEquivalent(s, uStn)));
           });
         }
-        else if (audience === 'SPECIFIC_USER' && msg.target_fnum) {
+        else if (audience === 'ALL_CHARGE_OFFICES') {
+          targetPool = allSystemUsers.filter(u => isChargeOfficeUser(u));
+        }
+        else if (audience === 'REGION_CHARGE_OFFICES') {
+          targetPool = allSystemUsers.filter(u => {
+            if (!isChargeOfficeUser(u)) return false;
+            const uReg = (u.region || '').toUpperCase();
+            const uStn = (u.station || '').toUpperCase();
+            return uReg === region || (REGIONAL_HIERARCHY[region] && REGIONAL_HIERARCHY[region].some(s => isStationEquivalent(s, uStn)));
+          });
+        }
+        else if ((audience === 'SPECIFIC_USER' || audience === 'MY_ADMIN_TIERS') && msg.target_fnum) {
+
             let targetFnumsArray = [];
             if (Array.isArray(msg.target_fnum)) {
                 targetFnumsArray = msg.target_fnum;
@@ -938,14 +968,50 @@ const normalizeMessageCategory = (msg) => {
                         {canBroadcast && (
                           <>
                             <option value="ALL_USERS">All System Users</option>
+                            <option value="ALL_CHARGE_OFFICES">All Charge Offices (KMP-Wide)</option>
+                            <option value="REGION_CHARGE_OFFICES">Charge Offices in Specific Region</option>
                             <option value="ADMINS_ONLY">System Admins Only</option>
                             <option value="RPC_ONLY">Regional Commanders (RPCs)</option>
                             <option value="SPECIFIC_REGION">Specific Region</option>
                           </>
                         )}
-                        <option value="SPECIFIC_USER">Specific Officers / Admins (Direct)</option>
+                        {isCurrentChargeOffice && (
+                          <option value="MY_ADMIN_TIERS">My Administration Tiers (Station / Region / HQ)</option>
+                        )}
+                        <option value="SPECIFIC_USER">Specific Officers / Charge Offices / Admins (Direct)</option>
                       </select>
                     </div>
+
+                    {(formData.targetAudience === 'SPECIFIC_REGION' || formData.targetAudience === 'REGION_CHARGE_OFFICES') && (
+                      <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
+                        <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Select Region</label>
+                        <select name="targetRegion" value={formData.targetRegion} onChange={handleInputChange} className="w-full p-2.5 bg-white border border-slate-300 rounded-md font-bold text-slate-700 outline-none">
+                          <option value="KMP NORTH">KMP NORTH</option>
+                          <option value="KMP EAST">KMP EAST</option>
+                          <option value="KMP SOUTH">KMP SOUTH</option>
+                          <option value="KMP HEADQUARTERS">KMP HEADQUARTERS</option>
+                          <option value="POLICE HEADQUARTERS">POLICE HEADQUARTERS</option>
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
+                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2 flex items-center"><Shield size={14} className="mr-1"/> Message Channel</label>
+                      <select name="messageType" value={formData.messageType} onChange={handleInputChange} className="w-full p-2.5 bg-white border border-slate-300 rounded-md font-bold text-slate-700 outline-none focus:border-blue-500">
+                        {(canBroadcast || isCurrentChargeOffice) && (
+                          <>
+                            <option value="GENERAL_INFO">Messages / Official Notices (Blue)</option>
+                            <option value="CRITICAL_ALERT">Critical Security / Urgent Alert (Red)</option>
+                          </>
+                        )}
+                        {canBroadcast && (
+                          <option value="ASSIGNMENT">Appointments / Assignments (Yellow)</option>
+                        )}
+                        <option value="DIRECT_MESSAGE">Direct Inquiry (Purple)</option>
+                        <option value="COMPLAINT_GRIEVANCE">Complaint / Grievance (Orange)</option>
+                      </select>
+                    </div>
+
 
                     {formData.targetAudience === 'SPECIFIC_REGION' && (
                       <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
@@ -1043,6 +1109,8 @@ const normalizeMessageCategory = (msg) => {
                               className="w-full p-2.5 bg-white border border-blue-300 rounded-lg text-xs font-bold text-slate-800"
                             >
                               <option value="ALL">All Categories</option>
+                              <option value="CHARGE_OFFICES">Charge Offices / Station Desks</option>
+                              <option value="ADMIN_TIERS">Administration Tiers (Station / Region / HQ)</option>
                               <option value="POLICE_HQ">Police Headquarters</option>
                               <option value="KMP_HQ">KMP Headquarters</option>
                               <option value="FIELD_COMMAND">Field Regions</option>
@@ -1115,7 +1183,8 @@ const normalizeMessageCategory = (msg) => {
                                         }}
                                         className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer"
                                       />
-                                      <span>{u.fnum}, {u.rank}, {u.name} ({u.position || 'Officer'})</span>
+                                      <span>{u.fnum}{u.rank ? `, ${u.rank}` : ''}, {u.name} ({u.position || (isChargeOfficeUser(u) ? 'Charge Office Desk' : 'Officer')})</span>
+
                                     </label>
                                     
                                     <div className="flex items-center space-x-2 shrink-0">
