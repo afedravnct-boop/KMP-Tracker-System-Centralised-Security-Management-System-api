@@ -268,10 +268,16 @@ def _is_regional_command_user(user: models.Users) -> bool:
     role = str(getattr(user, "role", "") or "").strip().upper()
     pos = str(getattr(user, "position", "") or "").strip().upper()
     return (
-        role in ["RPC", "DEPUTY_RPC", "D_RPC", "REGIONAL_ADMIN", "SYSTEM_MANAGER"]
+        role in [
+            "RPC", "DEPUTY_RPC", "D_RPC",
+            "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN",
+            "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER", "REGIONAL_HR"
+        ]
         or "RPC" in pos
         or "REGIONAL COMMANDER" in pos
+        or "REGIONAL ADMIN" in pos
     )
+
 
 
 def _is_division_or_oc_user(user: models.Users) -> bool:
@@ -442,6 +448,8 @@ def list_charge_office_handovers(
             query = query.filter(func.upper(HandoverModel.station).in_(_station_variants(station)))
     elif _is_regional_command_user(current_user):
         query = query.filter(func.upper(HandoverModel.region) == user_region)
+        if station and station.strip().upper() not in ["ALL", "ALL STATIONS"]:
+            query = query.filter(func.upper(HandoverModel.station).in_(_station_variants(station)))
     elif _is_division_or_oc_user(current_user):
         query = query.filter(
             or_(
@@ -631,9 +639,41 @@ def get_active_charge_office_stations_god_mode(
     current_user: models.Users = Depends(_current_user_dep),
 ):
     _require_handover_access(current_user)
-    stations = get_all_active_charge_office_stations(db, current_user)
+    stations = get_all_active_charge_office_stations(db, current_user) or []
+
+    user_region = str(getattr(current_user, "region", "") or "").strip().upper()
+    user_station = str(getattr(current_user, "station", "") or "").strip().upper()
+    user_division = str(getattr(current_user, "division", "") or user_station).strip().upper()
+
+    if not _is_god_mode_user(current_user):
+        if _is_regional_command_user(current_user):
+            # Regional users ONLY see stations in their own region
+            stations = [
+                s for s in stations
+                if str(s.get("region") or "").strip().upper() == user_region
+            ]
+        elif _is_division_or_oc_user(current_user):
+            # Division / OC users ONLY see their own station/division within their region
+            allowed_variants = set(_station_variants(user_station)) | set(_station_variants(user_division))
+            stations = [
+                s for s in stations
+                if str(s.get("region") or "").strip().upper() == user_region
+                and (
+                    str(s.get("station") or "").strip().upper() in allowed_variants
+                    or str(s.get("division") or "").strip().upper() in allowed_variants
+                )
+            ]
+        else:
+            # Station-level users ONLY see their own station
+            allowed_variants = set(_station_variants(user_station))
+            stations = [
+                s for s in stations
+                if str(s.get("station") or "").strip().upper() in allowed_variants
+            ]
+
     return {
         "total_active_stations": len(stations),
         "stations": stations,
     }
+
 

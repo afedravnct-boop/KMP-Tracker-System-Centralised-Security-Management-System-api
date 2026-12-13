@@ -365,25 +365,138 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
   );
 };
 
-const CreateChargeOfficeModal = ({ isOpen, onClose, onCreated }) => {
-  const [region, setRegion] = useState('KMP NORTH');
-  const [station, setStation] = useState(REGIONAL_HIERARCHY['KMP NORTH'][0]);
+const CreateChargeOfficeModal = ({ isOpen, onClose, onCreated, currentUser }) => {
+  const userRole = stripHtmlTags(currentUser?.role || '').trim().toUpperCase();
+  const userPos = stripHtmlTags(currentUser?.position || '').trim().toUpperCase();
+  const userRegion = stripHtmlTags(currentUser?.region || '').trim().toUpperCase();
+  const userStation = stripHtmlTags(currentUser?.station || '').trim().toUpperCase();
+
+  const isGlobalProvisioner =
+    ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(userRole) ||
+    (['KMP HEADQUARTERS', 'POLICE HEADQUARTERS'].includes(userRegion) &&
+      (['ADMIN', 'SYSTEM_MANAGER'].includes(userRole) ||
+        userPos.includes('KMP COMMANDER') ||
+        userPos.includes('KMP ADMIN')));
+
+  const isRegionalProvisioner =
+    !isGlobalProvisioner &&
+    (['RPC', 'DEPUTY_RPC', 'D_RPC', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN', 'REGIONAL_HR', 'SYSTEM_MANAGER', 'ASSISTANT_SYSTEM_MANAGER'].includes(userRole) ||
+      userPos.includes('RPC') ||
+      userPos.includes('REGIONAL HR') ||
+      userPos.includes('REGIONAL ADMIN'));
+
+  const [stationsByRegion, setStationsByRegion] = useState({});
+  const [availableRegions, setAvailableRegions] = useState([]);
+  const [region, setRegion] = useState('');
+  const [station, setStation] = useState('');
+  const [division, setDivision] = useState('');
   const [password, setPassword] = useState('');
+  const [loadingStations, setLoadingStations] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    let cancelled = false;
+
+    const applyFallbackScope = () => {
+      const fallbackRegions = isGlobalProvisioner
+        ? Object.keys(REGIONAL_HIERARCHY)
+        : [userRegion].filter(Boolean);
+
+      const fallbackMap = {};
+      fallbackRegions.forEach((reg) => {
+        const list = isGlobalProvisioner || isRegionalProvisioner
+          ? (REGIONAL_HIERARCHY[reg] || [])
+          : [userStation].filter(Boolean);
+        fallbackMap[reg] = list.map((s) => ({
+          station: s,
+          division: s,
+          has_charge_office: false,
+          existing_fnum: null,
+        }));
+      });
+
+      const initReg = fallbackRegions[0] || '';
+      const initStnObj = fallbackMap[initReg]?.[0] || null;
+      setAvailableRegions(fallbackRegions);
+      setStationsByRegion(fallbackMap);
+      setRegion(initReg);
+      setStation(initStnObj?.station || '');
+      setDivision(initStnObj?.division || initStnObj?.station || '');
+    };
+
+    const loadScopedStations = async () => {
+      setLoadingStations(true);
+      try {
+        const res = await authFetch('/api/v1/admin/charge-office-stations');
+        if (!res.ok) throw new Error('Fallback to local regional hierarchy');
+        const data = await res.json();
+        if (cancelled) return;
+
+        let regs = Array.isArray(data.regions) ? data.regions : [];
+        let map = data.stations_by_region || {};
+
+        // Defense-in-depth: strictly lock non-global users to their own region
+        if (!isGlobalProvisioner && userRegion) {
+          regs = regs.filter((r) => r.trim().toUpperCase() === userRegion);
+          if (regs.length === 0) regs = [userRegion];
+          map = { [userRegion]: map[userRegion] || [] };
+        }
+
+        if (regs.length === 0 || (map[regs[0]] || []).length === 0) {
+          applyFallbackScope();
+          return;
+        }
+
+        const initReg = regs[0];
+        const firstUnprovisioned =
+          (map[initReg] || []).find((s) => !s.has_charge_office) || map[initReg]?.[0];
+
+        setAvailableRegions(regs);
+        setStationsByRegion(map);
+        setRegion(initReg);
+        setStation(firstUnprovisioned?.station || '');
+        setDivision(firstUnprovisioned?.division || firstUnprovisioned?.station || '');
+      } catch {
+        if (!cancelled) applyFallbackScope();
+      } finally {
+        if (!cancelled) setLoadingStations(false);
+      }
+    };
+
+    loadScopedStations();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, isGlobalProvisioner, isRegionalProvisioner, userRegion, userStation]);
 
   if (!isOpen) return null;
 
-  const previewFnum = `CO-${station.replace(/[^A-Z0-9]+/gi, '-').replace(/^-|-$/g, '').toUpperCase()}`;
+  const currentStationList = stationsByRegion[region] || [];
+  const selectedStationMeta = currentStationList.find((s) => s.station === station);
+
+  const shortStn = (station || '')
+    .replace(/\b(POLICE\s+STATION|POLICE\s+POST|HEADQUARTERS|DIVISION|STATION|HQ|DIV)\b/gi, '')
+    .trim();
+  const slug = (shortStn || station || '')
+    .replace(/[^A-Z0-9]+/gi, '-')
+    .replace(/^-|-$/g, '')
+    .toUpperCase()
+    .slice(0, 14)
+    .replace(/-$/g, '');
+  const previewFnum = slug ? `CO-${slug}` : 'CO-...';
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!region || !station) return alert('Please select a valid region and station.');
     if (password.length < 8) return alert('Password must be at least 8 characters.');
     setSubmitting(true);
     try {
       const res = await authFetch('/api/v1/admin/create-charge-office', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ region, station, password }),
+        body: JSON.stringify({ region, station, division: division || station, password }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || 'Failed to create Charge Office account.');
@@ -418,29 +531,44 @@ const CreateChargeOfficeModal = ({ isOpen, onClose, onCreated }) => {
             <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Region *</label>
             <select
               value={region}
+              disabled={!isGlobalProvisioner || loadingStations}
               onChange={(e) => {
                 const nextReg = e.target.value;
+                const nextList = stationsByRegion[nextReg] || [];
+                const nextStn = nextList.find((s) => !s.has_charge_office) || nextList[0];
                 setRegion(nextReg);
-                setStation(REGIONAL_HIERARCHY[nextReg]?.[0] || '');
+                setStation(nextStn?.station || '');
+                setDivision(nextStn?.division || nextStn?.station || '');
               }}
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-bold text-white"
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-bold text-white disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              {Object.keys(REGIONAL_HIERARCHY).map((r) => (
+              {availableRegions.map((r) => (
                 <option key={r} value={r}>{r}</option>
               ))}
             </select>
           </div>
 
           <div>
-            <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Station *</label>
+            <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Station / Post *</label>
             <select
               value={station}
-              onChange={(e) => setStation(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-bold text-white"
+              disabled={loadingStations || currentStationList.length === 0}
+              onChange={(e) => {
+                const chosen = currentStationList.find((s) => s.station === e.target.value);
+                setStation(e.target.value);
+                setDivision(chosen?.division || e.target.value);
+              }}
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 font-bold text-white disabled:opacity-60"
             >
-              {(REGIONAL_HIERARCHY[region] || []).map((s) => (
-                <option key={s} value={s}>{s}</option>
-              ))}
+              {loadingStations ? (
+                <option value="">Loading authorized stations...</option>
+              ) : (
+                currentStationList.map((s) => (
+                  <option key={s.station} value={s.station} disabled={s.has_charge_office}>
+                    {s.station}{s.has_charge_office ? ` (Active: ${s.existing_fnum})` : ''}
+                  </option>
+                ))
+              )}
             </select>
           </div>
 
@@ -459,7 +587,11 @@ const CreateChargeOfficeModal = ({ isOpen, onClose, onCreated }) => {
 
           <div className="flex justify-end gap-2 pt-2">
             <button type="button" onClick={onClose} className="px-4 py-2 bg-slate-800 rounded-xl font-bold cursor-pointer">Cancel</button>
-            <button type="submit" disabled={submitting} className="px-4 py-2 bg-amber-600 hover:bg-amber-500 rounded-xl font-extrabold uppercase cursor-pointer">
+            <button
+              type="submit"
+              disabled={submitting || loadingStations || !station || selectedStationMeta?.has_charge_office}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 rounded-xl font-extrabold uppercase cursor-pointer"
+            >
               {submitting ? 'Creating...' : 'Create Desk Account'}
             </button>
           </div>
@@ -468,6 +600,7 @@ const CreateChargeOfficeModal = ({ isOpen, onClose, onCreated }) => {
     </div>
   );
 };
+
 
 const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, initialTab }) => {
   const [activeTab, setActiveTab] = useState(initialTab ? initialTab.toLowerCase() : null);
@@ -1964,6 +2097,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
       <CreateChargeOfficeModal
         isOpen={showCreateChargeOfficeModal}
         onClose={() => setShowCreateChargeOfficeModal(false)}
+        currentUser={currentUser}  
         onCreated={() => {
           fetchAllSystemUsers();
           fetchAuditLogs();
