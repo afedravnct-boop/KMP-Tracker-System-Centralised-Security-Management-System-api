@@ -760,3 +760,30 @@ charge_office_handovers = ChargeOfficeHandover
 ChargeOfficeShiftHandover = ChargeOfficeHandover
 ChargeOfficeDeskSessions = ChargeOfficeDeskSession
 ChargeOfficeShiftStates = ChargeOfficeShiftState
+
+class PrisonerPropertyAPP(Base):
+    __tablename__ = "prisoner_property_app"
+
+    id = Column(Integer, primary_key=True, index=True)  # Serves as SN
+    report_id = Column(Integer, index=True, nullable=True)
+    suspect_id = Column(Integer, index=True, nullable=True)
+    sd_ref = Column(String, index=True, nullable=False)
+    region = Column(String, index=True, nullable=True)
+    station = Column(String, index=True, nullable=True)
+
+    suspect_name = Column(String, nullable=False)
+    sex = Column(String, nullable=True)
+    age = Column(Integer, nullable=True)
+    residence = Column(String, nullable=True)
+    nationality = Column(String, nullable=True)
+
+    property_tags = Column(Text, nullable=True)       # JSON array: ["CASH", "SMARTPHONE", "SHOES", ...]
+    property_details = Column(Text, nullable=False)   # Exact models, amounts, colours, serials
+
+    suspect_sign = Column(String, nullable=True)      # Prisoner sign / thumbprint confirmation
+    officer_sign = Column(String, nullable=True)      # Receiving officer signature
+    release_sign = Column(String, nullable=True)      # Sign-out acknowledgement when returned
+    release_status = Column(String, default="IN CUSTODY")  # IN CUSTODY | RETURNED | HANDED TO NEXT OF KIN
+
+    entered_by = Column(String, nullable=True)
+    created_at = Column(String, nullable=True)        # EAT Date & Time (YYYY-MM-DD HH:MM:SS EAT)

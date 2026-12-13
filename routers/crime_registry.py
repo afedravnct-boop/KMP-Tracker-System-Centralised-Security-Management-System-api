@@ -86,6 +86,86 @@ class ReferenceUpgradePayload(BaseModel):
     date_recorded: str
     time_recorded: str
 
+class PrisonerPropertyAPPPayload(BaseModel):
+    suspect_id: Optional[int] = None
+    suspect_name: str
+    sd_ref: Optional[str] = None
+    sex: Optional[str] = None
+    age: Optional[Union[int, str]] = None
+    residence: Optional[str] = None
+    nationality: Optional[str] = None
+    property_tags: Optional[List[str]] = []
+    property_details: str
+    suspect_sign: Optional[str] = None
+    officer_sign: Optional[str] = None
+    release_sign: Optional[str] = None
+    release_status: Optional[str] = "IN CUSTODY"
+
+def _resolve_active_officer_sig(user) -> str:
+    co_sess = getattr(user, "_charge_office_session", None)
+    if isinstance(co_sess, dict) and co_sess.get("officer_signature"):
+        return str(co_sess["officer_signature"]).strip().upper()
+    return get_officer_signature(user)
+
+def _save_suspect_app_if_present(db: Session, AppModel, report_obj, suspect_obj, s_dict: dict, officer_sig: str):
+    app_data = s_dict.get("app") or s_dict.get("prisoner_property")
+    if not AppModel or not isinstance(app_data, dict):
+        return
+    prop_details = str(app_data.get("property_details") or "").strip()
+    prop_tags = app_data.get("property_tags") or []
+    if not prop_details and not prop_tags:
+        return
+
+    raw_age = app_data.get("age", s_dict.get("age"))
+    parsed_age = None
+    if raw_age is not None and str(raw_age).strip() != "":
+        digits_only = re.sub(r"\D", "", str(raw_age))
+        parsed_age = int(digits_only) if digits_only else None
+
+    tags_json = json.dumps(prop_tags) if isinstance(prop_tags, list) else str(prop_tags)
+    existing_id = app_data.get("id")
+
+    if existing_id:
+        existing_app = db.query(AppModel).filter(AppModel.id == int(existing_id)).first()
+        if existing_app:
+            existing_app.suspect_id = getattr(suspect_obj, "id", existing_app.suspect_id)
+            existing_app.sd_ref = getattr(report_obj, "sd_ref", existing_app.sd_ref)
+            existing_app.suspect_name = str(app_data.get("suspect_name") or s_dict.get("name") or "").strip().upper()
+            existing_app.sex = str(app_data.get("sex") or s_dict.get("sex") or "").strip().upper() or None
+            existing_app.age = parsed_age
+            existing_app.residence = str(app_data.get("residence") or s_dict.get("residence") or "").strip().upper() or None
+            existing_app.nationality = str(app_data.get("nationality") or s_dict.get("nationality") or "").strip().upper() or None
+            existing_app.property_tags = tags_json
+            existing_app.property_details = prop_details
+            existing_app.suspect_sign = str(app_data.get("suspect_sign") or existing_app.suspect_sign or "").strip().upper() or None
+            existing_app.officer_sign = str(app_data.get("officer_sign") or existing_app.officer_sign or officer_sig).strip().upper()
+            existing_app.release_sign = str(app_data.get("release_sign") or existing_app.release_sign or "").strip().upper() or None
+            existing_app.release_status = str(app_data.get("release_status") or existing_app.release_status or "IN CUSTODY").strip().upper()
+            return
+
+    new_app = AppModel(
+        report_id=getattr(report_obj, "id", None),
+        suspect_id=getattr(suspect_obj, "id", None),
+        sd_ref=str(app_data.get("sd_ref") or getattr(report_obj, "sd_ref", "") or "").strip().upper(),
+        region=str(getattr(report_obj, "region", "") or "").strip().upper(),
+        station=str(getattr(report_obj, "station", "") or "").strip().upper(),
+        suspect_name=str(app_data.get("suspect_name") or s_dict.get("name") or "UNKNOWN SUSPECT").strip().upper(),
+        sex=str(app_data.get("sex") or s_dict.get("sex") or "").strip().upper() or None,
+        age=parsed_age,
+        residence=str(app_data.get("residence") or s_dict.get("residence") or "").strip().upper() or None,
+        nationality=str(app_data.get("nationality") or s_dict.get("nationality") or "").strip().upper() or None,
+        property_tags=tags_json,
+        property_details=prop_details,
+        suspect_sign=str(app_data.get("suspect_sign") or "").strip().upper() or None,
+        officer_sign=str(app_data.get("officer_sign") or officer_sig).strip().upper(),
+        release_sign=str(app_data.get("release_sign") or "").strip().upper() or None,
+        release_status=str(app_data.get("release_status") or "IN CUSTODY").strip().upper(),
+        entered_by=officer_sig,
+        created_at=datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT"),
+    )
+    db.add(new_app)
+
+
 # ====================================================================
 # HELPERS
 # ====================================================================
@@ -525,12 +605,32 @@ def get_reports(
 
     SuspectModel = get_model_safe('Suspect_Lockup', 'SuspectLockup', 'suspect_lockup')
     StatementModel = get_model_safe('Case_Statements', 'CaseStatements')
+    AppModel = get_model_safe('PrisonerPropertyAPP', 'Prisoner_Property_APP')
+
+    apps_by_report = {}
+    apps_by_suspect = {}
+    if AppModel and report_ids and hasattr(AppModel, 'report_id'):
+        for a in db.query(AppModel).filter(AppModel.report_id.in_(report_ids)).order_by(AppModel.id.asc()).all():
+            a_dict = clean_model_dict(a)
+            try:
+                a_dict['property_tags'] = json.loads(a_dict.get('property_tags') or '[]')
+            except Exception:
+                a_dict['property_tags'] = []
+            a_dict['sn'] = a_dict.get('id')
+            apps_by_report.setdefault(a.report_id, []).append(a_dict)
+            if a.suspect_id:
+                apps_by_suspect[a.suspect_id] = a_dict
 
     suspects_by_report = {}
     if SuspectModel and report_ids and hasattr(SuspectModel, 'report_id'):
         all_suspects = db.query(SuspectModel).filter(SuspectModel.report_id.in_(report_ids)).all()
         for s in all_suspects:
-            suspects_by_report.setdefault(s.report_id, []).append(clean_model_dict(s))
+            s_dict = clean_model_dict(s)
+            s_id = getattr(s, 'id', None)
+            if s_id and s_id in apps_by_suspect:
+                s_dict['app'] = apps_by_suspect[s_id]
+            suspects_by_report.setdefault(s.report_id, []).append(s_dict)
+
 
     history_by_report = {}
     if StatementModel and report_ids and hasattr(StatementModel, 'report_id'):
@@ -555,6 +655,7 @@ def get_reports(
             c_dict['caseHistory'] = history_by_report.get(r_id, [])
         else:
             c_dict['caseHistory'] = []
+            c_dict['appRecords'] = apps_by_report.get(r_id, []) if r_id is not None else []
             
         c_dict['sn'] = getattr(r, 'sn', getattr(r, 'id', 1))
         c_dict['sdRef'] = getattr(r, 'sd_ref', getattr(r, 'sdRef', ''))
@@ -1159,7 +1260,9 @@ def create_report(
         if hasattr(new_record, 'sn') and hasattr(new_record, 'id'):
             new_record.sn = new_record.id 
         
-        # Save Suspects
+        # Save Suspects (+ linked Prisoner Property APP if logged)
+        AppModel = get_model_safe('PrisonerPropertyAPP', 'Prisoner_Property_APP')
+        active_sig = _resolve_active_officer_sig(current_user)
         if SuspectModel and hasattr(new_record, 'id'):
             for s in suspects_data:
                 valid_s_cols = [c.key for c in SuspectModel.__table__.columns]
@@ -1183,7 +1286,18 @@ def create_report(
                     "photo_url": s.get('photo_url') 
                 }
                 safe_s_payload = {k: v for k, v in s_payload.items() if k in valid_s_cols}
-                db.add(SuspectModel(**safe_s_payload))
+                suspect_obj = SuspectModel(**safe_s_payload)
+                db.add(suspect_obj)
+                db.flush()
+                _save_suspect_app_if_present(
+                    db,
+                    get_model_safe('PrisonerPropertyAPP', 'Prisoner_Property_APP'),
+                    existing_report,
+                    suspect_obj,
+                    s,
+                    _resolve_active_officer_sig(current_user),
+                )
+
             
         ExhibitModel = get_model_safe('Impounded_Exhibits', 'Exhibits', 'impounded_exhibits')
         if ExhibitModel and hasattr(new_record, 'id'):
@@ -2192,3 +2306,149 @@ def export_statement_secure(
             "Access-Control-Expose-Headers": "Content-Disposition"
         }
     )
+
+# ====================================================================
+# 9. ACKNOWLEDGEMENT OF PRISONER'S PROPERTY (APP) ENDPOINTS
+# ====================================================================
+@router.get("/app-register")
+def list_prisoner_property_app(
+    sd_ref: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    limit: int = Query(default=200, le=1000),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    AppModel = get_model_safe("PrisonerPropertyAPP", "Prisoner_Property_APP")
+    if not AppModel:
+        return []
+
+    query = apply_opsec_scope(current_user, db.query(AppModel), AppModel)
+    if sd_ref:
+        query = query.filter(func.upper(AppModel.sd_ref) == sd_ref.strip().upper())
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                AppModel.suspect_name.ilike(term),
+                AppModel.sd_ref.ilike(term),
+                AppModel.property_details.ilike(term),
+                AppModel.property_tags.ilike(term),
+            )
+        )
+
+    rows = query.order_by(AppModel.id.desc()).limit(limit).all()
+    results = []
+    for r in rows:
+        d = clean_model_dict(r)
+        d["sn"] = d.get("id")
+        try:
+            d["property_tags"] = json.loads(d.get("property_tags") or "[]")
+        except Exception:
+            d["property_tags"] = []
+        results.append(d)
+    return results
+
+
+@router.post("/reports/{sn}/app")
+def create_prisoner_property_app(
+    sn: int,
+    payload: PrisonerPropertyAPPPayload,
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    CrimeModel = get_model_safe("Crime_Reports", "CrimeReports")
+    AppModel = get_model_safe("PrisonerPropertyAPP", "Prisoner_Property_APP")
+    if not CrimeModel or not AppModel:
+        raise HTTPException(status_code=500, detail="APP database model not configured.")
+
+    query_filter = []
+    if hasattr(CrimeModel, "sn"):
+        query_filter.append(CrimeModel.sn == sn)
+    if hasattr(CrimeModel, "id"):
+        query_filter.append(CrimeModel.id == sn)
+
+    report = db.query(CrimeModel).filter(or_(*query_filter)).first()
+    if not report:
+        raise HTTPException(status_code=404, detail="Crime report not found.")
+
+    if not verify_record_mutation_clearance(current_user, str(report.station).upper(), str(report.region).upper()):
+        raise HTTPException(status_code=403, detail="Jurisdiction Denied.")
+
+    parsed_age = None
+    if payload.age is not None and str(payload.age).strip() != "":
+        digits = re.sub(r"\D", "", str(payload.age))
+        parsed_age = int(digits) if digits else None
+
+    officer_sig = _resolve_active_officer_sig(current_user)
+    new_app = AppModel(
+        report_id=report.id,
+        suspect_id=payload.suspect_id,
+        sd_ref=str(payload.sd_ref or getattr(report, "sd_ref", "") or "").strip().upper(),
+        region=str(getattr(report, "region", "") or "").strip().upper(),
+        station=str(getattr(report, "station", "") or "").strip().upper(),
+        suspect_name=payload.suspect_name.strip().upper(),
+        sex=(payload.sex or "").strip().upper() or None,
+        age=parsed_age,
+        residence=(payload.residence or "").strip().upper() or None,
+        nationality=(payload.nationality or "").strip().upper() or None,
+        property_tags=json.dumps(payload.property_tags or []),
+        property_details=payload.property_details.strip(),
+        suspect_sign=(payload.suspect_sign or "").strip().upper() or None,
+        officer_sign=(payload.officer_sign or officer_sig).strip().upper(),
+        release_sign=(payload.release_sign or "").strip().upper() or None,
+        release_status=(payload.release_status or "IN CUSTODY").strip().upper(),
+        entered_by=officer_sig,
+        created_at=datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT"),
+    )
+    db.add(new_app)
+    db.commit()
+    db.refresh(new_app)
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="REGISTER",
+        module="PRISONER_PROPERTY_APP",
+        target_id=str(new_app.id),
+        changes_summary=f"Logged APP (SN {new_app.id}) for suspect {new_app.suspect_name} under {new_app.sd_ref}.",
+    )
+
+    out = clean_model_dict(new_app)
+    out["sn"] = out.get("id")
+    out["property_tags"] = payload.property_tags or []
+    return out
+
+
+@router.put("/app-register/{app_id}/sign-release")
+def sign_release_prisoner_property(
+    app_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    AppModel = get_model_safe("PrisonerPropertyAPP", "Prisoner_Property_APP")
+    if not AppModel:
+        raise HTTPException(status_code=500, detail="APP database model not configured.")
+
+    rec = db.query(AppModel).filter(AppModel.id == app_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="APP record not found.")
+
+    if not verify_record_mutation_clearance(current_user, str(rec.station or "").upper(), str(rec.region or "").upper()):
+        raise HTTPException(status_code=403, detail="Jurisdiction Denied.")
+
+    rec.release_sign = str(payload.get("release_sign") or "").strip().upper() or rec.release_sign
+    rec.release_status = str(payload.get("release_status") or "RETURNED TO PRISONER").strip().upper()
+    db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="UPDATE",
+        module="PRISONER_PROPERTY_APP",
+        target_id=str(rec.id),
+        changes_summary=f"Updated APP SN {rec.id} ({rec.suspect_name}) status to {rec.release_status}.",
+    )
+    return {"status": "success", "id": rec.id, "release_status": rec.release_status}

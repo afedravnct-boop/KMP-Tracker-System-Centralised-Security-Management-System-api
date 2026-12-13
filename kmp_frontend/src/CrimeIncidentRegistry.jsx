@@ -1,13 +1,18 @@
 // src/CrimeIncidentRegistry.jsx
 import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense, lazy } from 'react';
+
 import {  
-  Shield, Users, PlusCircle, Edit, Search, X, AlertTriangle, CheckCircle, Lock, Camera, Filter, HardDrive, Save, Sprout, Loader2, Car, Flame, Box, FileText, Download, ArrowUpRight, Upload, Sparkles
+  Shield, Users, PlusCircle, Edit, Search, X, AlertTriangle, CheckCircle, Lock, Camera, HardDrive, Save, Sprout, Loader2, Car, Flame, Box, FileText, Download, ArrowUpRight, Printer
 } from 'lucide-react';
 import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
 import { authFetch, hasValidSession } from './api';
-import { jsPDF } from 'jspdf'; 
+import { printAppReceipt } from './utils/printAppReceipt';
+import PrisonerPropertyAppModal from './components/crime/PrisonerPropertyAppModal';
+import ReferenceEscalator from './components/crime/ReferenceEscalator';
+import StatementRecorder from './components/crime/StatementRecorder';
 
+ 
 export const stripHtmlTags = (str) => {
   if (str === null || str === undefined) return '';
   return String(str).replace(/<[^>]*>?/gm, '');
@@ -118,800 +123,6 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
   );
 };
 
-// 🟢 EMBEDDED COMPONENT: Statement Recorder (Type | Upload .docx | Scan Handwritten + Live A4 Multi-Page)
-const StatementRecorder = ({ report, currentUser, onClose, onStatementSaved }) => {
-    const [category, setCategory] = useState('COMPLAINANT');
-    const [personName, setPersonName] = useState(stripHtmlTags(report?.complainant_name || ''));
-    const [content, setContent] = useState('');
-    const [isSaving, setIsSaving] = useState(false);
-
-    // 'WRITE' | 'PREVIEW' | 'DOCX' | 'HANDWRITTEN'
-    const [viewMode, setViewMode] = useState('WRITE');
-    const [docxFile, setDocxFile] = useState(null);
-    const [handwrittenFile, setHandwrittenFile] = useState(null);
-    const [isParsingHandwritten, setIsParsingHandwritten] = useState(false);
-    const [statusBanner, setStatusBanner] = useState(null);
-
-    const [clientPhone, setClientPhone] = useState(stripHtmlTags(report?.client_phone || ''));
-    const [clientEmail, setClientEmail] = useState(stripHtmlTags(report?.client_email || ''));
-    const [sendClientReceipt, setSendClientReceipt] = useState(true);
-    const [nextStep, setNextStep] = useState('AWAITING FURTHER POLICE INVESTIGATION');
-
-    const [pageAlert, setPageAlert] = useState(null);
-    const prevPageCountRef = useRef(1);
-
-    const [meta, setMeta] = useState({
-        date: '',
-        time: '',
-        place: stripHtmlTags(report?.station || currentUser?.station || 'UNKNOWN STATION'),
-        sdRef: stripHtmlTags(report?.sdRef || report?.sd_ref || 'UNKNOWN REF')
-    });
-
-    useEffect(() => {
-        const now = new Date();
-        const dateStr = now.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }).replace(/ /g, ' ').toUpperCase();
-        const timeStr = now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'C';
-        setMeta(prev => ({ ...prev, date: dateStr, time: timeStr }));
-    }, []);
-
-    const dynamicTitle = `STATEMENT OF ${category}`;
-    const formattedRefHeader = /^(SD|CRB|CRR|DEF|GEF|CID|TAR)/i.test(meta.sdRef.trim())
-        ? meta.sdRef.trim().toUpperCase()
-        : `SD REF: ${meta.sdRef.trim().toUpperCase()}`;
-
-    // A4 Line-Wrap & Multi-Page Break Calculator
-    const pagination = useMemo(() => {
-        const CHARS_PER_LINE = 78;
-        const CONT_PAGE_LINES = 41;
-
-        const wrapTextToLines = (text) => {
-            if (!text) return [];
-            const paragraphs = String(text).split('\n');
-            const wrapped = [];
-            paragraphs.forEach((para) => {
-                if (para.length === 0) {
-                    wrapped.push('');
-                    return;
-                }
-                let remaining = para;
-                while (remaining.length > CHARS_PER_LINE) {
-                    let breakIdx = remaining.lastIndexOf(' ', CHARS_PER_LINE);
-                    if (breakIdx <= 0) breakIdx = CHARS_PER_LINE;
-                    wrapped.push(remaining.slice(0, breakIdx));
-                    remaining = remaining.slice(breakIdx).trimStart();
-                }
-                wrapped.push(remaining);
-            });
-            return wrapped;
-        };
-
-        const profileHeader = `${(personName || '').trim().toUpperCase()} STATES THAT;`;
-        const headerLines = Math.max(1, wrapTextToLines(profileHeader).length);
-        const firstPageCapacity = Math.max(18, 38 - headerLines);
-
-        const allLines = wrapTextToLines(content);
-        const pages = [];
-
-        if (allLines.length === 0) {
-            pages.push([]);
-        } else {
-            pages.push(allLines.slice(0, firstPageCapacity));
-            let cursor = firstPageCapacity;
-            while (cursor < allLines.length) {
-                pages.push(allLines.slice(cursor, cursor + CONT_PAGE_LINES));
-                cursor += CONT_PAGE_LINES;
-            }
-        }
-
-        const totalPages = pages.length;
-        const activeCapacity = totalPages === 1 ? firstPageCapacity : CONT_PAGE_LINES;
-        const currentPageLines = pages[totalPages - 1]?.length || 0;
-        const linesRemaining = Math.max(0, activeCapacity - currentPageLines);
-        const fillPercent = Math.min(100, Math.round((currentPageLines / activeCapacity) * 100));
-
-        return { pages, totalPages, totalLines: allLines.length, currentPageLines, activeCapacity, linesRemaining, fillPercent };
-    }, [personName, content]);
-
-    useEffect(() => {
-        if (pagination.totalPages > prevPageCountRef.current) {
-            setPageAlert(`Page ${pagination.totalPages - 1} is full — proceeding to Page ${pagination.totalPages}.`);
-            const timer = setTimeout(() => setPageAlert(null), 5000);
-            prevPageCountRef.current = pagination.totalPages;
-            return () => clearTimeout(timer);
-        }
-        prevPageCountRef.current = pagination.totalPages;
-    }, [pagination.totalPages]);
-
-    // 1. Commit System-Typed (or Reviewed Handwritten) Statement
-    const handleSave = async (e) => {
-        e.preventDefault();
-        setIsSaving(true);
-        setStatusBanner(null);
-
-        const payload = {
-            statement_category: category,
-            person_name: personName,
-            date_recorded: meta.date,
-            time_recorded: meta.time,
-            place_recorded: meta.place,
-            sd_ref: meta.sdRef,
-            offence: stripHtmlTags(report?.offence || '').trim().toUpperCase() || null,
-            content: content,
-            client_phone: category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() || null : null,
-            client_email: category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() || null : null,
-            send_client_receipt: category === 'COMPLAINANT' ? sendClientReceipt : false,
-            next_step: category === 'COMPLAINANT' ? nextStep : null
-        };
-
-        try {
-            const reportId = report.sn || report.id;
-            const res = await authFetch(`/api/v1/reports/${reportId}/statements`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-
-            if (!res.ok) {
-                const errData = await res.json().catch(() => ({}));
-                throw new Error(errData.detail || "Failed to save statement.");
-            }
-            alert("Statement securely attached to case file.");
-            if (onStatementSaved) onStatementSaved();
-            onClose();
-        } catch (err) {
-            alert(`Error: ${err.message}`);
-        } finally {
-            setIsSaving(false);
-        }
-    };
-
-    // 2. Upload Typed Word (.docx) Statement Directly
-    const handleUploadDocx = async () => {
-        if (!docxFile) return alert("Please select a .docx file first.");
-        if (!personName.trim()) return alert("Please enter the Name & Particulars of the statement maker.");
-
-        setIsSaving(true);
-        setStatusBanner(null);
-        try {
-            const reportId = report.sn || report.id;
-            const fd = new FormData();
-            fd.append('statement_category', category);
-            fd.append('person_name', personName.trim());
-            fd.append('date_recorded', meta.date);
-            fd.append('time_recorded', meta.time);
-            fd.append('place_recorded', meta.place);
-            fd.append('sd_ref', meta.sdRef);
-            fd.append('offence', stripHtmlTags(report?.offence || '').trim().toUpperCase());
-            fd.append('client_phone', category === 'COMPLAINANT' ? stripHtmlTags(clientPhone).trim() : '');
-            fd.append('client_email', category === 'COMPLAINANT' ? stripHtmlTags(clientEmail).trim() : '');
-            fd.append('send_client_receipt', String(category === 'COMPLAINANT' && sendClientReceipt));
-            fd.append('next_step', category === 'COMPLAINANT' ? nextStep : '');
-            fd.append('file', docxFile);
-
-            const res = await authFetch(`/api/v1/reports/${reportId}/statements/upload-docx`, {
-                method: 'POST',
-                body: fd
-            });
-
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.detail || "Failed to upload .docx statement.");
-
-            alert(`✅ Word statement extracted (${data.extracted_chars || 0} chars) and archived to case file.`);
-            if (onStatementSaved) onStatementSaved();
-            onClose();
-        } catch (err) {
-            alert(`Upload Failed: ${err.message}`);
-        } finally {
-            setIsSaving(false);
-        }
-    };
-
-    // 3. Parse Handwritten Statement (PDF / Image) via Gemini Vision -> Pre-fills Editor
-    const handleParseHandwritten = async () => {
-        if (!handwrittenFile) return alert("Please select a PDF or photo of the handwritten statement.");
-
-        setIsParsingHandwritten(true);
-        setStatusBanner(null);
-        try {
-            const reportId = report.sn || report.id;
-            const fd = new FormData();
-            fd.append('file', handwrittenFile);
-
-            const res = await authFetch(`/api/v1/reports/${reportId}/statements/parse-handwritten`, {
-                method: 'POST',
-                body: fd
-            });
-
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.detail || "Handwritten parsing failed.");
-
-            const parsed = data.parsed || {};
-            if (parsed.statement_category) {
-                const cat = parsed.statement_category.toUpperCase();
-                if (['COMPLAINANT', 'WITNESS', 'ACCUSED', 'SUSPECT', 'CHARGE AND CAUTION'].includes(cat)) {
-                    setCategory(cat);
-                }
-            }
-            if (parsed.person_name) setPersonName(parsed.person_name);
-            if (parsed.content) setContent(parsed.content);
-            setMeta(prev => ({
-                date: parsed.date_recorded || prev.date,
-                time: parsed.time_recorded || prev.time,
-                place: parsed.place_recorded || prev.place,
-                sdRef: parsed.sd_ref || prev.sdRef
-            }));
-
-            setStatusBanner("✅ Handwritten statement transcribed! Please review and correct any names or dates below before committing.");
-            setViewMode('WRITE');
-        } catch (err) {
-            alert(`Handwriting Parse Error: ${err.message}`);
-        } finally {
-            setIsParsingHandwritten(false);
-        }
-    };
-
-        const generatePDF = () => {
-        const doc = new jsPDF();
-        doc.setFont("helvetica");
-
-        const leftMargin = 14;
-        const dividerX = 52;
-        const contentLeft = 57;
-        const rightMargin = 196;
-        const maxLineWidth = rightMargin - contentLeft;
-        const rightCenterX = contentLeft + (maxLineWidth / 2);
-        const pageBottomLimit = 272;
-
-        // Vertical margin divider on Page 1
-        doc.setDrawColor(180);
-        doc.line(dividerX, 16, dividerX, 276);
-
-        // Left Margin: ONLY Date, Time, Place, Ref (starting at top, no Category or Dispatch text)
-        let leftY = 22;
-        const leftMeta = [
-            { label: "DATE", val: meta.date },
-            { label: "TIME", val: meta.time },
-            { label: "PLACE", val: meta.place },
-            { label: "REF", val: formattedRefHeader }
-        ];
-        leftMeta.forEach(({ label, val }) => {
-            doc.setFontSize(8);
-            doc.setFont("helvetica", "bold");
-            doc.setTextColor(90, 98, 110);
-            doc.text(label, leftMargin, leftY);
-            leftY += 4.5;
-
-            doc.setFontSize(9);
-            doc.setFont("helvetica", label === "REF" ? "bold" : "normal");
-            doc.setTextColor(20, 20, 20);
-            const wrappedMeta = doc.splitTextToSize(String(val || "N/A").toUpperCase(), dividerX - leftMargin - 4);
-            doc.text(wrappedMeta, leftMargin, leftY);
-            leftY += (wrappedMeta.length * 4.5) + 5;
-        });
-
-        // Right Column: Centered Underlined Heading -> Particulars -> Narrative
-        let currentY = 22;
-        doc.setTextColor(20, 20, 20);
-        doc.setFontSize(12);
-        doc.setFont("helvetica", "bold");
-        doc.text(dynamicTitle, rightCenterX, currentY, { align: "center" });
-        const titleWidth = doc.getTextWidth(dynamicTitle);
-        doc.setDrawColor(20);
-        doc.setLineWidth(0.4);
-        doc.line(rightCenterX - (titleWidth / 2), currentY + 1.5, rightCenterX + (titleWidth / 2), currentY + 1.5);
-        doc.setLineWidth(0.2);
-
-        currentY += 10;
-
-        const profileHeader = personName.trim().toUpperCase();
-        doc.setFontSize(10);
-        doc.setFont("helvetica", "bold");
-        const headerLines = doc.splitTextToSize(profileHeader, maxLineWidth);
-        headerLines.forEach(line => {
-            doc.text(line, contentLeft, currentY);
-            currentY += 5.5;
-        });
-
-        currentY += 3;
-        doc.setFont("helvetica", "normal");
-
-        const textLines = doc.splitTextToSize(content, maxLineWidth);
-        let pageNum = 1;
-
-        textLines.forEach(line => {
-            if (currentY > pageBottomLimit) {
-                doc.addPage();
-                pageNum += 1;
-                doc.setDrawColor(180);
-                doc.line(dividerX, 22, dividerX, 276);
-
-                doc.setFontSize(8.5);
-                doc.setFont("helvetica", "bold");
-                doc.setTextColor(20, 20, 20);
-                doc.text(formattedRefHeader, leftMargin, 16);
-                doc.text(`${dynamicTitle} (CONT. — PAGE ${pageNum})`, contentLeft, 16);
-
-                currentY = 26;
-                doc.setFontSize(10);
-                doc.setFont("helvetica", "normal");
-            }
-            doc.text(line, contentLeft, currentY);
-            currentY += 6;
-        });
-
-        // Minified Recorded By line
-        currentY += 10;
-        if (currentY > pageBottomLimit - 6) {
-            doc.addPage();
-            pageNum += 1;
-            currentY = 26;
-        }
-        doc.setFontSize(8);
-        doc.setFont("helvetica", "bold");
-        doc.setTextColor(107, 114, 128);
-        const officerSig = `${currentUser?.fnum || ''} ${currentUser?.rank || ''} ${currentUser?.name || ''}`.trim().toUpperCase();
-        doc.text(`RECORDED BY: ${officerSig}`, contentLeft, currentY);
-
-        // Minified System Footer on all pages
-        const totalPdfPages = doc.internal.getNumberOfPages();
-        for (let i = 1; i <= totalPdfPages; i++) {
-            doc.setPage(i);
-            doc.setFontSize(7);
-            doc.setFont("helvetica", "normal");
-            doc.setTextColor(120, 126, 138);
-            doc.text(`KMP-CSDMS | ${formattedRefHeader} | ${officerSig}`, leftMargin, 288);
-            doc.text(`Page ${i} of ${totalPdfPages}`, rightMargin, 288, { align: "right" });
-        }
-
-        const safeName = personName.trim().slice(0, 35).replace(/[^a-zA-Z0-9]/g, '_');
-        doc.save(`${meta.sdRef.replace(/[\/:\s]+/g, '_')}_${category}_${safeName || 'STATEMENT'}.pdf`);
-    };
-
-
-    return (
-        <div className="fixed inset-0 bg-slate-950/85 z-[99999] flex items-center justify-center p-2 sm:p-4">
-            <div className="bg-white dark:bg-slate-900 w-[96vw] max-w-[1280px] h-[92vh] rounded-xl shadow-2xl overflow-hidden flex flex-col border border-slate-300 dark:border-slate-700">
-
-                <div className="bg-slate-900 px-5 py-3 flex flex-wrap justify-between items-center gap-3 text-white shrink-0 border-b border-amber-500">
-                    <div className="flex items-center gap-3">
-                        <h3 className="font-black text-sm uppercase tracking-wider flex items-center">
-                            <FileText className="mr-2 w-4 h-4 text-amber-400" /> Official Statement Recording
-                        </h3>
-                        <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 text-[11px] font-black uppercase tracking-wider">
-                            Page {pagination.totalPages} • {pagination.totalLines} Lines
-                        </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                        <div className="flex bg-slate-800 p-0.5 rounded-lg border border-slate-700">
-                            {[
-                                { id: 'WRITE', label: '✍️ Write' },
-                                { id: 'DOCX', label: '📄 Upload .docx' },
-                                { id: 'HANDWRITTEN', label: '✨ Scan Handwritten' },
-                                { id: 'PREVIEW', label: `A4 Pages (${pagination.totalPages})` }
-                            ].map((tab) => (
-                                <button
-                                    key={tab.id}
-                                    type="button"
-                                    onClick={() => setViewMode(tab.id)}
-                                    className={`px-2.5 py-1 rounded-md text-[11px] font-extrabold uppercase transition cursor-pointer ${
-                                        viewMode === tab.id ? 'bg-amber-600 text-white shadow' : 'text-slate-300 hover:text-white'
-                                    }`}
-                                >
-                                    {tab.label}
-                                </button>
-                            ))}
-                        </div>
-                        <button onClick={onClose} className="hover:bg-slate-700 p-1.5 rounded transition cursor-pointer"><X size={18} /></button>
-                    </div>
-                </div>
-
-                {statusBanner && (
-                    <div className="bg-emerald-700 text-white px-5 py-2 text-xs font-extrabold flex items-center justify-between shrink-0">
-                        <span>{statusBanner}</span>
-                        <button type="button" onClick={() => setStatusBanner(null)} className="text-white/80 hover:text-white cursor-pointer"><X size={14} /></button>
-                    </div>
-                )}
-
-                {pageAlert && (
-                    <div className="bg-blue-600 text-white px-5 py-2 text-xs font-extrabold flex items-center justify-between animate-in fade-in shrink-0">
-                        <span className="flex items-center">
-                            <CheckCircle className="w-4 h-4 mr-2 shrink-0" /> {pageAlert}
-                        </span>
-                        <button type="button" onClick={() => setViewMode('PREVIEW')} className="underline text-[11px] font-black uppercase cursor-pointer">
-                            Inspect A4 Pages →
-                        </button>
-                    </div>
-                )}
-
-                <div className="p-4 sm:p-6 overflow-y-auto flex-1 bg-slate-100 dark:bg-slate-950 custom-scrollbar">
-                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-
-                        <div className="lg:col-span-3 space-y-3 bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-300 dark:border-slate-700 shadow-sm lg:sticky lg:top-0">
-                            <div>
-                                <label className="block text-[10px] font-black text-slate-500 uppercase">Statement Category</label>
-                                <select value={category} onChange={e => setCategory(e.target.value)} className="w-full mt-1 p-2 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 outline-none bg-white dark:bg-slate-800 focus:border-amber-500 cursor-pointer">
-                                    <option value="COMPLAINANT">COMPLAINANT</option>
-                                    <option value="WITNESS">WITNESS</option>
-                                    <option value="ACCUSED">ACCUSED</option>
-                                    <option value="SUSPECT">SUSPECT</option>
-                                    <option value="CHARGE AND CAUTION">CHARGE AND CAUTION</option>
-                                </select>
-                            </div>
-
-                            <div className="grid grid-cols-2 lg:grid-cols-1 gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
-                                <div>
-                                    <label className="block text-[10px] font-black text-slate-500 uppercase">Date</label>
-                                    <input type="text" value={meta.date} onChange={e => setMeta({ ...meta, date: e.target.value.toUpperCase() })} className="w-full mt-0.5 px-2 py-1 font-mono text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 outline-none focus:border-amber-500" />
-                                </div>
-                                <div>
-                                    <label className="block text-[10px] font-black text-slate-500 uppercase">Time</label>
-                                    <input type="text" value={meta.time} onChange={e => setMeta({ ...meta, time: e.target.value.toUpperCase() })} className="w-full mt-0.5 px-2 py-1 font-mono text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 outline-none focus:border-amber-500" />
-                                </div>
-                                <div>
-                                    <label className="block text-[10px] font-black text-slate-500 uppercase">Place (Station)</label>
-                                    <input type="text" value={meta.place} onChange={e => setMeta({ ...meta, place: e.target.value.toUpperCase() })} className="w-full mt-0.5 px-2 py-1 text-xs font-bold uppercase rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-100 outline-none focus:border-amber-500" />
-                                </div>
-                                <div>
-                                    <label className="block text-[10px] font-black text-slate-500 uppercase">SD Ref / CRB / CRR No</label>
-                                    <input type="text" value={meta.sdRef} onChange={e => setMeta({ ...meta, sdRef: e.target.value.toUpperCase() })} className="w-full mt-0.5 px-2 py-1 text-xs font-extrabold text-blue-600 dark:text-blue-400 uppercase rounded border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 outline-none focus:border-amber-500" />
-                                </div>
-                            </div>
-
-                            {category === 'COMPLAINANT' && (
-                                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-amber-50/60 dark:bg-amber-950/20 p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/50">
-                                    <div className="text-[10px] font-black text-amber-800 dark:text-amber-400 uppercase tracking-wider">
-                                        📲 Case Logging Notifier (Complainant)
-                                    </div>
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Complainant Phone (Any Country)</label>
-                                        <input
-                                            type="tel"
-                                            placeholder="+256772... / +254... / +44..."
-                                            value={clientPhone}
-                                            onChange={e => setClientPhone(stripHtmlTags(e.target.value))}
-                                            className="w-full mt-0.5 px-2 py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Complainant Email</label>
-                                        <input
-                                            type="email"
-                                            placeholder="complainant@example.com"
-                                            value={clientEmail}
-                                            onChange={e => setClientEmail(stripHtmlTags(e.target.value))}
-                                            className="w-full mt-0.5 px-2 py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 uppercase">Next Step / Procedural Action</label>
-                                        <select
-                                            value={nextStep}
-                                            onChange={e => setNextStep(e.target.value)}
-                                            className="w-full mt-0.5 px-2 py-1 text-xs font-bold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500 cursor-pointer"
-                                        >
-                                            <option value="AWAITING FURTHER POLICE INVESTIGATION">AWAITING FURTHER POLICE INVESTIGATION</option>
-                                            <option value="FILE AWAITING STATE ATTORNEY / DPP PERUSAL">FILE AWAITING STATE ATTORNEY / DPP PERUSAL</option>
-                                            <option value="PENDING CLIENT'S FURTHER OPINION / SUBMISSION">PENDING CLIENT'S FURTHER OPINION / SUBMISSION</option>
-                                            <option value="SUSPECT(S) PENDING COURT PRODUCTION">SUSPECT(S) PENDING COURT PRODUCTION</option>
-                                            <option value="REFERRED FOR ALTERNATIVE DISPUTE RESOLUTION (ADR)">REFERRED FOR ADR</option>
-                                        </select>
-                                    </div>
-                                    <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
-                                        <input
-                                            type="checkbox"
-                                            checked={sendClientReceipt}
-                                            onChange={e => setSendClientReceipt(e.target.checked)}
-                                            className="mt-0.5 accent-amber-600 cursor-pointer"
-                                        />
-                                        <span className="text-[10px] font-bold text-slate-700 dark:text-slate-300 leading-tight">
-                                            Dispatch Case Ref & AES-256 Encrypted Statement PDF to Complainant
-                                        </span>
-                                    </label>
-                                </div>
-                            )}
-
-                            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                                <div className="flex justify-between items-center text-[10px] font-black uppercase text-slate-600 dark:text-slate-300">
-                                    <span>Active Page {pagination.totalPages}</span>
-                                    <span>{pagination.currentPageLines} / {pagination.activeCapacity} Lines</span>
-                                </div>
-                                <div className="w-full bg-slate-200 dark:bg-slate-800 rounded-full h-2 overflow-hidden">
-                                    <div
-                                        className={`h-full transition-all duration-200 ${
-                                            pagination.fillPercent >= 90 ? 'bg-red-600' : pagination.fillPercent >= 70 ? 'bg-amber-500' : 'bg-emerald-600'
-                                        }`}
-                                        style={{ width: `${pagination.fillPercent}%` }}
-                                    />
-                                </div>
-                                <div className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
-                                    {pagination.linesRemaining <= 3
-                                        ? `⚠️ ${pagination.linesRemaining} line(s) left before Page ${pagination.totalPages + 1}.`
-                                        : `${pagination.linesRemaining} line(s) remaining on Page ${pagination.totalPages}.`}
-                                </div>
-                            </div>
-                        </div>
-
-                        <div className="lg:col-span-9 space-y-4">
-                            {viewMode === 'WRITE' && (
-                                <div className="bg-white dark:bg-slate-900 p-5 sm:p-7 rounded-xl border border-slate-300 dark:border-slate-700 shadow-md space-y-4">
-                                    <h2 className="text-center font-black text-lg text-slate-800 dark:text-slate-100 uppercase underline underline-offset-4 decoration-2">
-                                        {dynamicTitle}
-                                    </h2>
-
-                                    <div>
-                                        <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 text-xs">
-                                            Name & Full UPF Identity Particulars of {category} *
-                                        </label>
-                                        <textarea
-                                            rows="3"
-                                            placeholder="E.g. A/2408 AIP AFEDRA VINCENT, MALE ADULT AGED 32, A POLICE OFFICER ATTACHED TO KMP HEADQUARTERS, RESIDENT OF THE SAME ADDRESS, TELEPHONE NUMBER 0779302872"
-                                            value={personName}
-                                            onChange={e => setPersonName(e.target.value)}
-                                            className="w-full p-3 border border-slate-300 dark:border-slate-700 rounded-lg outline-none uppercase font-bold text-sm leading-snug bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:border-amber-500 focus:bg-white dark:focus:bg-slate-900 resize-y"
-                                        />
-                                    </div>
-
-                                    <div>
-                                        <div className="flex justify-between items-center mb-1">
-                                            <label className="block font-bold text-slate-700 dark:text-slate-300 text-xs">
-                                                Narrative / Statement Content *
-                                            </label>
-                                            <span className="text-[11px] font-extrabold text-amber-700 dark:text-amber-400">
-                                                {pagination.totalPages > 1
-                                                    ? `Continuing on Page ${pagination.totalPages} of ${pagination.totalPages}`
-                                                    : 'Page 1 of 1'}
-                                            </span>
-                                        </div>
-                                        <textarea
-                                            rows="20"
-                                            placeholder="States that; On Monday 31 Mar 25 at about 1500 Hrs..."
-                                            value={content}
-                                            onChange={e => setContent(e.target.value)}
-                                            className="w-full p-4 border border-slate-300 dark:border-slate-700 rounded-lg outline-none font-mono text-sm leading-relaxed bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 custom-scrollbar focus:border-amber-500 min-h-[460px]"
-                                        />
-                                    </div>
-                                </div>
-                            )}
-
-                            {viewMode === 'DOCX' && (
-                                <div className="bg-white dark:bg-slate-900 p-6 sm:p-8 rounded-xl border border-slate-300 dark:border-slate-700 shadow-md space-y-5">
-                                    <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
-                                        <h2 className="font-black text-base text-slate-800 dark:text-slate-100 uppercase flex items-center">
-                                            <Upload className="w-4 h-4 mr-2 text-amber-600" /> Upload Typed Microsoft Word Statement (.docx)
-                                        </h2>
-                                        <p className="text-xs text-slate-500 mt-1">
-                                            Text will be extracted directly into the Case Diary timeline while the original unaltered <code>.docx</code> file is archived in encrypted cloud storage.
-                                        </p>
-                                    </div>
-
-                                    <div>
-                                        <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 text-xs">
-                                            Name & Full UPF Identity Particulars of {category} *
-                                        </label>
-                                        <textarea
-                                            rows="2"
-                                            placeholder="E.g. A/2408 AIP AFEDRA VINCENT, M/A AGED 32, POLICE OFFICER..."
-                                            value={personName}
-                                            onChange={e => setPersonName(e.target.value)}
-                                            className="w-full p-3 border border-slate-300 dark:border-slate-700 rounded-lg outline-none uppercase font-bold text-xs bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:border-amber-500"
-                                        />
-                                    </div>
-
-                                    <div className="border-2 border-dashed border-amber-400 dark:border-amber-700 rounded-xl p-8 text-center bg-amber-50/40 dark:bg-amber-950/20 space-y-3">
-                                        <Upload className="w-10 h-10 mx-auto text-amber-600" />
-                                        <div className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
-                                            {docxFile ? `Selected: ${docxFile.name}` : 'Select a typed .docx statement file'}
-                                        </div>
-                                        <input
-                                            type="file"
-                                            accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                                            onChange={(e) => setDocxFile(e.target.files?.[0] || null)}
-                                            className="text-xs file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-amber-600 file:text-white hover:file:bg-amber-700 cursor-pointer"
-                                        />
-                                    </div>
-
-                                    <div className="flex justify-end">
-                                        <button
-                                            type="button"
-                                            onClick={handleUploadDocx}
-                                            disabled={isSaving || !docxFile || !personName.trim()}
-                                            className="px-6 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-black uppercase rounded-lg shadow flex items-center cursor-pointer"
-                                        >
-                                            {isSaving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Upload className="w-4 h-4 mr-2" />}
-                                            {isSaving ? 'Extracting & Archiving...' : 'Upload & Commit .docx Statement'}
-                                        </button>
-                                    </div>
-                                </div>
-                            )}
-
-                            {viewMode === 'HANDWRITTEN' && (
-                                <div className="bg-white dark:bg-slate-900 p-6 sm:p-8 rounded-xl border border-slate-300 dark:border-slate-700 shadow-md space-y-5">
-                                    <div className="border-b border-slate-200 dark:border-slate-800 pb-3">
-                                        <h2 className="font-black text-base text-slate-800 dark:text-slate-100 uppercase flex items-center">
-                                            <Sparkles className="w-4 h-4 mr-2 text-amber-500" /> AI Handwritten Statement Scanner (PDF / Photo)
-                                        </h2>
-                                        <p className="text-xs text-slate-500 mt-1">
-                                            Upload a scanned PDF or clear photo of a handwritten statement. AI will transcribe all pages and pre-fill the editor for your review before saving.
-                                        </p>
-                                    </div>
-
-                                    <div className="border-2 border-dashed border-blue-400 dark:border-blue-700 rounded-xl p-8 text-center bg-blue-50/40 dark:bg-blue-950/20 space-y-3">
-                                        <Sparkles className="w-10 h-10 mx-auto text-blue-600" />
-                                        <div className="text-xs font-extrabold text-slate-700 dark:text-slate-200">
-                                            {handwrittenFile ? `Selected: ${handwrittenFile.name}` : 'Select Handwritten Statement PDF, JPG, or PNG'}
-                                        </div>
-                                        <input
-                                            type="file"
-                                            accept=".pdf,image/jpeg,image/png,image/webp"
-                                            onChange={(e) => setHandwrittenFile(e.target.files?.[0] || null)}
-                                            className="text-xs file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-blue-700 file:text-white hover:file:bg-blue-800 cursor-pointer"
-                                        />
-                                    </div>
-
-                                    <div className="flex justify-end">
-                                        <button
-                                            type="button"
-                                            onClick={handleParseHandwritten}
-                                            disabled={isParsingHandwritten || !handwrittenFile}
-                                            className="px-6 py-2.5 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-black uppercase rounded-lg shadow flex items-center cursor-pointer"
-                                        >
-                                            {isParsingHandwritten ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Sparkles className="w-4 h-4 mr-2" />}
-                                            {isParsingHandwritten ? 'Transcribing Handwriting...' : 'Transcribe & Open in Editor'}
-                                        </button>
-                                    </div>
-                                </div>
-                            )}
-
-                            {viewMode === 'PREVIEW' && (
-                                <div className="space-y-6">
-                                    {pagination.pages.map((pageLines, pageIdx) => (
-                                        <div key={pageIdx} className="bg-white dark:bg-slate-900 p-6 sm:p-8 rounded-xl border-2 border-slate-300 dark:border-slate-700 shadow-lg space-y-4">
-                                            <div className="flex justify-between items-center border-b border-slate-200 dark:border-slate-800 pb-2 text-[11px] font-black uppercase text-slate-500">
-                                                <span>{formattedRefHeader}</span>
-                                                <span className="text-amber-700 dark:text-amber-400">
-                                                    {pageIdx === 0 ? dynamicTitle : `${dynamicTitle} (CONT.)`}
-                                                </span>
-                                                <span>Page {pageIdx + 1} of {pagination.totalPages}</span>
-                                            </div>
-
-                                            {pageIdx === 0 && (
-                                                <div className="font-bold text-xs uppercase text-slate-900 dark:text-slate-100 leading-relaxed">
-                                                    {(personName || '[PARTICULARS NOT ENTERED]').toUpperCase()} STATES THAT;
-                                                </div>
-                                            )}
-
-                                            <div className="font-mono text-xs sm:text-sm text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed min-h-[380px]">
-                                                {pageLines.join('\n') || <span className="text-slate-400 italic">No statement content typed yet...</span>}
-                                            </div>
-
-                                            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center text-[10px] font-bold text-slate-500">
-                                                <span>Recorded By: {currentUser?.fnum} {currentUser?.rank} {currentUser?.name}</span>
-                                                <span>Page {pageIdx + 1} of {pagination.totalPages}</span>
-                                            </div>
-                                        </div>
-                                    ))}
-                                </div>
-                            )}
-                        </div>
-
-                    </div>
-                </div>
-
-                <div className="bg-slate-100 dark:bg-slate-800 px-6 py-3.5 flex flex-wrap justify-between items-center gap-3 shrink-0 border-t border-slate-200 dark:border-slate-700">
-                    <button type="button" onClick={generatePDF} className="px-4 py-2 bg-slate-700 hover:bg-slate-800 text-white text-xs font-bold uppercase rounded-lg shadow flex items-center transition cursor-pointer">
-                        <Download className="w-4 h-4 mr-2" /> Download PDF Draft ({pagination.totalPages} {pagination.totalPages === 1 ? 'Page' : 'Pages'})
-                    </button>
-
-                    {viewMode !== 'DOCX' && viewMode !== 'HANDWRITTEN' && (
-                        <button type="button" onClick={handleSave} disabled={isSaving || !content.trim() || !personName.trim()} className="px-6 py-2 bg-amber-600 hover:bg-amber-700 disabled:bg-amber-900/50 text-white text-xs font-black uppercase rounded-lg shadow flex items-center transition cursor-pointer">
-                            <Save className="w-4 h-4 mr-2" /> {isSaving ? 'Saving to Ledger...' : 'Commit Statement to Case File'}
-                        </button>
-                    )}
-                </div>
-
-            </div>
-        </div>
-    );
-};
-
-// 🟢 EMBEDDED COMPONENT: Reference Escalator
-const ReferenceEscalator = ({ report, onClose, onEscalationComplete }) => {
-    const [refType, setRefType] = useState('CRB:');
-    const [refNumber, setRefNumber] = useState('');
-    const [reason, setReason] = useState('');
-    const [isSaving, setIsSaving] = useState(false);
-
-    const oldRef = stripHtmlTags(report?.sdRef || report?.sd_ref || 'UNKNOWN');
-
-    const handleSave = async (e) => {
-        e.preventDefault();
-
-        const cleanRefNumber = refNumber.trim().toUpperCase();
-        const finalRef = `${refType} ${cleanRefNumber}`.trim();
-        
-        const caseRegex = /^\d{1,4}\/\d{4}$/;
-        if (!caseRegex.test(cleanRefNumber)) {
-            return alert(`Invalid ${refType} format! Must follow the format 001/2026 (Incident Number / Year).`);
-        }
-
-        setIsSaving(true);
-        const now = new Date();
-
-        const payload = {
-            new_reference: finalRef,
-            reason: reason.trim().toUpperCase(),
-            date_recorded: now.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: '2-digit' }).replace(/ /g, ' ').toUpperCase(),
-            time_recorded: now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'C'
-        };
-
-        try {
-            const reportId = report.sn || report.id;
-            const res = await authFetch(`/api/v1/reports/${reportId}/upgrade-reference`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-
-            if (!res.ok) {
-                const errData = await res.json();
-                throw new Error(errData.detail || "Database rejected escalation.");
-            }
-            alert(`✅ Case successfully escalated to ${finalRef}.`);
-            if (onEscalationComplete) onEscalationComplete();
-            onClose();
-        } catch (err) {
-            alert(`Error: ${err.message}`);
-        } finally {
-            setIsSaving(false);
-        }
-    };
-
-    return (
-        <div className="fixed inset-0 bg-slate-900/80 z-[99999] flex items-center justify-center p-4">
-            <div className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-xl shadow-2xl overflow-hidden border border-blue-400">
-                <div className="bg-blue-700 text-white px-5 py-3 flex justify-between items-center shrink-0">
-                    <h3 className="font-extrabold flex items-center text-xs tracking-wider uppercase"><ArrowUpRight size={16} className="mr-2"/> Escalate / Transition Case Reference</h3>
-                    <button onClick={onClose} className="hover:bg-blue-800 p-1 rounded transition"><X size={16}/></button>
-                </div>
-                <div className="p-6 bg-slate-50 dark:bg-slate-900 space-y-4">
-                    <div className="bg-slate-200 dark:bg-slate-800 p-3 rounded text-center">
-                        <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Current Reference</div>
-                        <div className="font-black text-lg text-slate-800 dark:text-slate-200">{oldRef}</div>
-                    </div>
-
-                    <div>
-                        <label className="block text-[11px] font-bold text-gray-700 dark:text-slate-300 mb-1">New Upgraded Reference Prefix & Number *</label>
-                        <div className="flex shadow-sm rounded w-full">
-                            <select value={refType} onChange={e => setRefType(e.target.value)} className="bg-blue-100 dark:bg-blue-900 border border-blue-300 dark:border-blue-700 text-blue-900 dark:text-blue-200 text-xs rounded-l px-3 py-2 font-bold focus:ring-blue-500 outline-none cursor-pointer">
-                                <option value="CRB:">CRB:</option><option value="CRR:">CRR:</option><option value="DEF:">DEF:</option><option value="GEF:">GEF:</option><option value="CID:">CID:</option>
-                            </select>
-                            <input type="text" value={refNumber} onChange={e => setRefNumber(e.target.value)} required className="flex-1 text-xs border-blue-300 dark:border-blue-700 border-y border-r rounded-r p-2 font-bold text-blue-700 dark:text-blue-400 uppercase outline-none bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-100" placeholder="e.g. 001/2026" />
-                        </div>
-                    </div>
-
-                    <div>
-                        <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1 text-xs">Reason for Transition / Escalation *</label>
-                        <textarea 
-                            rows="3"
-                            placeholder="e.g. Investigations revealed malice, upgrading to CRB..."
-                            value={reason}
-                            onChange={e => setReason(e.target.value)}
-                            required
-                            className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase font-bold text-xs bg-white dark:bg-slate-950 custom-scrollbar"
-                        />
-                    </div>
-                </div>
-                <div className="bg-slate-100 dark:bg-slate-800 p-3 border-t dark:border-slate-700 flex justify-end space-x-2">
-                    <button onClick={onClose} className="px-3 py-1.5 bg-slate-300 hover:bg-slate-400 text-slate-800 rounded font-bold text-xs cursor-pointer">Cancel</button>
-                    <button onClick={handleSave} disabled={isSaving || !refNumber || !reason} className="px-4 py-1.5 bg-blue-700 hover:bg-blue-800 disabled:bg-blue-900 text-white rounded font-bold text-xs uppercase shadow cursor-pointer flex items-center">
-                        {isSaving ? <Loader2 size={14} className="mr-2 animate-spin"/> : <Save size={14} className="mr-2"/>} Commit Transition
-                    </button>
-                </div>
-            </div>
-        </div>
-    );
-};
 
 // 🟢 EMBEDDED COMPONENT: Direct Statements Directory (Browse & Fetch without Case Ref)
 const StatementsDirectoryModal = ({ filterRegion, filterStation, onClose }) => {
@@ -1220,14 +431,161 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   const [uniqueOffences, setUniqueOffences] = useState([]);
 
   const [showLockup, setShowLockup] = useState(false);
-  const [newSuspect, setNewSuspect] = useState({ name: '', sex: 'MALE', age: '', tribe: '', nationality: '', residence: '', contact: '', mental_health_status: 'NORMAL', photo_url: '' });
+  const [newSuspect, setNewSuspect] = useState({ name: '', sex: 'MALE', age: '', tribe: '', nationality: '', residence: '', contact: '', mental_health_status: 'NORMAL', photo_url: '', app: null });
   const [editingSuspectId, setEditingSuspectId] = useState(null);
+
+  // 🟢 APP (Acknowledgement of Prisoner's Property) State
+  const [showAppModal, setShowAppModal] = useState(false);
+  const [appModalTarget, setAppModalTarget] = useState({ mode: 'draft', suspectId: null, report: null }); // 'draft' | 'list' | 'dossier'
+  const [appCustomTag, setAppCustomTag] = useState('');
+  const [isSavingApp, setIsSavingApp] = useState(false);
+  const [appDraft, setAppDraft] = useState({
+    id: null,
+    sd_ref: '',
+    suspect_name: '',
+    sex: 'MALE',
+    age: '',
+    residence: '',
+    nationality: '',
+    property_tags: [],
+    property_details: '',
+    suspect_sign: '',
+    officer_sign: '',
+    release_sign: '',
+    release_status: 'IN CUSTODY',
+    entered_by: '',
+    created_at: ''
+  });
+
+  const getActiveCaseSdRef = (overrideReport = null) => {
+    if (overrideReport) {
+      return stripHtmlTags(overrideReport.sdRef || overrideReport.sd_ref || '').trim().toUpperCase();
+    }
+    if (operation === 'update' && formData.sd_ref) {
+      return stripHtmlTags(formData.sd_ref).trim().toUpperCase();
+    }
+    const combined = `${stripHtmlTags(formData.ref_type || 'SD Ref:')} ${stripHtmlTags(formData.ref_number || '')}`.trim();
+    return (combined || stripHtmlTags(formData.sd_ref || 'PENDING SD REF')).toUpperCase();
+  };
+
+  const defaultOfficerSig = `${stripHtmlTags(currentUser?.fnum || '')} ${stripHtmlTags(currentUser?.rank || '')} ${stripHtmlTags(currentUser?.name || '')}`.trim().toUpperCase();
+
+  const openAppModal = (suspectObj, mode = 'draft', reportObj = null) => {
+    const existing = suspectObj?.app || {};
+    const autofillRef = existing.sd_ref || getActiveCaseSdRef(reportObj);
+    setAppModalTarget({ mode, suspectId: suspectObj?.id || null, report: reportObj });
+    setAppCustomTag('');
+    setAppDraft({
+      id: existing.id || null,
+      sn: existing.sn || existing.id || null,
+      sd_ref: autofillRef,
+      suspect_name: (existing.suspect_name || suspectObj?.name || '').toUpperCase(),
+      sex: (existing.sex || suspectObj?.sex || 'MALE').toUpperCase(),
+      age: existing.age !== undefined && existing.age !== null ? String(existing.age) : (suspectObj?.age ? String(suspectObj.age) : ''),
+      residence: (existing.residence || suspectObj?.residence || '').toUpperCase(),
+      nationality: (existing.nationality || suspectObj?.nationality || '').toUpperCase(),
+      property_tags: Array.isArray(existing.property_tags) ? existing.property_tags : [],
+      property_details: existing.property_details || '',
+      suspect_sign: existing.suspect_sign || '',
+      officer_sign: existing.officer_sign || defaultOfficerSig,
+      release_sign: existing.release_sign || '',
+      release_status: existing.release_status || 'IN CUSTODY',
+      entered_by: existing.entered_by || defaultOfficerSig,
+      created_at: existing.created_at || new Date().toLocaleString('en-GB')
+    });
+    setShowAppModal(true);
+  };
+
+  const handleToggleAppTag = (tag) => {
+    setAppDraft((prev) => {
+      const exists = prev.property_tags.includes(tag);
+      return {
+        ...prev,
+        property_tags: exists
+          ? prev.property_tags.filter((t) => t !== tag)
+          : [...prev.property_tags, tag]
+      };
+    });
+  };
+
+  const handleAddCustomAppTag = () => {
+    const clean = stripHtmlTags(appCustomTag).trim().toUpperCase();
+    if (!clean) return;
+    if (!appDraft.property_tags.includes(clean)) {
+      setAppDraft((prev) => ({ ...prev, property_tags: [...prev.property_tags, clean] }));
+    }
+    setAppCustomTag('');
+  };
+
+  const handleSaveAppModal = async () => {
+    if (!appDraft.suspect_name.trim()) return alert("Suspect's name is required on the APP.");
+    if (!appDraft.property_details.trim() && appDraft.property_tags.length === 0) {
+      return alert("Select at least one property item or describe the property received.");
+    }
+
+    const cleanApp = {
+      ...appDraft,
+      sd_ref: stripHtmlTags(appDraft.sd_ref).toUpperCase(),
+      suspect_name: stripHtmlTags(appDraft.suspect_name).toUpperCase(),
+      residence: stripHtmlTags(appDraft.residence).toUpperCase(),
+      nationality: stripHtmlTags(appDraft.nationality).toUpperCase(),
+      property_details: stripHtmlTags(appDraft.property_details).trim(),
+      suspect_sign: stripHtmlTags(appDraft.suspect_sign).toUpperCase(),
+      officer_sign: stripHtmlTags(appDraft.officer_sign || defaultOfficerSig).toUpperCase(),
+      release_sign: stripHtmlTags(appDraft.release_sign).toUpperCase(),
+      station: stripHtmlTags(appModalTarget.report?.station || formData.station || currentUser?.station || '').toUpperCase(),
+      region: stripHtmlTags(appModalTarget.report?.region || formData.region || currentUser?.region || '').toUpperCase()
+    };
+
+    // Saving directly from Official Crime Dossier -> persist straight to backend
+    if (appModalTarget.mode === 'dossier' && appModalTarget.report) {
+      setIsSavingApp(true);
+      try {
+        const reportSn = appModalTarget.report.sn || appModalTarget.report.id;
+        const res = await authFetch(`/api/v1/reports/${reportSn}/app`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...cleanApp,
+            suspect_id: appModalTarget.suspectId
+          })
+        });
+        const saved = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(saved.detail || 'Failed to save APP record.');
+
+        setAppDraft(saved);
+        fetchFilteredDatabaseReports();
+        setNotification(`✅ APP SN #${saved.sn || saved.id} logged for ${saved.suspect_name}!`);
+      } catch (err) {
+        alert(`APP Save Error: ${err.message}`);
+      } finally {
+        setIsSavingApp(false);
+      }
+      return;
+    }
+
+    // Saving inside Suspect Lockup Register form (new or editing suspect)
+    if (appModalTarget.mode === 'draft') {
+      setNewSuspect((prev) => ({ ...prev, app: cleanApp }));
+    } else if (appModalTarget.mode === 'list' && appModalTarget.suspectId) {
+      setFormData((prev) => ({
+        ...prev,
+        suspectDetails: prev.suspectDetails.map((s) =>
+          s.id === appModalTarget.suspectId ? { ...s, app: cleanApp } : s
+        )
+      }));
+    }
+
+    setNotification(`✅ APP attached for ${cleanApp.suspect_name}. You can print the receipt now or after submitting.`);
+    setShowAppModal(false);
+  };
 
   const [showExhibitModal, setShowExhibitModal] = useState(false);
   const [currentExhibitSuspectId, setCurrentExhibitSuspectId] = useState(null);
   const [newExhibit, setNewExhibit] = useState({
     category: 'GENERAL PROPERTY', type_make: '', colour: '', assorted_items: 'NIL', reason: '', status: 'UNDER INVESTIGATION', photo_url: ''
   });
+
 
   const getTodayString = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Nairobi' }).split(',')[0].replace(/\//g, '-');
 
@@ -1263,10 +621,12 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       residence: suspect.residence || '',
       contact: suspect.contact || '',
       mental_health_status: suspect.mental_health_status || 'NORMAL',
-      photo_url: suspect.photo_url || ''
+      photo_url: suspect.photo_url || '',
+      app: suspect.app || null
     });
     setEditingSuspectId(suspect.id);
   };
+
 
   const [formData, setFormData] = useState({
     sn: null, sd_ref: '', ref_type: 'SD Ref:', ref_number: '',
@@ -1619,7 +979,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       });
     }
 
-    setNewSuspect({ name: '', sex: 'MALE', age: '', tribe: '', nationality: '', residence: '', contact: '', mental_health_status: 'NORMAL', photo_url: '' }); 
+    setNewSuspect({ name: '', sex: 'MALE', age: '', tribe: '', nationality: '', residence: '', contact: '', mental_health_status: 'NORMAL', photo_url: '', app: null });
   };
 
   const handleRemoveSuspect = (id) => {
@@ -2024,8 +1384,26 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         </div>
       )}
 
+      <PrisonerPropertyAppModal
+       isOpen={showAppModal}
+       onClose={() => setShowAppModal(false)}
+       appDraft={appDraft}
+       setAppDraft={setAppDraft}
+       appCustomTag={appCustomTag}
+       setAppCustomTag={setAppCustomTag}
+       onToggleTag={handleToggleAppTag}
+       onAddCustomTag={handleAddCustomAppTag}
+       onSave={handleSaveAppModal}
+       isSaving={isSavingApp}
+       defaultOfficerSig={defaultOfficerSig}
+       station={appModalTarget.report?.station || formData.station || currentUser?.station}
+       region={appModalTarget.report?.region || formData.region || currentUser?.region}
+/>
+
+
       {showLockup && (
         <div className="fixed inset-0 bg-slate-900/80 z-[100] flex justify-center items-center p-4 animate-in fade-in">
+
           <div className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[85vh] border border-red-200 dark:border-red-900">
             <div className="bg-red-700 dark:bg-red-800 text-white px-5 py-3 flex justify-between items-center shrink-0">
               <h3 className="font-extrabold flex items-center text-xs tracking-wider"><Users className="mr-2" size={16}/> SUSPECT LOCKUP REGISTER</h3>
@@ -2086,7 +1464,30 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                     <input type="file" accept="image/*" onChange={handleSuspectPhotoUpload} className="text-[11px] file:mr-3 file:py-1 file:px-3 file:rounded file:border-0 file:text-[11px] file:font-bold file:bg-red-600 file:text-white hover:file:bg-red-700 w-full cursor-pointer text-slate-700 dark:text-slate-300" />
                   </div>
                 </div>
-                <div className="flex justify-end mt-3">
+
+                {/* 🟢 APP BUTTON IMMEDIATELY AFTER SUSPECT PHOTO */}
+                <div className="flex flex-wrap items-center justify-between gap-2 mt-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openAppModal(newSuspect, 'draft', null)}
+                      className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1.5 px-3 rounded text-xs transition-colors flex items-center cursor-pointer shadow-sm"
+                    >
+                      <Box size={14} className="mr-1.5" />
+                      {newSuspect.app ? 'Edit APP (Property Logged ✓)' : 'APP (Prisoner Property)'}
+                    </button>
+                    {newSuspect.app && (
+                      <button
+                        type="button"
+                        onClick={() => printAppReceipt(newSuspect.app, formData.station || currentUser?.station, formData.region || currentUser?.region)}
+                        className="bg-slate-900 hover:bg-slate-800 text-white font-bold py-1.5 px-2.5 rounded text-xs flex items-center cursor-pointer shadow-sm"
+                        title="Print Tiny APP Receipt"
+                      >
+                        <Printer size={13} className="mr-1" /> Print Receipt
+                      </button>
+                    )}
+                  </div>
+
                   <button type="button" onClick={handleAddSuspect} className={`font-bold py-1.5 px-3 rounded text-xs transition-colors flex items-center cursor-pointer ${editingSuspectId !== null ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-red-600 hover:bg-red-700 text-white'}`}>
                     <PlusCircle size={14} className="mr-1"/> {editingSuspectId !== null ? 'Update Suspect Details' : 'Add to Register'}
                   </button>
@@ -2139,7 +1540,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                           </div>
                         )}
 
-                        <div className="mt-1">
+                        <div className="mt-1 flex flex-wrap gap-1.5">
                           <button
                             type="button"
                             onClick={(e) => {
@@ -2151,7 +1552,30 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                           >
                             <Camera size={10} className="mr-1" /> Add Exhibit
                           </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openAppModal(suspect, 'list', null);
+                            }}
+                            className="inline-flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-1 px-2.5 rounded text-[9px] uppercase shadow-sm transition cursor-pointer"
+                          >
+                            <Box size={10} className="mr-1" /> {suspect.app ? 'APP Logged ✓' : 'Log APP'}
+                          </button>
+                          {suspect.app && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                printAppReceipt(suspect.app, formData.station || currentUser?.station, formData.region || currentUser?.region);
+                              }}
+                              className="inline-flex items-center justify-center bg-slate-900 hover:bg-slate-800 text-white font-bold py-1 px-2.5 rounded text-[9px] uppercase shadow-sm transition cursor-pointer"
+                            >
+                              <Printer size={10} className="mr-1" /> Print Receipt
+                            </button>
+                          )}
                         </div>
+
 
                       </div>
                     ))}
@@ -2342,7 +1766,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                             )}
                           </div>
                           
-                          <div className="mt-3 w-full sm:w-auto shrink-0 self-end sm:self-center">
+                          <div className="mt-3 w-full sm:w-auto shrink-0 self-end sm:self-center flex flex-col gap-1.5">
                             <a 
                               href={`/exhibits?incident_ref=${encodeURIComponent(stripHtmlTags(selectedCase.sdRef || selectedCase.sd_ref))}&suspect_id=${encodeURIComponent(s.id)}`}
                               className="inline-flex items-center justify-center bg-amber-600 hover:bg-amber-700 text-white font-bold py-2 px-3 rounded-lg shadow border border-amber-500 text-[10px] uppercase transition cursor-pointer w-full"
@@ -2350,7 +1774,26 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                               <Camera size={14} className="mr-1.5" />
                               Log Exhibit
                             </a>
-                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openAppModal(s, 'dossier', selectedCase)}
+                              className="inline-flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-3 rounded-lg shadow border border-indigo-500 text-[10px] uppercase transition cursor-pointer w-full"
+                            >
+                              <Box size={14} className="mr-1.5" />
+                              {s.app ? 'View / Edit APP' : 'Log APP'}
+                            </button>
+                            {s.app && (
+                              <button
+                                type="button"
+                                onClick={() => printAppReceipt(s.app, selectedCase.station, selectedCase.region)}
+                                className="inline-flex items-center justify-center bg-slate-900 hover:bg-slate-800 text-white font-bold py-1.5 px-3 rounded-lg shadow text-[10px] uppercase transition cursor-pointer w-full"
+                              >
+                                <Printer size={13} className="mr-1.5" />
+                                Print APP Receipt
+                              </button>
+                            )}
+                          </div>
+
 
                           </div>
                         );
