@@ -425,6 +425,14 @@ def get_station_nominal_candidates(db: Session, station: Optional[str]) -> List[
 
 
 
+KNOWN_UPF_RANKS = {
+    "IGP", "DIGP", "AIGP", "SCP", "CP", "ACP", "SSP", "SP", "SASP", "ASP",
+    "IP", "AIP", "HCM", "HC", "S/SGT", "SSGT", "SGT", "CPL", "L/CPL", "LCPL",
+    "PC", "PPC", "SPC",
+    "D/ASP", "D/IP", "D/AIP", "D/SGT", "D/CPL", "D/PC",
+}
+
+
 def lookup_nominal_officer(
     db: Session,
     station: Optional[str],
@@ -435,14 +443,21 @@ def lookup_nominal_officer(
 ) -> Dict[str, Any]:
     clean_fnum = normalize_co_fnum(fnum)
     clean_rank = str(rank or "").strip().upper()
-    clean_name = str(name or "").strip().upper()
+    clean_name = " ".join(str(name or "").strip().upper().split())
     clean_phone = str(phone or "").strip()
+
+    if clean_name:
+        parts = clean_name.split(" ", 1)
+        if parts[0] in KNOWN_UPF_RANKS and len(parts) > 1:
+            if not clean_rank:
+                clean_rank = parts[0]
+            clean_name = parts[1].strip()
 
     for cand in get_station_nominal_candidates(db, station):
         if clean_fnum and cand["fnum"] == clean_fnum:
             return {
                 "fnum": cand["fnum"],
-                "rank": clean_rank or cand["rank"] or "PC",
+                "rank": clean_rank or cand["rank"] or "",
                 "name": clean_name or cand["name"],
                 "phone": clean_phone or cand.get("phone", ""),
                 "position": cand["position"],
@@ -451,12 +466,13 @@ def lookup_nominal_officer(
 
     return {
         "fnum": clean_fnum,
-        "rank": clean_rank or "PC",
+        "rank": clean_rank,
         "name": clean_name,
         "phone": clean_phone,
         "position": "DUTY / SD DESK",
         "from_nominal_roll": False,
     }
+
 
 
 def normalize_constable_tags(
@@ -602,11 +618,12 @@ def _prune_expired_db_sessions(
 def _serialize_desk_session(row: models.ChargeOfficeDeskSession) -> Dict[str, Any]:
     desk_officer = {
         "fnum": row.desk_officer_fnum or "",
-        "rank": row.desk_officer_rank or "PC",
+        "rank": row.desk_officer_rank or "",
         "name": row.desk_officer_name or "",
         "phone": row.desk_officer_phone or "",
         "masked_phone": mask_phone(row.desk_officer_phone),
     }
+
     sig_parts = [p for p in [desk_officer["rank"], desk_officer["fnum"], desk_officer["name"]] if p]
     signature = (
         f"{row.account_fnum} • {row.desk_label} [{' '.join(sig_parts)}]"

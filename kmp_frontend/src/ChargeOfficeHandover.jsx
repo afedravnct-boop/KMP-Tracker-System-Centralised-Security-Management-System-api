@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Shield, FileText, RadioReceiver, RefreshCw,
   Send, CheckCircle, AlertTriangle, Lock, Unlock, Home, Plus, X
@@ -6,9 +6,13 @@ import {
 import { authFetch, clearAuthSession } from './api';
 
 const HANDOVER_DISTINCTIONS = [
-  'DUTY HANDOVER',
-  'DUTY TAKEOVER',
-  'PROPERTY/ITEM HANDOVER'
+  { value: 'DUTY HANDOVER', label: 'DUTY HANDOVER' },
+  { value: 'DUTY TAKEOVER', label: 'DUTY TAKEOVER' },
+  { value: 'BOOK ON DUTY', label: 'BOOK ON DUTY' },
+  { value: 'BOOK OFF / OUT OF DUTY', label: 'BOOK OFF / OUT OF DUTY' },
+  { value: 'PROPERTY/ITEM HANDOVER', label: 'PROPERTY/ITEM HANDOVER' },
+  { value: 'FILE_CASE_REPORT', label: 'FILE A CASE / REPORT / ENTRY (OPEN CRIME REGISTRY)' },
+  { value: 'FILE_EXHIBIT', label: 'HANDOVER EXHIBIT / FILE EXHIBIT (OPEN EXHIBITS)' }
 ];
 
 const CHARGE_OFFICE_ITEM_TAGS = ['WEAPONS', 'KEYS', 'MONEY', 'ARTICLES'];
@@ -81,6 +85,36 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const [releasingDesk, setReleasingDesk] = useState(false);
   const [feedback, setFeedback] = useState(null);
   const [serverSdRef, setServerSdRef] = useState('');
+  const narrativeTextareaRef = useRef(null);
+
+  const handleDistinctionChange = (e) => {
+    const val = e.target.value;
+
+    if (val === 'FILE_CASE_REPORT') {
+      if (typeof setCurrentPage === 'function') {
+        setCurrentPage('reports');
+      }
+      return;
+    }
+
+    if (val === 'FILE_EXHIBIT') {
+      if (typeof setCurrentPage === 'function') {
+        setCurrentPage('exhibits');
+      }
+      return;
+    }
+
+    setFormData((prev) => ({
+      ...prev,
+      shift_label: val
+    }));
+
+    if (val === 'BOOK ON DUTY' || val === 'BOOK OFF / OUT OF DUTY') {
+      setTimeout(() => {
+        narrativeTextareaRef.current?.focus();
+      }, 50);
+    }
+  };
 
   useEffect(() => {
     setFormData((prev) => ({
@@ -645,13 +679,14 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                 </label>
                 <select
                   value={formData.shift_label}
-                  onChange={(e) => setFormData({ ...formData, shift_label: e.target.value })}
+                  onChange={handleDistinctionChange}
                   className="w-full p-2.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
                 >
                   {HANDOVER_DISTINCTIONS.map((dist) => (
-                    <option key={dist} value={dist}>{dist}</option>
+                    <option key={dist.value} value={dist.value}>{dist.label}</option>
                   ))}
                 </select>
+
               </div>
             </div>
 
@@ -793,9 +828,11 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                 Detailed Charge Office Facts (Handover / Takeover / Property or Item) *
               </label>
               <textarea
+                ref={narrativeTextareaRef}
                 rows={5}
                 value={formData.handover_narrative}
                 onChange={(e) => setFormData({ ...formData, handover_narrative: e.target.value })}
+
                 placeholder="Write full facts of the duty handover, duty takeover, or property/item handed over or received at the Charge Office, including officers involved, descriptions, quantities/serials, and SD remarks..."
                 className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-blue-500"
               />

@@ -2196,7 +2196,9 @@ const App = () => {
 
   useEffect(() => {
     if (isInitializing || !currentUser?.fnum || !hasValidSession()) return;
+    if (isChargeOfficeAccount(currentUser) && !currentUser?.is_desk_verified) return;
     const controller = new AbortController();
+
 
     const fetchAllData = async () => {
       if (document.hidden || !hasValidSession()) return;
@@ -2334,7 +2336,8 @@ const App = () => {
       clearInterval(pollingInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [currentUser?.fnum, isInitializing]);
+  }, [currentUser?.fnum, currentUser?.is_desk_verified, isInitializing]);
+
 
   const handleSecureLogout = async () => {
     try {
