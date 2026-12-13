@@ -239,8 +239,7 @@ def can_user_view_compliance_alert(user, target_region: Optional[str], target_fn
         if t.strip()
     }
 
-    # 0. Charge Office terminals receive compliance alerts for their own station
-    #    AND any region-wide compliance alerts for their region (e.g., KMP EAST)
+    # 0. Charge Office terminals strictly receive compliance alerts for their own station ONLY
     if _is_charge_office_account(user):
         if _is_clearance_revoked(user, "STATION"):
             return False
@@ -249,28 +248,23 @@ def can_user_view_compliance_alert(user, target_region: Optional[str], target_fn
         if user_fnum and user_fnum in raw_targets:
             return True
 
-        co_inferred_stn = user_fnum.split("-", 1)[1].strip() if "-" in user_fnum else ""
+        co_inferred_stn = ""
+        if "-" in user_fnum:
+            co_inferred_stn = user_fnum.split("-", 1)[1].strip()
+        elif "_" in user_fnum:
+            co_inferred_stn = user_fnum.split("_", 1)[1].strip()
+
         station_candidates = [s for s in (user_stn, co_inferred_stn) if s]
         norm_user_stns = {_normalize_station_name(c) for c in station_candidates if c}
 
-        # Match if alert targets specific station(s)
-        if alert_stations:
-            for st in alert_stations:
-                if any(_station_matches_jurisdiction(st, cand, user_reg) for cand in station_candidates):
-                    return True
-            return False
+        # Match if alert targets this specific station (e.g. STATION:SEETA)
+        for st in alert_stations:
+            if any(_station_matches_jurisdiction(st, cand, user_reg) for cand in station_candidates):
+                return True
 
         # Match if target_fnum listed the station name directly without "STATION:" prefix
         if any(_normalize_station_name(t) in norm_user_stns for t in raw_targets):
             return True
-
-        # Region-wide compliance alert (e.g. TO: SPECIFIC REGION (KMP EAST))
-        if alert_region:
-            if user_reg == alert_region:
-                return True
-            reg_stations = {_normalize_station_name(s) for s in REGIONAL_HIERARCHY.get(alert_region, [])}
-            if any(ns in reg_stations for ns in norm_user_stns):
-                return True
 
         return False
 
