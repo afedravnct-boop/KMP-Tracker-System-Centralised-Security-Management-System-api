@@ -1099,11 +1099,10 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
 
   useEffect(() => {
     const handleActivity = () => {
+      if (showIdleWarning || isTimedOut) return;
+
       activityRef.current = Date.now();
-      
-      if (showIdleWarning) {
-        setShowIdleWarning(false);
-        setIdleCountdown(60);
+      if (isWorkspaceIdle) {
         setIsWorkspaceIdle(false);
       }
     };
@@ -1114,7 +1113,8 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
     return () => {
       events.forEach(event => window.removeEventListener(event, handleActivity, { capture: true, passive: true }));
     };
-  }, [showIdleWarning]); 
+  }, [showIdleWarning, isTimedOut, isWorkspaceIdle]);
+ 
 
   useEffect(() => {
     if (isReadingMode || isTimedOut) return;
