@@ -1440,11 +1440,12 @@ const DashboardLayout = ({
   const hasUnreadComms = adminCommsData?.hasUnread === true;
 
   const navItems = [
-    checkClearance(currentUser, 'acc_home', true) ? { 
+    !isChargeOfficeAccount(currentUser) && checkClearance(currentUser, 'acc_home', true) ? { 
       name: 'Home Dashboard', 
       id: 'home', 
       icon: <Home size={20} />
     } : null,
+
     checkClearance(currentUser, 'acc_comms', true) ? { 
       name: 'Command Communications', 
       id: 'Admin_Communication', 
@@ -1926,19 +1927,17 @@ const App = () => {
   useEffect(() => {
     if (!currentUser || !isChargeOfficeAccount(currentUser)) return;
     const allowedMap = {
-      home: checkClearance(currentUser, 'acc_home', false),
+      charge_office_handover: canAccessChargeOfficeHandover(currentUser),
       Admin_Communication: checkClearance(currentUser, 'acc_comms', false),
       reports: checkClearance(currentUser, 'acc_crime', false),
       'lockup-matrix': checkClearance(currentUser, 'acc_lockup', false),
       statistics: checkClearance(currentUser, 'acc_ops', true),
       exhibits: checkClearance(currentUser, 'acc_exhibits', false),
-      charge_office_handover: canAccessChargeOfficeHandover(currentUser),
     };
     if (!allowedMap[currentPage]) {
-      setCurrentPage('home');
+      setCurrentPage('charge_office_handover');
     }
   }, [currentUser, currentPage]);
-
 
 
   // 🟢 UNIVERSAL READ-ONLY GLOBAL OBSERVER LOCK (DOM + Event Level)
@@ -2411,13 +2410,20 @@ const App = () => {
     setAdminCommsData({ hasUnread: false });
   };
 
+  const defaultHomePage = isChargeOfficeAccount(currentUser) ? 'charge_office_handover' : 'home';
+
   const handlePageChange = (pageId, pushHistory = true) => {
-    setCurrentPage(pageId);
+    const resolvedPage =
+      isChargeOfficeAccount(currentUser) && pageId === 'home'
+        ? 'charge_office_handover'
+        : pageId;
+
+    setCurrentPage(resolvedPage);
     setIsViewingConsolidated(false);
     setIsViewingHR(false);
     if (pushHistory && typeof window !== 'undefined') {
       try {
-        window.history.pushState({ page: pageId }, '', window.location.pathname);
+        window.history.pushState({ page: resolvedPage }, '', window.location.pathname);
       } catch (e) {}
     }
   };
@@ -2440,20 +2446,21 @@ const App = () => {
         return;
       }
 
-      const targetPage = event.state?.page || 'home';
-      if (currentPage !== 'home') {
-        handlePageChange(targetPage === currentPage ? 'home' : targetPage, false);
+      const targetPage = event.state?.page || defaultHomePage;
+      if (currentPage !== defaultHomePage) {
+        handlePageChange(targetPage === currentPage ? defaultHomePage : targetPage, false);
         return;
       }
 
       try {
-        window.history.pushState({ page: 'home' }, '', window.location.pathname);
+        window.history.pushState({ page: defaultHomePage }, '', window.location.pathname);
       } catch (e) {}
     };
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [currentUser, currentPage, isViewingConsolidated, isViewingHR]);
+  }, [currentUser, currentPage, defaultHomePage, isViewingConsolidated, isViewingHR]);
+
 
   const renderPage = () => {
 
@@ -2889,7 +2896,7 @@ const App = () => {
             desk_verification_required: false,
             charge_office: verifiedSession,
           }));
-          setCurrentPage('home');
+          setCurrentPage('charge_office_handover');
         }}
       />
     );
@@ -2987,8 +2994,24 @@ const App = () => {
         )}
         
         <div className={(isViewingConsolidated || isViewingHR) ? 'hidden' : 'block w-full h-full'}>
+          {isChargeOfficeAccount(currentUser) && currentPage !== 'charge_office_handover' && (
+            <div className="sticky top-0 z-40 px-4 pt-3 pb-2 bg-gray-50/95 dark:bg-slate-950/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => handlePageChange('charge_office_handover')}
+                className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-blue-700 text-white text-xs font-extrabold uppercase tracking-wider shadow-sm cursor-pointer transition-colors"
+              >
+                <ArrowLeft size={15} className="text-amber-400" />
+                Back to Charge Office Handover
+              </button>
+              <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase hidden sm:inline">
+                {currentUser?.station} • Charge Office Terminal
+              </span>
+            </div>
+          )}
           {renderPage()}
         </div>
+
 
         <SystemAssistant 
           currentUser={currentUser} 

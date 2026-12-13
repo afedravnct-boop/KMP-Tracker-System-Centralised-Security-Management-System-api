@@ -803,18 +803,6 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
                 ),
             }
 
-
-        if desk_number in occupied_verified_desks:
-            holder = next(r for r in verified_rows if int(r.desk_number) == desk_number)
-            return {
-                "allowed": False,
-                "detail": (
-                    f"{station} DESK {desk_number} is already toggled and locked by "
-                    f"{holder.desk_officer_rank} {holder.desk_officer_name} ({holder.desk_officer_fnum}) "
-                    f"until {holder.shift_expires_at.strftime('%H:%M')} EAT. It cannot be toggled again until shift expiry or handover."
-                ),
-            }
-
         oc_info = resolve_station_oc_from_nominal_roll(db, station, region)
         candidates = get_station_nominal_candidates(db, station)
         shift_state = _get_or_init_shift_state(db, user)
@@ -951,7 +939,7 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             desk_number=desk_number,
             desk_label=desk_label,
             desk_officer_fnum=desk_officer.get("fnum", ""),
-            desk_officer_rank=desk_officer.get("rank", "PC"),
+            desk_officer_rank=desk_officer.get("rank", ""),
             desk_officer_name=desk_officer.get("name", ""),
             desk_officer_phone=normalize_ug_phone(desk_officer.get("phone", "")),
             oc_station_json=json.dumps(oc_info),
@@ -1178,16 +1166,52 @@ def apply_charge_office_handover(
     }
 
 
-def get_all_active_charge_office_stations(db: Session) -> List[Dict[str, Any]]:
-    now_dt = get_eat_now_naive()
-    all_active = (
-        db.query(models.ChargeOfficeDeskSession)
-        .filter(
-            models.ChargeOfficeDeskSession.active == True,
-            models.ChargeOfficeDeskSession.is_verified == True,
-        )
-        .all()
+def _can_see_global_desks(user: Any) -> bool:
+    if not user:
+        return True
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    return (
+        role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
+        or "KMP COMMANDER" in pos
+        or "DEPUTY KMP COMMANDER" in pos
+        or "KMP ADMIN" in pos
     )
+
+
+def _can_see_regional_desks(user: Any) -> bool:
+    if not user:
+        return False
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    return (
+        role in ["RPC", "DEPUTY_RPC", "D_RPC", "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN"]
+        or "RPC" in pos
+        or "REGIONAL COMMANDER" in pos
+    )
+
+
+def get_all_active_charge_office_stations(
+    db: Session, current_user: Any = None
+) -> List[Dict[str, Any]]:
+    now_dt = get_eat_now_naive()
+    query = db.query(models.ChargeOfficeDeskSession).filter(
+        models.ChargeOfficeDeskSession.active == True,
+        models.ChargeOfficeDeskSession.is_verified == True,
+    )
+
+    if current_user and not _can_see_global_desks(current_user):
+        user_reg = str(getattr(current_user, "region", "") or "").strip().upper()
+        user_stn = str(getattr(current_user, "station", "") or "").strip().upper()
+        if _can_see_regional_desks(current_user):
+            query = query.filter(func.upper(models.ChargeOfficeDeskSession.region) == user_reg)
+        else:
+            # Station desks, DPCs, Division Admins, Station Admins, and OCs see their station/division desks
+            stn_variants = _station_variants(user_stn)
+            query = query.filter(func.upper(models.ChargeOfficeDeskSession.station).in_(stn_variants))
+
+    all_active = query.all()
+
 
     grouped: Dict[str, List[models.ChargeOfficeDeskSession]] = {}
     dirty = False

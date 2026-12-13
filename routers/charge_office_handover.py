@@ -209,7 +209,7 @@ def verify_desk_personal_code(
 
         if str(payload.code or "").strip() != str(my_row.otp_code or "").strip():
             raise HTTPException(
-                status_code=401, detail="Invalid verification code. Check the SMS sent to your personal phone."
+                status_code=400, detail="Invalid verification code. Check the SMS sent to your personal phone."
             )
 
         my_row.is_verified = True
@@ -256,8 +256,13 @@ class ChargeOfficeHandoverCreate(BaseModel):
 
 def _is_god_mode_user(user: models.Users) -> bool:
     role = str(getattr(user, "role", "") or "").strip().upper()
-    return role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
-
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    return (
+        role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
+        or "KMP COMMANDER" in pos
+        or "DEPUTY KMP COMMANDER" in pos
+        or "KMP ADMIN" in pos
+    )
 
 def _is_regional_command_user(user: models.Users) -> bool:
     role = str(getattr(user, "role", "") or "").strip().upper()
@@ -625,14 +630,10 @@ def get_active_charge_office_stations_god_mode(
     db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(_current_user_dep),
 ):
-    if not _is_god_mode_user(current_user):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Clearance Denied: Global active Charge Office monitor requires Super Admin clearance.",
-        )
-
-    stations = get_all_active_charge_office_stations(db)
+    _require_handover_access(current_user)
+    stations = get_all_active_charge_office_stations(db, current_user)
     return {
         "total_active_stations": len(stations),
         "stations": stations,
     }
+

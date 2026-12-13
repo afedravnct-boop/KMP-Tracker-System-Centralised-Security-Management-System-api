@@ -12,8 +12,11 @@ const HANDOVER_DISTINCTIONS = [
   { value: 'BOOK OFF / OUT OF DUTY', label: 'BOOK OFF / OUT OF DUTY' },
   { value: 'PROPERTY/ITEM HANDOVER', label: 'PROPERTY/ITEM HANDOVER' },
   { value: 'FILE_CASE_REPORT', label: 'FILE A CASE / REPORT / ENTRY (OPEN CRIME REGISTRY)' },
-  { value: 'FILE_EXHIBIT', label: 'HANDOVER EXHIBIT / FILE EXHIBIT (OPEN EXHIBITS)' }
+  { value: 'FILE_EXHIBIT', label: 'HANDOVER EXHIBIT / FILE EXHIBIT (OPEN EXHIBITS)' },
+  { value: 'LOG_STATISTICS', label: 'LOG OPS STATISTICS (OPEN STATISTICS)' },
+  { value: 'LOG_LOCKUP', label: 'DAILY LOCK-UP CENSUS (OPEN LOCK-UP MATRIX)' }
 ];
+
 
 const CHARGE_OFFICE_ITEM_TAGS = ['WEAPONS', 'KEYS', 'MONEY', 'ARTICLES'];
 
@@ -29,18 +32,35 @@ const TIME_PERIOD_OPTIONS = [
 const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver = false }) => {
   const role = String(currentUser?.role || '').trim().toUpperCase();
   const pos = String(currentUser?.position || '').trim().toUpperCase();
-  const isGodMode = ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role);
+  const isGodMode =
+    ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role) ||
+    pos.includes('KMP COMMANDER') ||
+    pos.includes('DEPUTY KMP COMMANDER') ||
+    pos.includes('KMP ADMIN');
+
   const isRegionalCommand =
-    ['RPC', 'DEPUTY_RPC', 'D_RPC'].includes(role) ||
+    ['RPC', 'DEPUTY_RPC', 'D_RPC', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN'].includes(role) ||
     pos.includes('RPC') ||
     pos.includes('D/RPC') ||
     pos.includes('DEP RPC') ||
     pos.includes('DEPUTY RPC') ||
     pos.includes('REGIONAL COMMANDER');
+
+  const isDivisionOrStationAdmin =
+    ['DPC', 'DIVISION_ADMIN', 'STATION_ADMIN'].includes(role) ||
+    pos.includes('DPC') ||
+    pos.includes('OC STATION') ||
+    pos.includes('OC STN') ||
+    pos.includes('OC DIV') ||
+    pos.includes('DIVISION COMMANDER');
+
   const isChargeOffice =
     ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(role) ||
     pos.includes('CHARGE OFFICE') ||
     /^CO[\s_-]/.test(String(currentUser?.fnum || '').trim().toUpperCase());
+
+    const canViewActiveDesks =
+    isGodMode || isRegionalCommand || isDivisionOrStationAdmin || isChargeOffice;
 
   const todayEAT = () => {
     const d = new Date();
@@ -103,6 +123,21 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       }
       return;
     }
+
+    if (val === 'LOG_STATISTICS') {
+      if (typeof setCurrentPage === 'function') {
+        setCurrentPage('statistics');
+      }
+      return;
+    }
+
+    if (val === 'LOG_LOCKUP') {
+      if (typeof setCurrentPage === 'function') {
+        setCurrentPage('lockup-matrix');
+      }
+      return;
+    }
+
 
     setFormData((prev) => ({
       ...prev,
@@ -174,7 +209,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         isChargeOffice
           ? authFetch('/api/v1/auth/charge-office/context').catch(() => null)
           : Promise.resolve(null),
-        isGodMode
+        canViewActiveDesks
           ? authFetch('/api/v1/charge-office/active-stations').catch(() => null)
           : Promise.resolve(null)
       ];
@@ -210,7 +245,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
 
   useEffect(() => {
     loadHandoverData(timePeriod);
-  }, [currentUser?.fnum, isChargeOffice, isGodMode, timePeriod]);
+  }, [currentUser?.fnum, isChargeOffice, canViewActiveDesks, timePeriod]);
 
   useEffect(() => {
     const cleanDate = (formData.date_recorded || '').trim();
@@ -429,7 +464,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
           >
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
           </button>
-          {setCurrentPage && (
+          {setCurrentPage && !isChargeOffice && (
             <button
               type="button"
               onClick={() => setCurrentPage('home')}
@@ -441,16 +476,21 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         </div>
       </div>
 
-      {/* SUPER ADMIN GOD MODE: LIVE ACTIVE CHARGE OFFICE STATIONS MONITOR */}
-      {isGodMode && (
+      {/* LIVE ACTIVE CHARGE OFFICE DESKS MONITOR (SCOPED BY COMMAND TIER) */}
+      {canViewActiveDesks && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-amber-300 dark:border-amber-700/60 shadow-sm overflow-hidden">
           <div className="bg-amber-50 dark:bg-amber-950/50 px-5 py-3.5 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <RadioReceiver className="text-amber-600 dark:text-amber-400 animate-pulse" size={18} />
               <h2 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-amber-200">
-                Global Command Monitor — Active Station Charge Offices ({activeStationsGodView.length})
+                {isGodMode
+                  ? `Global Command Monitor — Active Station Charge Offices (${activeStationsGodView.length})`
+                  : isRegionalCommand
+                  ? `Regional Active Charge Office Desks — ${currentUser?.region || ''} (${activeStationsGodView.length})`
+                  : `Active Charge Office Desks — ${currentUser?.station || ''} (${activeStationsGodView.length})`}
               </h2>
             </div>
+
             <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
               Live visibility across verified Charge Office desks (1–5) & shift officers
             </span>
