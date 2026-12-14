@@ -483,3 +483,255 @@ body.readonly-observer-mode main .ql-container {
   cursor: not-allowed !important;
 }
 
+/* Keep your existing Tailwind import/directives at the top of src/index.css */
+
+/* ============================================================================
+   1. UNIVERSAL LIGHT & DARK THEME TOKENS
+   ============================================================================ */
+:root {
+  color-scheme: light;
+  --kmp-bg-app: #f1f5f9;          /* slate-100 */
+  --kmp-bg-surface: #ffffff;      /* white cards & panels */
+  --kmp-bg-subtle: #f8fafc;       /* slate-50 table stripes & toolbars */
+  --kmp-bg-elevated: #ffffff;     /* modals & popovers */
+  --kmp-bg-input: #ffffff;        /* search bars, inputs & selects */
+  --kmp-bg-input-disabled: #e2e8f0;
+
+  --kmp-text-primary: #0f172a;    /* slate-900 */
+  --kmp-text-secondary: #334155;  /* slate-700 */
+  --kmp-text-muted: #64748b;      /* slate-500 */
+  --kmp-text-placeholder: #64748b;
+
+  --kmp-border: #cbd5e1;          /* slate-300 */
+  --kmp-border-subtle: #e2e8f0;   /* slate-200 */
+  --kmp-border-focus: #2563eb;    /* blue-600 */
+  --kmp-ring-focus: rgba(37, 99, 235, 0.22);
+
+  --kmp-table-row-hover: #eff6ff; /* blue-50 */
+  --kmp-scroll-track: #f1f5f9;
+  --kmp-scroll-thumb: #94a3b8;
+}
+
+.dark {
+  color-scheme: dark;
+  --kmp-bg-app: #020617;          /* slate-950 */
+  --kmp-bg-surface: #0f172a;      /* slate-900 */
+  --kmp-bg-subtle: #1e293b;       /* slate-800 */
+  --kmp-bg-elevated: #0f172a;     /* slate-900 */
+  --kmp-bg-input: #020617;        /* slate-950 */
+  --kmp-bg-input-disabled: #1e293b;
+
+  --kmp-text-primary: #f8fafc;    /* slate-50 */
+  --kmp-text-secondary: #e2e8f0;  /* slate-200 */
+  --kmp-text-muted: #94a3b8;      /* slate-400 */
+  --kmp-text-placeholder: #94a3b8;
+
+  --kmp-border: #334155;          /* slate-700 */
+  --kmp-border-subtle: #1e293b;   /* slate-800 */
+  --kmp-border-focus: #38bdf8;    /* sky-400 */
+  --kmp-ring-focus: rgba(56, 189, 248, 0.25);
+
+  --kmp-table-row-hover: rgba(30, 41, 59, 0.75);
+  --kmp-scroll-track: #0f172a;
+  --kmp-scroll-thumb: #475569;
+}
+
+/* ============================================================================
+   2. BASE DOCUMENT & TYPOGRAPHY DEFAULTS
+   ============================================================================ */
+@layer base {
+  html,
+  body,
+  #root {
+    background-color: var(--kmp-bg-app);
+    color: var(--kmp-text-primary);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Universal Search Bars, Text Inputs, Dropdowns & Textareas */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
+  select,
+  textarea {
+    background-color: var(--kmp-bg-input);
+    color: var(--kmp-text-primary);
+    border-color: var(--kmp-border);
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"])::placeholder,
+  textarea::placeholder {
+    color: var(--kmp-text-placeholder);
+    opacity: 1;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):focus,
+  select:focus,
+  textarea:focus {
+    border-color: var(--kmp-border-focus);
+    box-shadow: 0 0 0 2px var(--kmp-ring-focus);
+    outline: none;
+  }
+
+  input:disabled,
+  select:disabled,
+  textarea:disabled {
+    background-color: var(--kmp-bg-input-disabled);
+    color: var(--kmp-text-muted);
+    cursor: not-allowed;
+  }
+
+  /* Native <select> popup options (prevents white-on-white in Windows Chrome/Edge) */
+  select option,
+  select optgroup {
+    background-color: var(--kmp-bg-surface);
+    color: var(--kmp-text-primary);
+  }
+
+  /* Browser Autofill Override (prevents invisible text on saved credentials/searches) */
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  select:-webkit-autofill {
+    -webkit-text-fill-color: var(--kmp-text-primary) !important;
+    -webkit-box-shadow: 0 0 0 1000px var(--kmp-bg-input) inset !important;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+}
+
+/* ============================================================================
+   3. DARK-CONTAINER INPUTS (MODALS & DARK COMMAND BARS IN LIGHT MODE)
+   ============================================================================ */
+.bg-slate-900 input:not([type="checkbox"]):not([type="radio"]),
+.bg-slate-900 select,
+.bg-slate-900 textarea,
+.bg-slate-950 input:not([type="checkbox"]):not([type="radio"]),
+.bg-slate-950 select,
+.bg-slate-950 textarea {
+  background-color: #020617;
+  color: #f8fafc;
+  border-color: #334155;
+}
+
+.bg-slate-900 input::placeholder,
+.bg-slate-950 input::placeholder,
+.bg-slate-900 textarea::placeholder,
+.bg-slate-950 textarea::placeholder {
+  color: #94a3b8;
+}
+
+.bg-slate-900 select option,
+.bg-slate-950 select option {
+  background-color: #0f172a;
+  color: #f8fafc;
+}
+
+/* ============================================================================
+   4. ANTI-WASHOUT SAFEGUARDS FOR CARDS, TABLES & LEGACY COMPONENTS
+   ============================================================================ */
+/* In Light Mode: ensure light surfaces never render faint white/light-gray text */
+:root:not(.dark) .bg-white,
+:root:not(.dark) .bg-slate-50,
+:root:not(.dark) .bg-slate-100 {
+  color: #0f172a;
+}
+
+:root:not(.dark) .bg-white :is(.text-white, .text-slate-100, .text-slate-200):not(
+  [class*="bg-slate-8"],
+  [class*="bg-slate-9"],
+  [class*="bg-blue-6"],
+  [class*="bg-blue-7"],
+  [class*="bg-emerald-6"],
+  [class*="bg-emerald-7"],
+  [class*="bg-red-6"],
+  [class*="bg-red-7"],
+  [class*="bg-amber-6"],
+  [class*="bg-indigo-6"],
+  [class*="bg-cyan-6"],
+  [class*="bg-rose-6"],
+  [class*="bg-black"],
+  button,
+  a
+) {
+  color: #0f172a;
+}
+
+/* In Dark Mode: automatically adapt components that forgot dark:bg-* / dark:text-* */
+.dark .bg-white:not([class*="dark:bg-"]) {
+  background-color: #0f172a;
+  color: #f8fafc;
+}
+
+.dark .bg-slate-50:not([class*="dark:bg-"]),
+.dark .bg-slate-100:not([class*="dark:bg-"]) {
+  background-color: #1e293b;
+  color: #f1f5f9;
+}
+
+.dark .border-slate-200:not([class*="dark:border-"]),
+.dark .border-slate-300:not([class*="dark:border-"]) {
+  border-color: #334155;
+}
+
+.dark .text-slate-900:not([class*="dark:text-"]),
+.dark .text-slate-800:not([class*="dark:text-"]),
+.dark .text-gray-900:not([class*="dark:text-"]) {
+  color: #f8fafc;
+}
+
+.dark .text-slate-700:not([class*="dark:text-"]),
+.dark .text-slate-600:not([class*="dark:text-"]),
+.dark .text-gray-700:not([class*="dark:text-"]) {
+  color: #cbd5e1;
+}
+
+/* ============================================================================
+   5. UNIVERSAL TABLE & STICKY HEADER CONTRAST
+   ============================================================================ */
+table tbody tr {
+  transition: background-color 0.12s ease;
+}
+
+table tbody tr:hover {
+  background-color: var(--kmp-table-row-hover);
+}
+
+/* ============================================================================
+   6. UNIFIED SCROLLBARS
+   ============================================================================ */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: var(--kmp-scroll-track);
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--kmp-scroll-thumb);
+  border-radius: 9999px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #64748b;
+}
+
+/* ============================================================================
+   7. PRINT / DOSSIER EXPORT OVERRIDE (ALWAYS CRISP BLACK ON WHITE PAPER)
+   ============================================================================ */
+@media print {
+  html,
+  body,
+  #root,
+  .dark {
+    background: #ffffff !important;
+    color: #000000 !important;
+    color-scheme: light !important;
+  }
+
+  * {
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+}

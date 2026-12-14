@@ -451,6 +451,10 @@ os.makedirs("uploads", exist_ok=True)
 app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
 
 app.add_middleware(SystemActivityMiddleware)
+from routers.universal_forensic_hooks import install_universal_forensic_hooks
+
+install_universal_forensic_hooks()
+
 
 app.add_middleware(
     CORSMiddleware,

@@ -1418,88 +1418,133 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
         </div>
       </div>
 
-      <div className="bg-white dark:bg-slate-900 p-4 rounded-xl shadow-sm border border-slate-200 dark:border-slate-800 flex flex-col xl:flex-row items-start xl:items-center justify-between gap-5 relative z-20">
-        <div className="flex flex-wrap items-center gap-3 bg-slate-50 dark:bg-slate-800/80 p-2 rounded-lg border border-slate-100 dark:border-slate-700 w-full xl:w-auto">
-          <span className="text-xs font-extrabold text-blue-900 dark:text-blue-300 uppercase flex items-center tracking-wider mr-1">
-            <Filter size={14} className="mr-1.5 text-blue-600 dark:text-blue-400" /> Filter Scope:
+      <div className="bg-white dark:bg-slate-900 px-3 py-2 rounded-xl shadow-sm border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2 relative z-20">
+        <div className="flex flex-wrap items-center gap-1.5 bg-slate-50 dark:bg-slate-800/80 px-2 py-1.5 rounded-lg border border-slate-200/80 dark:border-slate-700 flex-1 min-w-0">
+          <span className="text-[10px] font-extrabold text-blue-900 dark:text-blue-300 uppercase flex items-center tracking-wider mr-0.5 shrink-0">
+            <Filter size={12} className="mr-1 text-blue-600 dark:text-blue-400" /> Scope:
           </span>
-          <select value={filterRegion} onChange={(e) => { setFilterRegion(stripHtmlTags(e.target.value)); setFilterStation('ALL STATIONS'); }} disabled={!canViewGlobalActive} className="border border-slate-300 dark:border-slate-700 rounded-md p-2 text-xs shadow-sm bg-white dark:bg-slate-900 font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer min-w-[180px]">
-            {canViewGlobalActive ? (<><option value="ALL REGIONS">ALL REGIONS (GLOBAL)</option>{Object.keys(REGIONAL_HIERARCHY || {}).map(reg => <option key={reg} value={reg}>{reg}</option>)}</>) : <option value={userRegClean}>{userRegClean}</option>}
+
+          <select
+            value={filterRegion}
+            onChange={(e) => { setFilterRegion(stripHtmlTags(e.target.value)); setFilterStation('ALL STATIONS'); }}
+            disabled={!canViewGlobalActive}
+            className="h-7 border border-slate-300 dark:border-slate-700 rounded-md px-2 py-0.5 text-[11px] bg-white dark:bg-slate-900 font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer max-w-[165px] truncate"
+          >
+            {canViewGlobalActive ? (
+              <>
+                <option value="ALL REGIONS">ALL REGIONS (GLOBAL)</option>
+                {Object.keys(REGIONAL_HIERARCHY || {}).map(reg => <option key={reg} value={reg}>{reg}</option>)}
+              </>
+            ) : (
+              <option value={userRegClean}>{userRegClean}</option>
+            )}
           </select>
-          <select value={filterStation} onChange={(e) => setFilterStation(stripHtmlTags(e.target.value))} disabled={!canViewGlobalActive && !isRPC && !isTopCommand} className="border border-slate-300 dark:border-slate-700 rounded-md p-2 text-xs shadow-sm bg-white dark:bg-slate-900 font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer min-w-[200px]">
+
+          <select
+            value={filterStation}
+            onChange={(e) => setFilterStation(stripHtmlTags(e.target.value))}
+            disabled={!canViewGlobalActive && !isRPC && !isTopCommand}
+            className="h-7 border border-slate-300 dark:border-slate-700 rounded-md px-2 py-0.5 text-[11px] bg-white dark:bg-slate-900 font-bold text-slate-700 dark:text-slate-200 outline-none cursor-pointer max-w-[175px] truncate"
+          >
             {canViewGlobalActive || isRPC || isTopCommand ? (
               <>
                 <option value="ALL STATIONS">ALL STATIONS / DIVISIONS</option>
-                {filterRegion !== 'ALL REGIONS' && REGIONAL_HIERARCHY?.[filterRegion] ? REGIONAL_HIERARCHY[filterRegion].map(stat => (
-                  <option key={stat} value={stat}>{stat}</option>
-                )) : null}
+                {filterRegion !== 'ALL REGIONS' && REGIONAL_HIERARCHY?.[filterRegion]
+                  ? REGIONAL_HIERARCHY[filterRegion].map(stat => (
+                      <option key={stat} value={stat}>{stat}</option>
+                    ))
+                  : null}
               </>
-            ) : <option value={currentUser?.station}>{stripHtmlTags(currentUser?.station)}</option>}
+            ) : (
+              <option value={currentUser?.station}>{stripHtmlTags(currentUser?.station)}</option>
+            )}
           </select>
-          
-          <div className="relative flex items-center min-w-[240px]">
-            <Search size={14} className="absolute left-3 text-slate-400 dark:text-slate-500" />
-            <input 
-              type="text" 
-              value={searchTerm} 
-              onChange={(e) => setSearchTerm(e.target.value)} 
-              placeholder="Search individual FNUM, name, IPPS..." 
-              className="w-full pl-9 pr-3 py-1.5 border border-slate-300 dark:border-slate-700 rounded-md text-xs font-bold text-slate-800 dark:text-slate-200 outline-none focus:ring-2 focus:ring-blue-500 bg-white dark:bg-slate-950"
+
+          <div className="relative flex items-center flex-1 min-w-[165px] max-w-[230px]">
+            <Search size={12} className="absolute left-2.5 text-slate-400 dark:text-slate-500 pointer-events-none" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Search F/No, name, IPPS..."
+              className="w-full h-7 pl-7 pr-6 py-0.5 border border-slate-300 dark:border-slate-700 rounded-md text-[11px] font-bold text-slate-800 dark:text-slate-200 outline-none focus:ring-1 focus:ring-blue-500 bg-white dark:bg-slate-950"
             />
-            {searchTerm && <button onClick={() => setSearchTerm('')} className="absolute right-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 text-xs font-bold">×</button>}
+            {searchTerm && (
+              <button
+                type="button"
+                onClick={() => setSearchTerm('')}
+                className="absolute right-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 text-xs font-bold cursor-pointer"
+              >
+                ×
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 w-full xl:w-auto">
-          <button onClick={() => { fetchPendingUsers(); fetchAllSystemUsers(); fetchModRequests(); fetchAuditLogs(); fetchResets(); fetchLockdownStatus(); fetchDbQueryStatus(); }} className="bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-bold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm">
-            <RefreshCw size={14} className="mr-2 text-blue-600 dark:text-blue-400" /> Sync Queue
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => { fetchPendingUsers(); fetchAllSystemUsers(); fetchModRequests(); fetchAuditLogs(); fetchResets(); fetchLockdownStatus(); fetchDbQueryStatus(); }}
+            className="h-7 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-bold px-2.5 py-1 rounded-md text-[11px] flex items-center transition cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw size={12} className="mr-1.5 text-blue-600 dark:text-blue-400" /> Sync Queue
           </button>
+
           {isSuperAdmin && (
-            <button onClick={() => { fetchLockdownStatus(); setShowLockdownModal(true); }} className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer border ${activeLockdownCount > 0 ? 'bg-red-950 border-red-500 text-red-200 animate-pulse' : 'bg-amber-950/60 border-amber-600/50 text-amber-300'}`}>
-              <span>🔒</span><span>{activeLockdownCount > 0 ? `Lockdowns (${activeLockdownCount} Active)` : 'Lockdowns'}</span>
+            <button
+              type="button"
+              onClick={() => { fetchLockdownStatus(); setShowLockdownModal(true); }}
+              className={`h-7 px-2.5 py-1 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer border whitespace-nowrap ${
+                activeLockdownCount > 0
+                  ? 'bg-red-950 border-red-500 text-red-200 animate-pulse'
+                  : 'bg-amber-950/60 border-amber-600/50 text-amber-300'
+              }`}
+            >
+              <span>🔒</span>
+              <span>{activeLockdownCount > 0 ? `Lockdowns (${activeLockdownCount})` : 'Lockdowns'}</span>
             </button>
           )}
 
-
-          {/* High Command: System-Wide Toggle (Super Admin remains exempt) */}
           {canToggleKillSwitch && (
             <button
+              type="button"
               onClick={() => handleKillSwitchToggle('GLOBAL')}
               disabled={loadingKillSwitch}
               title="Toggle System-Wide AI DB Query (Super Admin remains exempt)"
-              className={`font-bold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm border ${
+              className={`h-7 font-bold px-2.5 py-1 rounded-md text-[11px] flex items-center transition cursor-pointer border whitespace-nowrap ${
                 dbQueryStatus.global_db_query_enabled
                   ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-600 text-emerald-800 dark:text-emerald-300'
                   : 'bg-red-50 dark:bg-red-950/40 border-red-400 dark:border-red-600 text-red-800 dark:text-red-300'
               }`}
             >
               {loadingKillSwitch ? (
-                <Loader2 size={14} className="mr-2 animate-spin text-slate-500" />
+                <Loader2 size={12} className="mr-1.5 animate-spin text-slate-500" />
               ) : (
-                <AlertTriangle size={14} className={`mr-2 ${dbQueryStatus.global_db_query_enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`} />
+                <AlertTriangle size={12} className={`mr-1.5 ${dbQueryStatus.global_db_query_enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`} />
               )}
-              {dbQueryStatus.global_db_query_enabled ? 'System AI DB: ON' : 'System AI DB: KILLED'}
+              {dbQueryStatus.global_db_query_enabled ? 'AI DB: ON' : 'AI DB: KILLED'}
             </button>
           )}
 
-          {/* Principal Super Admin ONLY: Universal Kill Override */}
           {isPrincipalSuperAdmin && !isReadOnlyObserver && (
             <button
+              type="button"
               onClick={() => handleKillSwitchToggle('UNIVERSAL')}
               disabled={loadingKillSwitch}
               title="Super Admin Master Override: Blocks AI DB Query for ALL other accounts including High Command"
-              className={`font-extrabold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm border ${
+              className={`h-7 font-extrabold px-2.5 py-1 rounded-md text-[11px] flex items-center transition cursor-pointer border whitespace-nowrap ${
                 dbQueryStatus.universal_kill_active
                   ? 'bg-amber-950 border-amber-500 text-amber-200 animate-pulse'
                   : 'bg-rose-950/60 border-rose-500 text-rose-200 hover:bg-rose-900'
               }`}
             >
-              <Shield size={14} className="mr-2" />
-              {dbQueryStatus.universal_kill_active ? 'Lift Universal AI Kill' : 'Universal AI Kill'}
+              <Shield size={12} className="mr-1.5" />
+              {dbQueryStatus.universal_kill_active ? 'Lift Universal Kill' : 'Universal AI Kill'}
             </button>
           )}
         </div>
       </div>
+
 
       <div className="flex border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-t-xl shadow-sm overflow-x-auto custom-scrollbar">
         <button
