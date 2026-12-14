@@ -769,7 +769,8 @@ async def process_tactical_query(
                         show_contacts = is_top_admin or user_perms.get('ai_hr_confidential') is True
                         live_data_context += "- Active Charge Office Desk Sessions (12-Hour Shift Locks):\n"
                         for d in desks:
-                            desk_tel = f" (Tel: {d.desk_officer_phone})" if (show_contacts and getattr(d, 'desk_officer_phone', None)) else ""
+                            desk_officer_phone = getattr(d, 'desk_officer_phone', None)
+                            desk_tel = f" (Tel: {desk_officer_phone})" if (show_contacts and desk_officer_phone) else ""
                             oc_str = _fmt_person(getattr(d, 'oc_station_json', None), include_phone=show_contacts)
                             do_str = _fmt_person(getattr(d, 'duty_officer_json', None), include_phone=show_contacts)
                             sd_str = _fmt_person(getattr(d, 'sd_constable_json', None), include_phone=show_contacts)
@@ -1041,12 +1042,14 @@ async def process_tactical_query(
         contents = [tactical_context]
         if file:
             image_bytes = await file.read()
+            mime_type = file.content_type or "application/octet-stream"
             contents.append(
                 types.Part.from_bytes(
                     data=image_bytes,
-                    mime_type=file.content_type
+                    mime_type=mime_type
                 )
             )
+
 
         # 🟢 Expanded fallback chain for API compatibility
         candidate_models = [
@@ -1155,19 +1158,22 @@ async def send_email_notification(recipients: list[str], subject: str, html_body
 
 def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str):
     """
-    Background worker that independently commits AI crash diagnostics to AI_Command_Logs 
+    Background worker that independently commits AI crash diagnostics to AI_Command_Logs
     and attempts high-command memo dispatch without cross-rollback failures.
     """
     # Skip normal client validation/auth errors (400, 401, 403, 422) to preserve AI quota
     telemetry_blob = f"{payload.glitch_category} {json.dumps(payload.network_errors)} {json.dumps(payload.console_logs)}".upper()
     if any(code in telemetry_blob for code in ["HTTP_400", "400 BAD REQUEST", "HTTP_401", "HTTP_403", "HTTP_422"]):
         return
-    db_gen = get_db()
-    logs_db_gen = get_logs_db()
-    db = next(db_gen)
-    logs_db = next(logs_db_gen)
-    
+
+    db = None
+    logs_db = None
     try:
+        db_gen = get_db()
+        logs_db_gen = get_logs_db()
+        db = next(db_gen)
+        logs_db = next(logs_db_gen)
+
         # 1. Identify User Details
         UserModel = getattr(models, 'Users', getattr(models, 'User', None))
         user_name = "Unknown Officer"
@@ -1192,7 +1198,7 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
             "3. The User: Who experienced this?\n"
             "4. The Remedy: Actionable fix for the development/admin team."
         )
-        
+
         if api_key and (payload.console_logs or payload.network_errors):
             client = genai.Client(api_key=api_key, http_options={'api_version': 'v1'})
             for m in ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']:
@@ -1211,7 +1217,7 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
                     print(f"AI Auto-Diagnosis failed on {m}: {ai_err}")
                     continue
 
-        # 3. 🟢 CRITICAL: Save to AI Command Logs Table and Commit Instantly
+        # 3. Save to AI Command Logs Table and Commit Instantly
         try:
             LogModel = getattr(models, 'AI_Command_Logs', getattr(models, 'AICommandLogs', None))
             if LogModel:
@@ -1223,27 +1229,27 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
                     target_station="KMP HEADQUARTERS"
                 )
                 db.add(new_ai_log)
-                db.commit() # Commit log immediately so it is never lost
+                db.commit()
         except Exception as log_err:
             db.rollback()
             print(f"⚠️ Failed to commit AI Command Log: {log_err}")
 
+        glitch_summary = (
+            f"<div style='background-color: #fef2f2; border-left: 4px solid #b91c1c; padding: 15px; margin-bottom: 20px;'>"
+            f"<h3 style='color: #991b1b; margin-top: 0;'>SYSTEM CRASH TELEMETRY</h3>"
+            f"<p><strong>Category:</strong> {payload.glitch_category}</p>"
+            f"<p><strong>Page Location:</strong> {payload.page_name}</p>"
+            f"<p><strong>Trigger Element:</strong> {payload.element_point}</p>"
+            f"</div>"
+            f"<div style='background-color: #f8fafc; border: 1px solid #cbd5e1; padding: 15px; white-space: pre-wrap;'>"
+            f"<h4 style='color: #1e293b; margin-top: 0;'>🤖 AI ROOT-CAUSE ANALYSIS</h4>"
+            f"{ai_diagnosis}"
+            f"</div>"
+            f"<hr/><p style='font-size: 11px; color: #64748b;'><strong>Raw Console Trace:</strong><br/>{json.dumps(payload.console_logs)}</p>"
+        )
+
         # 4. Attempt Admin Communication Dispatch (Isolated in its own try/except)
         try:
-            glitch_summary = (
-                f"<div style='background-color: #fef2f2; border-left: 4px solid #b91c1c; padding: 15px; margin-bottom: 20px;'>"
-                f"<h3 style='color: #991b1b; margin-top: 0;'>SYSTEM CRASH TELEMETRY</h3>"
-                f"<p><strong>Category:</strong> {payload.glitch_category}</p>"
-                f"<p><strong>Page Location:</strong> {payload.page_name}</p>"
-                f"<p><strong>Trigger Element:</strong> {payload.element_point}</p>"
-                f"</div>"
-                f"<div style='background-color: #f8fafc; border: 1px solid #cbd5e1; padding: 15px; white-space: pre-wrap;'>"
-                f"<h4 style='color: #1e293b; margin-top: 0;'>🤖 AI ROOT-CAUSE ANALYSIS</h4>"
-                f"{ai_diagnosis}"
-                f"</div>"
-                f"<hr/><p style='font-size: 11px; color: #64748b;'><strong>Raw Console Trace:</strong><br/>{json.dumps(payload.console_logs)}</p>"
-            )
-            
             import pytz
             eat_tz = pytz.timezone("Africa/Nairobi")
             uganda_now = datetime.now(eat_tz).replace(tzinfo=None)
@@ -1269,7 +1275,7 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
             db.rollback()
             print(f"⚠️ Failed to dispatch Admin Communication alert: {comm_err}")
 
-# 5. Dispatch email asynchronously using a dedicated daemon thread
+        # 5. Dispatch email asynchronously using a dedicated daemon thread
         try:
             high_command_emails = [
                 email[0] for email in db.query(models.Users.email).filter(
@@ -1283,7 +1289,7 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
                     )
                 ).all() if email[0] and "@" in email[0]
             ]
-            
+
             if high_command_emails:
                 email_html = f"""
                 <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
@@ -1291,12 +1297,10 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
                     {glitch_summary}
                 </div>
                 """
-                
-                # 🟢 FIX: Use a dedicated daemon thread instead of directly manipulating asyncio loops inside a BackgroundTask
+
                 def run_crash_email_thread(emails, subject_line, html_content):
                     try:
                         import asyncio
-                        # A fresh asyncio run block isolated in its own thread guarantees it won't clash with FastAPI
                         asyncio.run(
                             send_email_notification(
                                 emails,
@@ -1309,10 +1313,10 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
 
                 import threading
                 threading.Thread(
-                    target=run_crash_email_thread, 
+                    target=run_crash_email_thread,
                     args=(
-                        high_command_emails, 
-                        f"⚠️ CRASH DETECTED: {payload.page_name} [{fnum_val}]", 
+                        high_command_emails,
+                        f"⚠️ CRASH DETECTED: {payload.page_name} [{fnum_val}]",
                         email_html
                     ),
                     daemon=True
@@ -1321,7 +1325,7 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
         except Exception as mail_err:
             print(f"❌ Failed to query or dispatch automated glitch alert email: {mail_err}")
 
-        # 5. Log System Activity
+        # 6. Log System Activity
         try:
             record_neon_activity(
                 logs_db=logs_db,
@@ -1337,8 +1341,17 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
     except Exception as e:
         print(f"🚨 Background Glitch Processor Critical Failure: {str(e)}")
     finally:
-        db.close()
-        logs_db.close()
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+        if logs_db is not None:
+            try:
+                logs_db.close()
+            except Exception:
+                pass
+
 
 @router.post("/report-crash")
 async def report_client_crash(
