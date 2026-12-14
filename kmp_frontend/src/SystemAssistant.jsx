@@ -1,6 +1,6 @@
 // src/components/SystemAssistant.jsx
 import React, { useState, useRef, useEffect } from 'react';
-import { Sparkles, Send, Bot, User, Loader2, Minimize2, Maximize2, ChevronDown, Wrench, X } from 'lucide-react';
+import { Sparkles, Send, Bot, User, Loader2, Minimize2, Maximize2, ChevronDown, Wrench, X, Database } from 'lucide-react';
 import { authFetch } from './api';
 
 const FormattedMessage = ({ content }) => {
@@ -70,6 +70,15 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
     (currentUser?.position || '').toUpperCase().includes('KMP COMMANDER') ||
     (currentUser?.position || '').toUpperCase().includes('DEPUTY KMP COMMANDER');
 
+  // 3-Tier AI DB Query Status (Personal session toggle for cleared regional/delegated users)
+  const [dbQueryStatus, setDbQueryStatus] = useState({
+    can_toggle_personal: false,
+    global_db_query_enabled: true,
+    universal_kill_active: false,
+    personal_db_query_enabled: false
+  });
+  const canTogglePersonalRef = useRef(false);
+
   // Technical Glitch Verification States
   const [showVerificationModal, setShowVerificationModal] = useState(false);
   const [verifyCategory, setVerifyCategory] = useState('System showing zeros where data should exist');
@@ -83,7 +92,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
     {
       sender: 'ai',
       text: limitedMode
-        ? 'Greetings, Officer. I am your KMP Access Assistant. Tap a quick query below or type your question regarding credentials and portal access.'
+        ? 'Greetings, Officer. I am your KMP Access Assistant. Tap a quick query below or type your question regarding individual credentials, Charge Office desk logins (OTP), and portal access.'
         : `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant**\n\nWelcome, ${currentUser?.rank || 'Officer'} ${currentUser?.name || ''}. How may I assist your command jurisdiction today?`,
       metadata: null
     }
@@ -99,18 +108,70 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
     }
   }, [messages, loading]);
 
+  const fetchDbQueryStatus = async () => {
+    if (limitedMode) return;
+    try {
+      const res = await authFetch('/api/v1/ai/db-query-status');
+      if (res && res.ok) {
+        const data = await res.json();
+        setDbQueryStatus(data);
+        canTogglePersonalRef.current = Boolean(data.can_toggle_personal);
+      }
+    } catch {
+      // keep default state
+    }
+  };
+
+  useEffect(() => {
+    if (limitedMode) return;
+    if (isOpen) {
+      fetchDbQueryStatus();
+    } else if (canTogglePersonalRef.current) {
+      authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
+      setDbQueryStatus((prev) => ({ ...prev, personal_db_query_enabled: false }));
+    }
+  }, [isOpen, limitedMode]);
+
+  useEffect(() => {
+    return () => {
+      if (!limitedMode && canTogglePersonalRef.current) {
+        authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
+      }
+    };
+  }, [limitedMode]);
+
+  const handleTogglePersonalDbQuery = async () => {
+    try {
+      const res = await authFetch('/api/v1/ai/admin/toggle-db-query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: 'PERSONAL' })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(`❌ ${data.detail || 'Failed to toggle personal AI DB query.'}`);
+        return;
+      }
+      await fetchDbQueryStatus();
+    } catch {
+      alert('Failed to toggle personal AI DB query.');
+    }
+  };
+
   const quickPrompts = limitedMode
     ? [
+        'How do Charge Office desk logins work?',
         'How do I request access?',
         'What format is my Force Number?',
         'Password requirements',
         'Account approval status'
       ]
     : [
+        'Active Charge Office desks & Duty Officers',
+        'Recent Charge Office handovers',
+        'Recent case statements & client notifications',
         'Full rank census breakdown',
-        'Bank & branch distribution',
         'Officers overdue for rotation (5+ yrs)',
-        'Length of service & rank tenure summary',
         'Data completeness audit (NIN/IPPS/TIN)',
         'Regional manpower count'
       ];
@@ -119,17 +180,48 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
   const getLocalLoginAnswer = (query) => {
     const lower = query.toLowerCase();
 
+    if (
+      lower.includes('charge office') ||
+      lower.includes('desk') ||
+      lower.includes('otp') ||
+      lower.includes('co-') ||
+      lower.includes('handover') ||
+      lower.includes('duty officer') ||
+      lower.includes('oc station')
+    ) {
+      return (
+        "### Charge Office Accounts & Desk Login (OTP)\n" +
+        "• **Shared Station Terminals:** Charge Office accounts use the `CO-<STATION>` login ID and support up to **5 concurrent desks (`DESK 1`–`DESK 5`)** on a **12-hour shift lock**.\n" +
+        "• **Two-Gateway Verification (Inbuilt OTP):** After signing in, you must toggle an available desk (`DESK 1`–`DESK 5`) and enter the **inbuilt SMS OTP** sent to your personal phone number. Once verified, that desk is locked to your personal digital signature (`F/No, Rank, Name`) until shift expiry or handover.\n" +
+        "• **Mandatory Shift Roster:** Every shift displays the imprinted **OC Station / OC Post** and requires the **Duty Officer**, **SD Constable**, and any additional on-duty personnel with their **Force Numbers, Ranks, Names, and phone contacts**.\n" +
+        "• **Dedicated Dashboard & Permitted Pages:** Charge Office accounts bypass the standard Home Dashboard and open directly on **Charge Office Handover**. Access is strictly scoped to **Charge Office Handover**, **Command Communications**, **Crime/Incident Registry**, **Daily Lock-up Matrix**, **OPS Statistics**, and **Impounded Exhibits**."
+      );
+    }
+    if (lower.includes('statement') || lower.includes('sms') || lower.includes('email') || lower.includes('client')) {
+      return (
+        "### Case Statements & Client Notifications\n" +
+        "• **Statements Tab (Crime Registry):** Each logged incident supports structured **Complainant**, **Witness**, **Accused**, and **Reference Upgrade** statements tied directly to the SD Ref.\n" +
+        "• **Client SMS & Email Alerts:** Crime reports capture Complainant Name, Client Phone, Client Email, and Court Hearing Date, dispatching initial case reference notifications via SMS and Email."
+      );
+    }
+    if (lower.includes('timeout') || lower.includes('session')) {
+      return (
+        "### Session Security & Timeout Policy\n" +
+        "• **Individual Accounts:** 60-minute sliding session with a privacy curtain after inactivity and a 60-second timeout warning requiring an explicit **'Continue Session'** click to renew.\n" +
+        "• **Charge Office Desks:** Locked to a **12-hour shift window** tied to the verified desk officer's personal OTP and digital signature."
+      );
+    }
     if (lower.includes('access') || lower.includes('request') || lower.includes('signup') || lower.includes('account')) {
       return "### Access Request Workflow\nTo request access as a new officer:\n• Click **'Sign Up (Request Access)'** on the main login card.\n• Fill out your official **Force Number** and **IPPS** details.\n• Upload your mandatory service identification photograph.\n• Accept the **Terms & Policy** before submitting your application for High Command review.";
     }
     if (lower.includes('force number') || lower.includes('fnum') || lower.includes('format')) {
-      return '### Force Number Formatting\n• Force Numbers must be entered in official uppercase format (e.g., `A/2408` or numeric service IDs like `63034`).\n• Ensure it matches your active deployment records in the HR Nominal Roll.';
+      return '### Force Number Formatting\n• Individual Force Numbers must be entered in official uppercase format (e.g., `A/2408` or numeric service IDs like `63034`).\n• Dedicated Charge Office terminals use the station desk format (e.g., `CO-SEETA` or `CO-JINJA-ROAD`).\n• Ensure it matches your active deployment records in the HR Nominal Roll.';
     }
     if (lower.includes('password') || lower.includes('key') || lower.includes('requirement')) {
-      return '### Security Key & Password Policy\n• Passwords require a minimum of **8 characters** combining uppercase letters, lowercase letters, and digits.\n• Accounts trigger a temporary **30-second security lockout** after 3 consecutive failed login attempts.';
+      return '### Security Key & Password Policy\n• Passwords require a minimum of **8 characters** combining uppercase letters, lowercase letters, digits, and symbols.\n• Accounts trigger a temporary **30-second security lockout** after 3 consecutive failed login attempts.';
     }
     if (lower.includes('reset') || lower.includes('forgot')) {
-      return "### Password Recovery\n• Click **'Forgot Security Key?'** on the login form.\n• Enter your registered Force Number and submit a reset request directly to Command review logs.";
+      return "### Password Recovery\n• Click **'Forgot Security Key?'** on the login form.\n• Enter your registered Force Number (or `CO-<STATION>` ID) and submit a reset request directly to Command review logs.";
     }
     if (lower.includes('status') || lower.includes('approval')) {
       return '### Account Approval Status\n• New account requests are vetted by Super Administrators or Regional Commanders.\n• Once approved, your credentials will authorize successfully against the central database.';
@@ -332,6 +424,22 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
             </div>
 
             <div className="flex items-center space-x-1">
+              {!limitedMode && dbQueryStatus.can_toggle_personal && (
+                <button
+                  type="button"
+                  onClick={handleTogglePersonalDbQuery}
+                  disabled={dbQueryStatus.universal_kill_active || !dbQueryStatus.global_db_query_enabled}
+                  className={`px-2 py-1 rounded-md text-[10px] font-bold flex items-center gap-1 transition cursor-pointer border disabled:opacity-40 disabled:cursor-not-allowed ${
+                    dbQueryStatus.personal_db_query_enabled
+                      ? 'bg-emerald-950 hover:bg-emerald-900 border-emerald-500 text-emerald-200'
+                      : 'bg-slate-900 hover:bg-slate-800 border-slate-600 text-slate-300'
+                  }`}
+                  title="Affects only your current session; resets automatically when closed"
+                >
+                  <Database size={11} />
+                  <span>{dbQueryStatus.personal_db_query_enabled ? 'My DB: ON' : 'My DB: OFF'}</span>
+                </button>
+              )}
               {hasDiagnosticClearance && (
                 <button
                   type="button"

@@ -819,11 +819,22 @@ def update_user_access(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Security Violation: Only Principal Super Admins, Super Admins, Assistant Super Admins, KMP Commanders, Deputy KMP Commanders, and KMP Admin Officers can grant Global Full Access / Bypass Clearance."
                 )
+
+        granting_ai_hr = (
+            (new_perms.get("ai_hr_access") is True and current_perms.get("ai_hr_access") is not True)
+            or (new_perms.get("ai_hr_confidential") is True and current_perms.get("ai_hr_confidential") is not True)
+        )
+        if granting_ai_hr and not check_master_clearance(current_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Security Violation: Only Super Admins, Assistant Super Admins, or KMP High Command can grant AI Nominal Roll / Confidential HR query clearance."
+            )
+
         target_user.permissions = new_perms
         flag_modified(target_user, "permissions")
 
-    db.commit()
 
+    db.commit()
 
     record_neon_activity(
         logs_db=logs_db, fnum=current_user.fnum, action_type="UPDATE", module="USER_ACCESS",
@@ -1765,7 +1776,7 @@ def trigger_tactical_briefs(
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
-    brief_type = payload.get("brief_type", "ALL") if payload else "ALL"
+    brief_type = (payload.get("brief_type") or payload.get("briefType") or "ALL") if payload else "ALL"
     origin_note = f"Manually triggered by {current_user.fnum} {current_user.rank} {current_user.name}"
     
     # Hand off the duty to the core engine via FastAPI's background tasks
@@ -2371,4 +2382,121 @@ def create_charge_office_desk_account(
         "region": region,
         "oc_station": imprinted_oc,
         "message": f"Dedicated Charge Office account '{desk_fnum}' created and active (OC: {oc_summary}).",
+    }
+
+@router.post("/lockup-compliance-alert")
+def dispatch_lockup_compliance_alerts(
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    enforce_mutation_clearance(current_user)
+    delegation = verify_admin_delegation(current_user, db)
+    if not delegation["is_admin"]:
+        raise HTTPException(status_code=403, detail="Clearance Denied: Command authorization required.")
+
+    eat_tz = pytz.timezone("Africa/Nairobi")
+    now_eat = datetime.now(eat_tz).replace(tzinfo=None)
+    today_iso = now_eat.strftime("%Y-%m-%d")
+    today_dmy = now_eat.strftime("%d/%m/%Y")
+
+    # 1. Resolve Lockup & Communications models
+    LockupModel = getattr(models, "Lockup_Matrix", getattr(models, "LockupMatrix", getattr(models, "SuspectLockup", None)))
+    CommModel = getattr(models, "Admin_Communication", getattr(models, "AdminCommunication", getattr(models, "AdminCommunications", None)))
+    if not LockupModel:
+        raise HTTPException(status_code=500, detail="Lockup model not configured.")
+
+    # 2. Gather all expected stations within the caller's jurisdiction
+    user_q = db.query(models.Users.station, models.Users.region).filter(
+        models.Users.is_approved == True,
+        models.Users.role != "REVOKED",
+        models.Users.station.isnot(None),
+    )
+    if not delegation["is_global"] and current_user.region:
+        user_q = user_q.filter(func.upper(models.Users.region) == current_user.region.strip().upper())
+
+    station_region_map = {}
+    for stn, reg in user_q.distinct().all():
+        s_clean = str(stn or "").strip().upper()
+        r_clean = str(reg or "").strip().upper()
+        if s_clean and s_clean not in ("HQ", "KMP HEADQUARTERS", "POLICE HEADQUARTERS", "NAGURU"):
+            station_region_map[s_clean] = r_clean
+
+    # 3. Find stations that HAVE logged a lock-up census today
+    logged_q = db.query(LockupModel.station)
+    if hasattr(LockupModel, "date"):
+        logged_q = logged_q.filter(or_(LockupModel.date == today_iso, LockupModel.date == today_dmy))
+    elif hasattr(LockupModel, "created_at"):
+        logged_q = logged_q.filter(func.date(LockupModel.created_at) == now_eat.date())
+
+    compliant_stations = {str(row[0] or "").strip().upper() for row in logged_q.distinct().all() if row[0]}
+
+    # 4. Identify non-compliant stations
+    missing_stations = sorted(set(station_region_map.keys()) - compliant_stations)
+    if not missing_stations:
+        return {
+            "status": "all_compliant",
+            "date": today_dmy,
+            "missing_stations": [],
+            "message": "All stations have logged their daily lock-up census today.",
+        }
+
+    # 5. Dispatch in-app Compliance Alerts + Emails to each missing station
+    dispatched_count = 0
+    for stn in missing_stations:
+        reg = station_region_map[stn]
+        recipients = db.query(models.Users).filter(
+            models.Users.is_approved == True,
+            models.Users.role != "REVOKED",
+            func.upper(models.Users.station) == stn,
+        ).all()
+
+        target_fnums = [u.fnum.strip().upper() for u in recipients if u.fnum]
+        target_emails = [u.email.strip() for u in recipients if u.email and "@" in u.email]
+
+        subject = f"⚠️ COMPLIANCE ALERT: Daily Lock-up Census Overdue ({stn} — {today_dmy})"
+        html_body = (
+            f"<div style='font-family: Arial, sans-serif; padding: 16px; border-left: 4px solid #dc2626; background: #fef2f2;'>"
+            f"<h3 style='color: #b91c1c; margin-top: 0;'>Daily Lock-up Census Compliance Notice</h3>"
+            f"<p><strong>{stn} ({reg})</strong> has not logged its Daily Lock-up Matrix census for <strong>{today_dmy}</strong>.</p>"
+            f"<p>Please submit the current suspect lock-up count immediately via the <strong>Daily Lock-up Matrix</strong> module.</p>"
+            f"</div>"
+        )
+
+        if CommModel and target_fnums:
+            db.add(CommModel(
+                msg_ref=f"UPF/LOCKUP-COMP/{now_eat.strftime('%Y%m%d%H%M%S')}-{dispatched_count + 1}",
+                sender_fnum=current_user.fnum,
+                sender_name=f"{current_user.fnum}, {current_user.rank or ''}, {current_user.name}",
+                target_audience="SPECIFIC_USER",
+                target_region=reg,
+                target_fnum=",".join(sorted(set(target_fnums))),
+                message_type="COMPLIANCE_ALERT",
+                subject=subject,
+                message=html_body,
+                created_at=now_eat,
+            ))
+            dispatched_count += 1
+
+        if target_emails:
+            background_tasks.add_task(send_email_notification, sorted(set(target_emails)), subject, html_body)
+
+    db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="DISPATCH",
+        module="LOCKUP_COMPLIANCE",
+        target_id=today_iso,
+        changes_summary=f"Dispatched lock-up compliance alerts to {len(missing_stations)} non-compliant stations: {', '.join(missing_stations)}.",
+    )
+
+    return {
+        "status": "success",
+        "date": today_dmy,
+        "missing_count": len(missing_stations),
+        "missing_stations": missing_stations,
+        "alerts_dispatched": dispatched_count,
     }

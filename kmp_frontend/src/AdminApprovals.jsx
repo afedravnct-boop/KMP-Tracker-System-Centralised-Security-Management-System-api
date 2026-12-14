@@ -223,6 +223,14 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
 
   const actorFnum = (currentUser?.fnum || "").trim().toUpperCase();
   const isPrincipalSuperAdmin = actorFnum === "A/2408" || currentUser?.role === "SUPER_ADMIN";
+  const actorRole = (currentUser?.role || "").trim().toUpperCase();
+  const actorPos = (currentUser?.position || "").trim().toUpperCase();
+  const isHighCommandAiController =
+    isPrincipalSuperAdmin ||
+    actorRole === "ASSISTANT_SUPER_ADMIN" ||
+    actorPos.includes("KMP COMMANDER") ||
+    actorPos.includes("DEPUTY KMP COMMANDER") ||
+    actorPos.includes("KMP ADMIN");
 
   const handleToggleBox = (permKey, currentVal) => {
     const lockInfo = clearanceLocks[permKey];
@@ -287,8 +295,10 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
                 const isSelf = user.fnum === currentUser?.fnum;
                 const isObserverCol = key === 'global_observer';
                 const isOpenCol = key === 'global_open';
+                const isAiHrCol = key === 'ai_hr_access' || key === 'ai_hr_confidential';
                 const isMutuallyDisabled = (isObserverCol && Boolean(userPerms.global_open)) || (isOpenCol && Boolean(userPerms.global_observer));
-                const isDisabled = isSelf || isMutuallyDisabled || (isOpenCol && !isPrincipalSuperAdmin);
+                const isDisabled = isSelf || isMutuallyDisabled || (isOpenCol && !isPrincipalSuperAdmin) || (isAiHrCol && !isHighCommandAiController);
+
 
                 return (
                   <div 
@@ -627,8 +637,15 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
   const [showBriefingModal, setShowBriefingModal] = useState(false);
   const [showCreateChargeOfficeModal, setShowCreateChargeOfficeModal] = useState(false);
 
-  const [isDbKillActive, setIsDbKillActive] = useState(false);
+  const [dbQueryStatus, setDbQueryStatus] = useState({
+    is_super_admin: false,
+    can_toggle_universal: false,
+    can_toggle_global: false,
+    global_db_query_enabled: true,
+    universal_kill_active: false
+  });
   const [loadingKillSwitch, setLoadingKillSwitch] = useState(false);
+
   const [activeLockdownCount, setActiveLockdownCount] = useState(0);
   const [showLockdownModal, setShowLockdownModal] = useState(false);
   const [lockdownRegionFilter, setLockdownRegionFilter] = useState("KMP NORTH");
@@ -685,7 +702,18 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
 
   const hasDelegatedApprovalPower = currentUser?.permissions?.can_approve === true || currentUser?.permissions?.system_admin === true;
   const canAccessApprovalsPage = isTopCommand || hasDelegatedApprovalPower || currentUser?.permissions?.acc_approvals === true || isReadOnlyObserver;
-  const canToggleKillSwitch = isSuperAdmin || userRoleClean === 'ASSISTANT_SUPER_ADMIN' || hasDelegatedApprovalPower || currentUser?.permissions?.ai_hr_access === true;
+  const isPrincipalSuperAdmin =
+    isSuperAdmin || stripHtmlTags(currentUser?.fnum || '').toUpperCase().includes('A/2408');
+
+  const isHighCommandAiController =
+    isPrincipalSuperAdmin ||
+    userRoleClean === 'ASSISTANT_SUPER_ADMIN' ||
+    userPosClean.includes('KMP COMMANDER') ||
+    userPosClean.includes('DEPUTY KMP COMMANDER') ||
+    userPosClean.includes('KMP ADMIN');
+
+  const canToggleKillSwitch = isHighCommandAiController && !isReadOnlyObserver;
+
   const canViewGlobalActive = canViewGlobal || isGlobalTier || isReadOnlyObserver;
  
   const canTriggerBriefs = 
@@ -750,19 +778,49 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     }
   };
 
-  const handleKillSwitchToggle = async () => {
-    if (isReadOnlyObserver) return alert("SECURITY RESTRICTION: Read-only clearance does not permit toggling the AI database kill switch.");
-    setLoadingKillSwitch(true);
+  const fetchDbQueryStatus = useCallback(async () => {
+    if (!hasValidSession() || !isHighCommandAiController) return;
     try {
-      const res = await authFetch('/api/v1/ai/admin/toggle-db-query', { method: 'POST' });
+      const res = await authFetch('/api/v1/ai/db-query-status');
       if (res && res.ok) {
         const data = await res.json();
-        setIsDbKillActive(!data.ai_database_query_enabled);
+        setDbQueryStatus(data);
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  }, [isHighCommandAiController]);
+
+  const handleKillSwitchToggle = async (scope = 'GLOBAL') => {
+    if (isReadOnlyObserver) return alert("SECURITY RESTRICTION: Read-only clearance does not permit toggling the AI database kill switch.");
+    if (scope === 'UNIVERSAL' && !isPrincipalSuperAdmin) {
+      return alert("SECURITY RESTRICTION: Only the Principal Super Admin can toggle the Universal AI DB Kill Switch.");
+    }
+    if (!isHighCommandAiController) {
+      return alert("SECURITY RESTRICTION: Only High Command can toggle system-wide AI database querying.");
+    }
+
+    setLoadingKillSwitch(true);
+    try {
+      const res = await authFetch('/api/v1/ai/admin/toggle-db-query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res && res.ok) {
+        await fetchDbQueryStatus();
         alert(data.message);
-      } else alert("Failed to toggle AI database kill switch.");
-    } catch (err) { alert("Error contacting the server."); } 
-    finally { setLoadingKillSwitch(false); }
+      } else {
+        alert(`❌ ${data.detail || 'Failed to toggle AI database kill switch.'}`);
+      }
+    } catch (err) {
+      alert("Error contacting the server.");
+    } finally {
+      setLoadingKillSwitch(false);
+    }
   };
+
 
   const handleToggleLockdown = async (type, name, currentStatus) => {
     if (isReadOnlyObserver) return alert("SECURITY RESTRICTION: Read-only clearance does not permit managing system lockdowns.");
@@ -1109,6 +1167,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     } catch (err) { console.error(err); }
   }, []);
 
+
   const fetchPendingUsers = useCallback(async () => {
     if (!hasValidSession()) return;
     setLoadingPending(true);
@@ -1196,7 +1255,9 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     else if (activeTab === 'logs') { fetchAuditLogs(); fetchAllSystemUsers(); }
     else if (activeTab === 'resets') fetchResets();
     fetchLockdownStatus();
-  }, [activeTab, fetchPendingUsers, fetchAllSystemUsers, fetchModRequests, fetchAuditLogs, fetchResets, fetchLockdownStatus]);
+    fetchDbQueryStatus();
+  }, [activeTab, fetchPendingUsers, fetchAllSystemUsers, fetchModRequests, fetchAuditLogs, fetchResets, fetchLockdownStatus, fetchDbQueryStatus]);
+
 
   // 🟢 NEW GRAMMATICAL TAB VIEW TRACKER
   const prevTabRef = useRef(null);
@@ -1385,7 +1446,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full xl:w-auto">
-          <button onClick={() => { fetchPendingUsers(); fetchAllSystemUsers(); fetchModRequests(); fetchAuditLogs(); fetchResets(); fetchLockdownStatus(); }} className="bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-bold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm">
+          <button onClick={() => { fetchPendingUsers(); fetchAllSystemUsers(); fetchModRequests(); fetchAuditLogs(); fetchResets(); fetchLockdownStatus(); fetchDbQueryStatus(); }} className="bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 font-bold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm">
             <RefreshCw size={14} className="mr-2 text-blue-600 dark:text-blue-400" /> Sync Queue
           </button>
           {isSuperAdmin && (
@@ -1394,10 +1455,42 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
             </button>
           )}
 
+
+          {/* High Command: System-Wide Toggle (Super Admin remains exempt) */}
           {canToggleKillSwitch && (
-            <button onClick={handleKillSwitchToggle} disabled={loadingKillSwitch} className={`font-bold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm border ${isDbKillActive ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-600 text-emerald-800 dark:text-emerald-300' : 'bg-red-50 dark:bg-red-950/40 border-red-400 dark:border-red-600 text-red-800 dark:text-red-300'}`}>
-              {loadingKillSwitch ? <Loader2 size={14} className="mr-2 animate-spin text-slate-500" /> : <AlertTriangle size={14} className={`mr-2 ${isDbKillActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`} />}
-              {isDbKillActive ? 'AI DB Query: ON' : 'AI DB Query: KILLED'}
+            <button
+              onClick={() => handleKillSwitchToggle('GLOBAL')}
+              disabled={loadingKillSwitch}
+              title="Toggle System-Wide AI DB Query (Super Admin remains exempt)"
+              className={`font-bold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm border ${
+                dbQueryStatus.global_db_query_enabled
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-400 dark:border-emerald-600 text-emerald-800 dark:text-emerald-300'
+                  : 'bg-red-50 dark:bg-red-950/40 border-red-400 dark:border-red-600 text-red-800 dark:text-red-300'
+              }`}
+            >
+              {loadingKillSwitch ? (
+                <Loader2 size={14} className="mr-2 animate-spin text-slate-500" />
+              ) : (
+                <AlertTriangle size={14} className={`mr-2 ${dbQueryStatus.global_db_query_enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`} />
+              )}
+              {dbQueryStatus.global_db_query_enabled ? 'System AI DB: ON' : 'System AI DB: KILLED'}
+            </button>
+          )}
+
+          {/* Principal Super Admin ONLY: Universal Kill Override */}
+          {isPrincipalSuperAdmin && !isReadOnlyObserver && (
+            <button
+              onClick={() => handleKillSwitchToggle('UNIVERSAL')}
+              disabled={loadingKillSwitch}
+              title="Super Admin Master Override: Blocks AI DB Query for ALL other accounts including High Command"
+              className={`font-extrabold px-4 py-2 rounded-lg text-xs flex items-center transition cursor-pointer shadow-sm border ${
+                dbQueryStatus.universal_kill_active
+                  ? 'bg-amber-950 border-amber-500 text-amber-200 animate-pulse'
+                  : 'bg-rose-950/60 border-rose-500 text-rose-200 hover:bg-rose-900'
+              }`}
+            >
+              <Shield size={14} className="mr-2" />
+              {dbQueryStatus.universal_kill_active ? 'Lift Universal AI Kill' : 'Universal AI Kill'}
             </button>
           )}
         </div>
@@ -1578,8 +1671,10 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                           {CLEARANCE_MATRIX_COLS.map((col, idx) => {
                             const isObserverCol = col.key === 'global_observer';
                             const isOpenCol = col.key === 'global_open';
+                            const isAiHrCol = col.key === 'ai_hr_access' || col.key === 'ai_hr_confidential';
                             const isMutuallyDisabled = (isObserverCol && Boolean(p.global_open)) || (isOpenCol && Boolean(p.global_observer));
-                            const isDisabled = isSelf || isMutuallyDisabled || !canModifyThisUser || isReadOnlyObserver || (isOpenCol && !isSuperAdmin);
+                            const isDisabled = isSelf || isMutuallyDisabled || !canModifyThisUser || isReadOnlyObserver || (isOpenCol && !isSuperAdmin) || (isAiHrCol && !isHighCommandAiController);
+
 
                             return (
                               <td key={idx} className="p-2 text-center border-l border-slate-100 dark:border-slate-800 w-20 min-w-[80px]">

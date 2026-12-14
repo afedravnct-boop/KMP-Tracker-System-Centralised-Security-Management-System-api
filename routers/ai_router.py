@@ -54,27 +54,81 @@ class DiagnosisVerificationPayload(BaseModel):
     console_logs: list[str] = []
     network_errors: list[str] = []
 
+class ToggleDbQueryPayload(BaseModel):
+    scope: Optional[str] = "AUTO"  # "AUTO" | "PERSONAL" | "GLOBAL" | "UNIVERSAL"
+
+
+def is_principal_super_admin(user) -> bool:
+    role = (getattr(user, "role", "") or "").strip().upper()
+    fnum = (getattr(user, "fnum", "") or "").strip().upper()
+    return role == "SUPER_ADMIN" or "A/2408" in fnum
+
+
+def is_high_command_ai_controller(user) -> bool:
+    """Super Admin, Assistant Super Admin, KMP Commander, Deputy KMP Commander, KMP Admin."""
+    if is_principal_super_admin(user):
+        return True
+    role = (getattr(user, "role", "") or "").strip().upper()
+    pos = (getattr(user, "position", "") or "").strip().upper()
+    return (
+        role == "ASSISTANT_SUPER_ADMIN"
+        or "KMP COMMANDER" in pos
+        or "DEPUTY KMP COMMANDER" in pos
+        or "KMP ADMIN" in pos
+    )
+
+
+def _get_config_flag(db: Session, key: str, default: bool) -> bool:
+    ConfigModel = getattr(models, "SystemConfig", None)
+    if not ConfigModel:
+        return default
+    row = db.query(ConfigModel).filter(ConfigModel.config_key == key).first()
+    if not row:
+        return default
+    return str(row.config_value).strip().lower() == "true"
+
+
+def _set_config_flag(db: Session, key: str, value: bool) -> None:
+    ConfigModel = getattr(models, "SystemConfig", None)
+    if not ConfigModel:
+        raise HTTPException(status_code=500, detail="SystemConfig model is not initialized.")
+    val_str = "true" if value else "false"
+    row = db.query(ConfigModel).filter(ConfigModel.config_key == key).first()
+    if row:
+        row.config_value = val_str
+    else:
+        db.add(ConfigModel(config_key=key, config_value=val_str))
+
+
 def is_db_query_globally_enabled(user, db: Session) -> bool:
-    role = (user.role or "").upper()
-    if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
+    # 1. Principal Super Admin is NEVER affected by any global or universal kill switch
+    if is_principal_super_admin(user):
         return True
 
-    ConfigModel = getattr(models, 'SystemConfig', None)
-    if not ConfigModel:
-        return True 
-    config = db.query(ConfigModel).filter(ConfigModel.config_key == "ai_database_query_enabled").first()
-    
-    if config and str(config.config_value).lower() == "false":
+    # 2. Super Admin's Universal Kill blocks EVERYONE except Super Admin
+    if _get_config_flag(db, "ai_database_universal_kill", default=False):
         return False
-        
-    return True
+
+    # 3. System-wide toggle (controlled by High Command)
+    global_enabled = _get_config_flag(db, "ai_database_query_enabled", default=True)
+    if not global_enabled:
+        return False
+
+    # 4. High Command users follow the global toggle directly
+    if is_high_command_ai_controller(user):
+        return True
+
+    # 5. Cleared Regional / Delegated users use their own personal session toggle (default OFF)
+    user_fnum = (getattr(user, "fnum", "") or "").strip().upper()
+    return _get_config_flag(db, f"ai_user_db_query_{user_fnum}", default=False)
+
 
 def check_ai_db_query_clearance(user) -> bool:
-    role = (user.role or "").upper()
-    if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
+    if is_high_command_ai_controller(user):
         return True
 
-    perms = user.permissions or {}
+    role = (getattr(user, "role", "") or "").strip().upper()
+    perms = getattr(user, "permissions", None) or {}
     if isinstance(perms, str):
         try:
             perms = json.loads(perms)
@@ -82,59 +136,181 @@ def check_ai_db_query_clearance(user) -> bool:
             perms = {}
 
     is_super_tier = role == "ADMIN"
-    has_delegated_power = perms.get("can_approve") is True or perms.get("system_admin") is True or perms.get("ai_hr_access") is True
-    
+    has_delegated_power = (
+        perms.get("can_approve") is True
+        or perms.get("system_admin") is True
+        or perms.get("ai_hr_access") is True
+    )
     return is_super_tier or has_delegated_power
+
+
+@router.get("/db-query-status")
+async def get_ai_db_query_status(
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    is_sa = is_principal_super_admin(current_user)
+    is_hc = is_high_command_ai_controller(current_user)
+    has_clearance = check_ai_db_query_clearance(current_user)
+    user_fnum = (current_user.fnum or "").strip().upper()
+
+    global_enabled = _get_config_flag(db, "ai_database_query_enabled", default=True)
+    universal_kill = _get_config_flag(db, "ai_database_universal_kill", default=False)
+    personal_enabled = _get_config_flag(db, f"ai_user_db_query_{user_fnum}", default=False)
+
+    return {
+        "is_super_admin": is_sa,
+        "can_toggle_universal": is_sa,
+        "can_toggle_global": is_hc,
+        "can_toggle_personal": has_clearance and not is_hc,
+        "global_db_query_enabled": global_enabled,
+        "universal_kill_active": universal_kill,
+        "personal_db_query_enabled": personal_enabled,
+        "effective_db_query_enabled": has_clearance and is_db_query_globally_enabled(current_user, db),
+    }
+
+
+@router.post("/personal-db-query/reset")
+async def reset_personal_ai_db_query(
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    """Resets a regional/delegated user's personal AI DB query toggle to default (OFF) when closing the AI Console."""
+    if is_high_command_ai_controller(current_user):
+        return {"status": "ignored", "message": "High Command accounts are governed by global controls."}
+
+    ConfigModel = getattr(models, "SystemConfig", None)
+    if ConfigModel:
+        user_fnum = (current_user.fnum or "").strip().upper()
+        key = f"ai_user_db_query_{user_fnum}"
+        row = db.query(ConfigModel).filter(ConfigModel.config_key == key).first()
+        if row:
+            db.delete(row)
+            db.commit()
+
+    return {
+        "status": "success",
+        "personal_db_query_enabled": False,
+        "message": "Personal AI Nominal Roll / DB query session ended and reset to default.",
+    }
+
 
 @router.post("/admin/toggle-db-query")
 async def toggle_ai_database_queries(
+    payload: Optional[ToggleDbQueryPayload] = None,
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
+    current_user: models.Users = Depends(get_current_user),
 ):
-    role = (current_user.role or "").upper()
-    if role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
-        perms = current_user.permissions or {}
-        if isinstance(perms, str):
-            try: perms = json.loads(perms)
-            except Exception: perms = {}
-        has_delegated_power = perms.get("can_approve") is True or perms.get("system_admin") is True or perms.get("ai_hr_access") is True
-        if not has_delegated_power:
-            raise HTTPException(status_code=403, detail="Clearance Denied: Super Admin, Assistant Super Admin, or delegated authorization required to toggle the global AI kill switch.")
-    
-    ConfigModel = getattr(models, 'SystemConfig', None)
-    if not ConfigModel:
-        raise HTTPException(status_code=500, detail="SystemConfig model is not initialized.")
-        
-    config = db.query(ConfigModel).filter(ConfigModel.config_key == "ai_database_query_enabled").first()
-    
-    current_state = True
-    if config:
-        current_state = str(config.config_value).lower() == "true"
-        new_state_str = "false" if current_state else "true"
-        config.config_value = new_state_str
+    is_sa = is_principal_super_admin(current_user)
+    is_hc = is_high_command_ai_controller(current_user)
+    has_clearance = check_ai_db_query_clearance(current_user)
+
+    if not has_clearance:
+        raise HTTPException(
+            status_code=403,
+            detail="Clearance Denied: You do not have AI database query authorization.",
+        )
+
+    requested_scope = ((payload.scope if payload else "AUTO") or "AUTO").strip().upper()
+    if requested_scope == "AUTO":
+        effective_scope = "GLOBAL" if is_hc else "PERSONAL"
     else:
-        new_state_str = "false"
-        new_config = ConfigModel(config_key="ai_database_query_enabled", config_value=new_state_str)
-        db.add(new_config)
-        
+        effective_scope = requested_scope
+
+    # 1. UNIVERSAL KILL — STRICTLY SUPER ADMIN ONLY
+    if effective_scope == "UNIVERSAL":
+        if not is_sa:
+            raise HTTPException(
+                status_code=403,
+                detail="Clearance Denied: Only the Principal Super Admin can toggle the Universal AI DB Kill Switch.",
+            )
+        current_kill = _get_config_flag(db, "ai_database_universal_kill", default=False)
+        new_kill = not current_kill
+        _set_config_flag(db, "ai_database_universal_kill", new_kill)
+        db.commit()
+
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action_type="UPDATE",
+            module="TACTICAL_AI",
+            target_id="AI_DATABASE_UNIVERSAL_KILL",
+            changes_summary=f"Super Admin {current_user.fnum} set Universal AI DB Kill Switch to: {'ACTIVE' if new_kill else 'LIFTED'}.",
+        )
+        return {
+            "status": "success",
+            "scope": "UNIVERSAL",
+            "universal_kill_active": new_kill,
+            "ai_database_query_enabled": not new_kill,
+            "message": (
+                "UNIVERSAL KILL ACTIVATED: AI Database Querying is now disabled for all non-Super Admin accounts."
+                if new_kill
+                else "UNIVERSAL KILL LIFTED: Standard AI Database Query rules restored."
+            ),
+        }
+
+    # 2. GLOBAL TOGGLE — HIGH COMMAND ONLY (NEVER AFFECTS SUPER ADMIN)
+    if effective_scope == "GLOBAL":
+        if not is_hc:
+            raise HTTPException(
+                status_code=403,
+                detail="Clearance Denied: Regional/delegated users cannot toggle system-wide AI DB queries.",
+            )
+        current_global = _get_config_flag(db, "ai_database_query_enabled", default=True)
+        new_global = not current_global
+        _set_config_flag(db, "ai_database_query_enabled", new_global)
+        db.commit()
+
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action_type="UPDATE",
+            module="TACTICAL_AI",
+            target_id="AI_DATABASE_KILLSWITCH",
+            changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} toggled system-wide AI DB Query to: {str(new_global).upper()} (Super Admin exempt).",
+        )
+        return {
+            "status": "success",
+            "scope": "GLOBAL",
+            "ai_database_query_enabled": new_global,
+            "message": f"System-wide AI Database Querying has been {'ENABLED' if new_global else 'DISABLED'} (Super Admin remains exempt).",
+        }
+
+    # 3. PERSONAL TOGGLE — REGIONAL / DELEGATED USERS ONLY (AFFECTS ONLY THEMSELVES)
+    if _get_config_flag(db, "ai_database_universal_kill", default=False) or not _get_config_flag(db, "ai_database_query_enabled", default=True):
+        raise HTTPException(
+            status_code=403,
+            detail="System-wide AI Database Querying is currently disabled by High Command.",
+        )
+
+    user_fnum = (current_user.fnum or "").strip().upper()
+    personal_key = f"ai_user_db_query_{user_fnum}"
+    current_personal = _get_config_flag(db, personal_key, default=False)
+    new_personal = not current_personal
+    _set_config_flag(db, personal_key, new_personal)
     db.commit()
-    new_bool_state = new_state_str == "true"
 
     record_neon_activity(
         logs_db=logs_db,
         fnum=current_user.fnum,
         action_type="UPDATE",
         module="TACTICAL_AI",
-        target_id="AI_DATABASE_KILLSWITCH",
-        changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} toggled AI Database Querying kill-switch to: {new_state_str.upper()}."
+        target_id=personal_key,
+        changes_summary=f"{current_user.fnum} toggled personal AI Nominal Roll/DB Query session to: {str(new_personal).upper()}.",
     )
-    
     return {
-        "status": "success", 
-        "ai_database_query_enabled": new_bool_state,
-        "message": f"AI Database Querying has been {'ENABLED' if new_bool_state else 'DISABLED (Navigation & Docs Only for standard users)'}."
+        "status": "success",
+        "scope": "PERSONAL",
+        "personal_db_query_enabled": new_personal,
+        "ai_database_query_enabled": new_personal,
+        "message": (
+            "Personal AI Nominal Roll / DB Query ENABLED for your current console session only."
+            if new_personal
+            else "Personal AI Nominal Roll / DB Query DISABLED."
+        ),
     }
+
 
 def check_diagnostic_clearance(user) -> bool:
     role = (user.role or "").strip().upper()
@@ -272,6 +448,24 @@ async def process_public_tactical_query(
             "You are the public-facing Kampala Metropolitan Police (KMP) System Navigation and Support Assistant. "
             "Your role is strictly limited to helping users navigate the login/signup portal, "
             "explaining system features, guiding them through password reset requests, account approval workflows, and answering questions about platform usage.\n\n"
+            "PLATFORM ARCHITECTURE & NEW MODULES:\n"
+            "- Individual User Sessions vs. Charge Office Desk Sessions:\n"
+            "  * Individual Officers: Sign in with their personal Force/File Number (60-minute sliding session, 29-minute inactivity curtain, and explicit 'Continue Session' button renewal).\n"
+            "  * Charge Office Accounts (Unique Shared Station Terminals): Provisioned per station/post using the `CO-<STATION>` format (role `CHARGE_OFFICE`). Unlike individual accounts, a single Charge Office account supports up to 5 concurrent desks (`DESK 1`–`DESK 5`) on a 12-hour shift lock. Charge Office accounts are governance-protected: regional users (other than RPC/Deputy RPC) cannot revoke or delete them directly—only block and escalate to Command/Super Admin.\n"
+            "- Inbuilt OTP & Two-Gateway Desk Verification (Gateway 1 & 2):\n"
+            "  * Upon login, a Charge Office terminal is locked behind the Desk Confirmation Gate until the officer toggles an available desk (`DESK 1`–`DESK 5`) and enters the inbuilt time-limited SMS OTP dispatched to their personal phone number.\n"
+            "  * Once verified, that desk is locked to the officer's personal digital signature (`F/No, Rank, Name`) for the 12-hour shift and cannot be toggled by another user until shift expiry or formal handover.\n"
+            "- Mandatory Shift Command Roster & Personnel Details:\n"
+            "  * OC Station / OC Post: Automatically resolved from the Nominal Roll, imprinted on the Charge Office account, and mandatorily displayed on the active shift header.\n"
+            "  * Duty Officer & SD Constable: Required on shift start and handover (with option to carry over or update), capturing full Force Number, Rank, Name, and personal contact phone number.\n"
+            "  * Additional Shift Personnel: Supports logging extra on-duty personnel with their specific responsibilities, Force Numbers, Ranks, Names, and phone contacts.\n"
+            "- Charge Office Dashboard & Restricted Page Access:\n"
+            "  * Different Home Landing: Charge Office accounts bypass the standard Home Dashboard completely and land directly on the **Charge Office Handover** module, with a persistent 'Back to Charge Office Handover' navigation bar when viewing other permitted modules.\n"
+            "  * Hard-Guarded Permitted Pages: Strictly limited to **Charge Office Handover**, **Command Communications** (station-isolated compliance alerts + upward escalation via `MY_ADMIN_TIERS`), **Crime/Incident Registry**, **Daily Lock-up Matrix**, **OPS Statistics**, and **Impounded Exhibits**.\n"
+            "  * Restricted Modules: Charge Office accounts cannot access the standard Home Dashboard, Nominal Roll, Establishments, Analytics Dashboard, Documents & Reports Hub, Access Approvals, Consolidated Entries, AI Command Console, or Master Database Exports.\n"
+            "- Crime Incident Registry Statements Tab: Records structured Complainant, Witness, Accused, and Reference Upgrade statements linked directly to each SD Ref.\n"
+            "- Client SMS & Email Notifications: Crime reports capture Complainant Name, Client Phone, Client Email, and Court Hearing Date, dispatching initial case reference notifications via SMS and Email.\n"
+            "- Nominal Roll: Tracks full personnel deployment, tenure brackets, officer email reminders, and archive/reintegration history.\n\n"
             "CRITICAL SECURITY RESTRICTION: You have NO access to live operational data, crime records, cell detentions, case files, or personnel nominal rolls. "
             "Never hallucinate or provide live database metrics. Keep answers concise, helpful, and professional."
         )
@@ -476,6 +670,133 @@ async def process_tactical_query(
                 db.rollback()
                 diagnostic_errors.append(f"CrimeReports Table: {str(e)}")
 
+            # 6B. Recent Crime Reports & Client SMS/Email Notification Tracking
+            try:
+                CrimeReportsModel = getattr(models, 'Crime_Reports', getattr(models, 'CrimeReports', None))
+                if CrimeReportsModel:
+                    q = db.query(CrimeReportsModel)
+                    if not is_top_admin and hasattr(CrimeReportsModel, 'station'):
+                        q = q.filter(func.upper(CrimeReportsModel.station) == user_station_val)
+                    recent_crimes = q.order_by(CrimeReportsModel.id.desc()).limit(20).all()
+                    if recent_crimes:
+                        live_data_context += "- Recent Crime Registry & Client Notification Status:\n"
+                        for r in recent_crimes:
+                            notified = "SENT" if getattr(r, 'initial_notification_text', None) else "NOT SENT"
+                            client_contact = (
+                                f"Phone: {getattr(r, 'client_phone', 'N/A')}, Email: {getattr(r, 'client_email', 'N/A')}"
+                                if (is_top_admin or user_perms.get('ai_hr_confidential') is True)
+                                else ("RECORDED" if (getattr(r, 'client_phone', None) or getattr(r, 'client_email', None)) else "NONE")
+                            )
+                            live_data_context += (
+                                f"  * [{getattr(r, 'region', 'KMP')} / {getattr(r, 'station', 'HQ')}] "
+                                f"SD: {getattr(r, 'sd_ref', 'N/A')} | Date: {getattr(r, 'date', 'N/A')} | "
+                                f"Offence: {getattr(r, 'offence', 'N/A')} | Status: {getattr(r, 'status', 'N/A')} | "
+                                f"Complainant: {getattr(r, 'complainant_name', 'N/A')} | Client Contact: {client_contact} | "
+                                f"SMS/Email Copy: {notified} | Court Date: {getattr(r, 'court_hearing_date', 'N/A')}\n"
+                            )
+                        records_scanned += len(recent_crimes)
+            except Exception as e:
+                db.rollback()
+                diagnostic_errors.append(f"CrimeReports Client Tracking: {str(e)}")
+
+            # 6C. Case Statements Tab (Complainant, Witness, Accused, Reference Upgrades)
+            try:
+                StmtModel = getattr(models, 'Case_Statements', getattr(models, 'CaseStatements', None))
+                if StmtModel:
+                    q = db.query(StmtModel)
+                    if not is_top_admin and hasattr(StmtModel, 'place_recorded'):
+                        q = q.filter(func.upper(StmtModel.place_recorded).ilike(f"%{user_station_val}%"))
+                    stmts = q.order_by(StmtModel.id.desc()).limit(20).all()
+                    if stmts:
+                        live_data_context += "- Recorded Case Statements:\n"
+                        for s in stmts:
+                            live_data_context += (
+                                f"  * SD: {getattr(s, 'sd_ref', 'N/A')} | Category: {getattr(s, 'statement_category', 'N/A')} | "
+                                f"Person: {getattr(s, 'person_name', 'N/A')} | Date: {getattr(s, 'date_recorded', 'N/A')} {getattr(s, 'time_recorded', '')} | "
+                                f"Place: {getattr(s, 'place_recorded', 'N/A')} | Recorded By: {getattr(s, 'recorded_by', 'N/A')}\n"
+                            )
+                        records_scanned += len(stmts)
+            except Exception as e:
+                db.rollback()
+                diagnostic_errors.append(f"CaseStatements Table: {str(e)}")
+
+            # 6D. Charge Office Handovers (Station Diary Shift Handovers)
+            try:
+                HandoverModel = getattr(models, 'ChargeOfficeHandover', getattr(models, 'ChargeOfficeHandovers', None))
+                if HandoverModel:
+                    q = db.query(HandoverModel)
+                    if not is_top_admin and hasattr(HandoverModel, 'station'):
+                        q = q.filter(func.upper(HandoverModel.station) == user_station_val)
+                    handovers = q.order_by(HandoverModel.id.desc()).limit(20).all()
+                    if handovers:
+                        live_data_context += "- Charge Office Shift Handovers:\n"
+                        for h in handovers:
+                            live_data_context += (
+                                f"  * [{getattr(h, 'region', 'KMP')} / {getattr(h, 'station', 'HQ')}] "
+                                f"SD: {getattr(h, 'sd_ref', 'N/A')} | {getattr(h, 'date_recorded', 'N/A')} {getattr(h, 'time_recorded', '')} | "
+                                f"Type: {getattr(h, 'shift_label', 'DUTY HANDOVER')} | Signed By: {getattr(h, 'created_by_account', 'N/A')} | "
+                                f"Narrative: {str(getattr(h, 'handover_narrative', ''))[:140]}...\n"
+                            )
+                        records_scanned += len(handovers)
+            except Exception as e:
+                db.rollback()
+                diagnostic_errors.append(f"ChargeOfficeHandover Table: {str(e)}")
+
+            # 6E. Active Charge Office Desk Sessions (Desks 1-5, OC Station, Duty Officer, SD Constable & Contacts)
+            try:
+                DeskModel = getattr(models, 'ChargeOfficeDeskSession', getattr(models, 'ChargeOfficeDeskSessions', None))
+                if DeskModel:
+                    q = db.query(DeskModel).filter(DeskModel.active == True)
+                    if not is_top_admin and hasattr(DeskModel, 'station'):
+                        q = q.filter(func.upper(DeskModel.station) == user_station_val)
+                    desks = q.order_by(DeskModel.id.desc()).limit(30).all()
+                    if desks:
+                        def _fmt_person(raw_json, include_phone=False):
+                            if not raw_json:
+                                return "UNASSIGNED"
+                            try:
+                                p = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                            except Exception:
+                                return "UNASSIGNED"
+                            if not isinstance(p, dict):
+                                return "UNASSIGNED"
+                            label = " ".join(str(p.get(k) or "").strip() for k in ("fnum", "rank", "name") if str(p.get(k) or "").strip())
+                            if not label:
+                                return "UNASSIGNED"
+                            phone = str(p.get("phone") or "").strip()
+                            return f"{label} (Tel: {phone})" if (include_phone and phone) else label
+
+                        show_contacts = is_top_admin or user_perms.get('ai_hr_confidential') is True
+                        live_data_context += "- Active Charge Office Desk Sessions (12-Hour Shift Locks):\n"
+                        for d in desks:
+                            desk_tel = f" (Tel: {d.desk_officer_phone})" if (show_contacts and getattr(d, 'desk_officer_phone', None)) else ""
+                            oc_str = _fmt_person(getattr(d, 'oc_station_json', None), include_phone=show_contacts)
+                            do_str = _fmt_person(getattr(d, 'duty_officer_json', None), include_phone=show_contacts)
+                            sd_str = _fmt_person(getattr(d, 'sd_constable_json', None), include_phone=show_contacts)
+
+                            extra_raw = getattr(d, 'additional_personnel_json', None)
+                            extra_count = 0
+                            if extra_raw:
+                                try:
+                                    extra_list = json.loads(extra_raw) if isinstance(extra_raw, str) else extra_raw
+                                    if isinstance(extra_list, list):
+                                        extra_count = len(extra_list)
+                                except Exception:
+                                    pass
+
+                            live_data_context += (
+                                f"  * [{getattr(d, 'region', 'KMP')} / {getattr(d, 'station', 'HQ')}] "
+                                f"Account: {getattr(d, 'account_fnum', 'N/A')} | {getattr(d, 'desk_label', 'DESK')} | "
+                                f"OTP Verified: {getattr(d, 'is_verified', False)} | "
+                                f"Desk Officer: {getattr(d, 'desk_officer_fnum', '')} {getattr(d, 'desk_officer_rank', '')} {getattr(d, 'desk_officer_name', 'UNASSIGNED')}{desk_tel} | "
+                                f"OC Station: {oc_str} | Duty Officer: {do_str} | SD Constable: {sd_str} | "
+                                f"Additional Personnel: {extra_count} | Expires: {getattr(d, 'shift_expires_at', 'N/A')}\n"
+                            )
+                        records_scanned += len(desks)
+            except Exception as e:
+                db.rollback()
+                diagnostic_errors.append(f"ChargeOfficeDeskSession Table: {str(e)}")
+
             # 7. HR / Nominal Roll (Full Column Analytics + Tiered Confidential Access)
             try:
                 can_view_confidential_hr = is_top_admin or user_perms.get('ai_hr_confidential') is True
@@ -629,12 +950,14 @@ async def process_tactical_query(
                                     f"Dir: {getattr(r, 'dir', 'N/A')} | Status: {getattr(r, 'status', 'ACTIVE')} | "
                                     f"Service: {f'{srv_y} yrs' if srv_y is not None else 'N/A'} | "
                                     f"At Station: {f'{dep_y} yrs' if dep_y is not None else 'N/A'} | "
-                                    f"On Rank: {f'{rnk_y} yrs' if rnk_y is not None else 'N/A'}"
+                                    f"On Rank: {f'{rnk_y} yrs' if rnk_y is not None else 'N/A'} | "
+                                    f"Reintegration: {getattr(r, 'reintegration_reason', 'N/A')}"
                                 )
                                 # Confidential PII columns strictly gated to Top Admin / Confidential Clearance
                                 if can_view_confidential_hr:
                                     row_line += (
                                         f" | [CONFIDENTIAL] Contact: {getattr(r, 'contact', 'N/A')} | "
+                                        f"Email: {getattr(r, 'email', 'N/A')} | "
                                         f"NIN: {getattr(r, 'nin', 'N/A')} | TIN: {getattr(r, 'tin', 'N/A')} | "
                                         f"Acc No: {getattr(r, 'acc_no', 'N/A')} | Exact DOB: {getattr(r, 'dob', 'N/A')}"
                                     )
@@ -653,7 +976,7 @@ async def process_tactical_query(
             "present in the live database extracts, including Force Number, Rank, Name, Sex, Position, Age Bracket (18+), Education Level, "
             "IPPS, Bank/Branch, Home District, Tribe, Station, District, Region, Section/Unit, Directorate, Status/Deployability, "
             "Length of Service (DOE), Station Tenure (D.O. Post), Rank Tenure (D.O. Pro), as well as confidential fields "
-            "(Contact, NIN, TIN, Bank Account Number, and Exact DOB). Never fabricate values not present in the extracts."
+            "(Contact, Email, NIN, TIN, Bank Account Number, and Exact DOB). Never fabricate values not present in the extracts."
             if can_view_confidential_hr
             else
             "SECURITY PROTOCOL: You are strictly forbidden from disclosing, processing, or hallucinating confidential PII "
@@ -668,6 +991,24 @@ async def process_tactical_query(
             f"CRITICAL PROTOCOL: Address the user using their full official credential: {current_user.fnum} {current_user.rank} {current_user.name}. "
             "Maintain a highly professional, concise, law-enforcement tone.\n\n"
             f"{pii_rule}\n\n"
+            "PLATFORM ARCHITECTURE & NEW MODULES:\n"
+            "- Individual User Sessions vs. Charge Office Desk Sessions:\n"
+            "  * Individual Officers: Sign in with their personal Force/File Number (60-minute sliding session, 29-minute inactivity curtain, and explicit 'Continue Session' button renewal).\n"
+            "  * Charge Office Accounts (Unique Shared Station Terminals): Provisioned per station/post using the `CO-<STATION>` format (role `CHARGE_OFFICE`). Unlike individual accounts, a single Charge Office account supports up to 5 concurrent desks (`DESK 1`–`DESK 5`) on a 12-hour shift lock. Charge Office accounts are governance-protected: regional users (other than RPC/Deputy RPC) cannot revoke or delete them directly—only block and escalate to Command/Super Admin.\n"
+            "- Inbuilt OTP & Two-Gateway Desk Verification (Gateway 1 & 2):\n"
+            "  * Upon login, a Charge Office terminal is locked behind the Desk Confirmation Gate until the officer toggles an available desk (`DESK 1`–`DESK 5`) and enters the inbuilt time-limited SMS OTP dispatched to their personal phone number.\n"
+            "  * Once verified, that desk is locked to the officer's personal digital signature (`F/No, Rank, Name`) for the 12-hour shift and cannot be toggled by another user until shift expiry or formal handover.\n"
+            "- Mandatory Shift Command Roster & Personnel Details:\n"
+            "  * OC Station / OC Post: Automatically resolved from the Nominal Roll, imprinted on the Charge Office account, and mandatorily displayed on the active shift header.\n"
+            "  * Duty Officer & SD Constable: Required on shift start and handover (with option to carry over or update), capturing full Force Number, Rank, Name, and personal contact phone number.\n"
+            "  * Additional Shift Personnel: Supports logging extra on-duty personnel with their specific responsibilities, Force Numbers, Ranks, Names, and phone contacts.\n"
+            "- Charge Office Dashboard & Restricted Page Access:\n"
+            "  * Different Home Landing: Charge Office accounts bypass the standard Home Dashboard completely and land directly on the **Charge Office Handover** module, with a persistent 'Back to Charge Office Handover' navigation bar when viewing other permitted modules.\n"
+            "  * Hard-Guarded Permitted Pages: Strictly limited to **Charge Office Handover**, **Command Communications** (station-isolated compliance alerts + upward escalation via `MY_ADMIN_TIERS`), **Crime/Incident Registry**, **Daily Lock-up Matrix**, **OPS Statistics**, and **Impounded Exhibits**.\n"
+            "  * Restricted Modules: Charge Office accounts cannot access the standard Home Dashboard, Nominal Roll, Establishments, Analytics Dashboard, Documents & Reports Hub, Access Approvals, Consolidated Entries, AI Command Console, or Master Database Exports.\n"
+            "- Crime Incident Registry Statements Tab: Records structured Complainant, Witness, Accused, and Reference Upgrade statements linked directly to each SD Ref.\n"
+            "- Client SMS & Email Notifications: Crime reports capture Complainant Name, Client Phone, Client Email, and Court Hearing Date, dispatching initial case reference notifications via SMS and Email.\n"
+            "- Nominal Roll: Tracks full personnel deployment, tenure brackets, officer email reminders, and archive/reintegration history.\n\n"
             "CAPABILITIES: You can answer direct operational questions using live database extracts, guide users through system navigation, "
             "answer platform policy questions, analyze uploaded photos/screenshots, and search uploaded command files."
         )

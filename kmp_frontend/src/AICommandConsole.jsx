@@ -88,6 +88,13 @@ const KNOWN_SYSTEM_ERRORS = [
     module: "app/core/security.py / auth.py",
     source: "Token expiration due to inactivity or server secret key invalidation following a deployment restart.",
     fix: "Trigger clearAuthSession() on the client and redirect user securely to the login portal."
+  },
+  {
+    pattern: "already toggled and locked|Desk Verification Required|12-hour shift|Verification code expired",
+    category: "Charge Office Desk Lock / OTP Gate Enforcement",
+    module: "routers/charge_office_handover.py / DeskConfirmationGate.jsx",
+    source: "Charge Office terminal attempted to access an occupied desk, expired OTP, or completed 12-hour shift window.",
+    fix: "Select an available desk (DESK 1–5), request a fresh personal phone SMS OTP, or complete a formal shift handover to release the desk."
   }
 ];
 
@@ -158,19 +165,20 @@ const AICommandConsole = ({ currentUser, onBack }) => {
   {
     id: 'init-1',
     sender: 'ai',
-    text: `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant (Gemini 2.5/2.0 Powered)**
+    text: `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant (Gemini Multimodal RAG)**
 
 Standing by for commander queries across all system modules. Here is an architectural overview of the system's operational interface:
 
-- **Home Dashboard:** Central command hub providing high-level operational summaries, quick-access metrics, and system status indicators.
-- **Command Communications:** Secure internal messaging network used to dispatch and track official directives, circulars, and announcements across regions, divisions, and specific stations.
-- **Crime / Incident Registry:** Core investigative ledger managing Station Diary (SD) references, offense categories, narratives, suspect demographics, and integrated lock-up population matrices.
+- **Home Dashboard:** Central command hub for individual officer accounts providing high-level operational summaries, quick-access metrics, and system status indicators.
+- **Charge Office Handover & Desk Sessions:** Dedicated shared station terminals (\`CO-<STATION>\`) supporting up to **5 concurrent desks (\`DESK 1\`–\`DESK 5\`)** with inbuilt personal-phone **SMS OTP verification (Gateway 1 & 2)**, a **12-hour shift lock**, personal digital signatures, mandatory **OC Station** display, **Duty Officer**, **SD Constable**, and additional shift personnel contacts. Charge Office accounts bypass the standard Home Dashboard, land directly on Charge Office Handover, and are strictly scoped to operational station modules.
+- **Command Communications:** Secure internal messaging network used to dispatch and track official directives, circulars, station-isolated compliance alerts, and upward escalations across regions, divisions, and specific stations.
+- **Crime / Incident Registry & Statements Tab:** Core investigative ledger managing Station Diary (SD) references, offense categories, narratives, suspect demographics, integrated lock-up population matrices, structured **Case Statements** (Complainant, Witness, Accused, Reference Upgrades), and **Client SMS & Email Notifications** (Complainant Name, Phone, Email, Court Hearing Date).
 - **Disruptive OPS Statistics:** Statistical tracking interface for operational metrics including arrests, police bonds given, cautioned cases, court committals, remands, convictions, and specialized agricultural crime summaries.
 - **Success Stories:** Dedicated archive logging high-impact operational breakthroughs, recoveries, and successful public safety missions.
 - **Impounded Exhibits:** Secure tracking ledger for confiscated vehicles, motorcycles, currency, and property exhibits. Fully integrated into the AI intelligence engine for automated property searches, status summaries, and jurisdiction-scoped queries.
 - **Establishments:** Structural command registry monitoring authorized personnel allocations versus actual deployment numbers across main stations, sub-stations, police posts, and security booths.
-- **Nominal Roll & HR Transfers:** Comprehensive personnel database tracking force/file numbers, ranks, IPPS/NIN records, biographical details, archival logs, and live tenure analytics (Length of Service, Station Deployment Duration / Overdue Rotations, Period on Current Rank, and Age Demographics).
-- **AI Command Console:** Natural language intelligence engine powered by Gemini 2.5/2.0-flash, allowing authorized commanders to query live database records securely with full multimodal photo and screenshot analysis support.
+- **Nominal Roll & HR Transfers:** Comprehensive personnel database tracking force/file numbers, ranks, IPPS/NIN records, officer email reminders, archival/reintegration history, and live tenure analytics (Length of Service, Station Deployment Duration / Overdue Rotations, Period on Current Rank, and Age Demographics).
+- **AI Command Console:** Natural language intelligence engine allowing authorized commanders to query live database records securely with full multimodal photo and screenshot analysis support.
 
 *Clearance Scope:* \`${officerFnum}\` | \`${officerRank}\` | \`${officerName}\`
 Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station || 'ALL'}\``,
@@ -184,7 +192,38 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
   const [filePreview, setFilePreview] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isFullScreen, setIsFullScreen] = useState(false);
-  const [isDbKillActive, setIsDbKillActive] = useState(false);
+
+  const roleUpper = String(currentUser?.role || '').trim().toUpperCase();
+  const posUpper = String(currentUser?.position || '').trim().toUpperCase();
+  const fnumUpper = String(currentUser?.fnum || '').trim().toUpperCase();
+  const permsObj = currentUser?.permissions || {};
+
+  const initIsSA = roleUpper === 'SUPER_ADMIN' || fnumUpper.includes('A/2408');
+  const initIsHC =
+    initIsSA ||
+    roleUpper === 'ASSISTANT_SUPER_ADMIN' ||
+    posUpper.includes('KMP COMMANDER') ||
+    posUpper.includes('DEPUTY KMP COMMANDER') ||
+    posUpper.includes('KMP ADMIN');
+  const initHasClearance =
+    initIsHC ||
+    roleUpper === 'ADMIN' ||
+    permsObj.can_approve === true ||
+    permsObj.system_admin === true ||
+    permsObj.ai_hr_access === true;
+
+  const [dbQueryStatus, setDbQueryStatus] = useState({
+    is_super_admin: initIsSA,
+    can_toggle_universal: initIsSA,
+    can_toggle_global: initIsHC,
+    can_toggle_personal: initHasClearance && !initIsHC,
+    global_db_query_enabled: true,
+    universal_kill_active: false,
+    personal_db_query_enabled: false,
+    effective_db_query_enabled: initIsHC,
+  });
+  const canTogglePersonalRef = useRef(initHasClearance && !initIsHC);
+
 
   // 🟢 Technical Glitch Verification States
   const [showVerificationModal, setShowVerificationModal] = useState(false);
@@ -233,6 +272,30 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, setIsLoading]);
 
+  const fetchDbQueryStatus = async () => {
+    try {
+      const res = await authFetch('/api/v1/ai/db-query-status');
+      if (res && res.ok) {
+        const data = await res.json();
+        setDbQueryStatus(data);
+        canTogglePersonalRef.current = Boolean(data.can_toggle_personal);
+      }
+    } catch {
+      // keep default state
+    }
+  };
+
+  useEffect(() => {
+    fetchDbQueryStatus();
+
+    // Auto-reset personal AI Nominal Roll/DB query toggle when a regional/delegated user leaves the console
+    return () => {
+      if (canTogglePersonalRef.current) {
+        authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
+      }
+    };
+  }, []);
+
   const handleFileChange = (e) => {
     const file = e.target.files[0];
     if (file) {
@@ -247,17 +310,30 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const handleKillSwitchToggle = async () => {
+  const handleKillSwitchToggle = async (scope = 'AUTO') => {
     try {
-      const res = await authFetch('/api/v1/ai/admin/toggle-db-query', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        setIsDbKillActive(!data.ai_database_query_enabled);
-        alert(data.message);
+      const res = await authFetch('/api/v1/ai/admin/toggle-db-query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(`❌ ${data.detail || 'Failed to toggle AI database query switch.'}`);
+        return;
       }
-    } catch (err) {
+      await fetchDbQueryStatus();
+      alert(data.message);
+    } catch {
       alert("Failed to toggle AI database kill switch.");
     }
+  };
+
+  const handleCloseConsole = async () => {
+    if (canTogglePersonalRef.current) {
+      await authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
+    }
+    if (onBack) onBack();
   };
 
   // 🟢 Open Modal, Fetch Live Backend Logs, and Auto-Categorize Errors
@@ -428,11 +504,12 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
   };
 
   const quickPrompts = [
+    "Show active Charge Office desks, OC Stations, and Duty Officers",
+    "Summarize recent Charge Office shift handovers",
+    "Review recent case statements and client SMS/Email notifications",
     "Provide a full rank census breakdown across KMP",
     "Which officers are overdue for rotation (5+ years at current station)?",
-    "Summarize personnel length of service and rank tenure breakdown",
-    "What is the status of recently impounded vehicles?",
-    "Where is officer IPPS or Force Number stationed?"
+    "What is the status of recently impounded vehicles?"
   ];
 
   return (
@@ -585,18 +662,52 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
             </button>
           )}
 
-          {isSuperAdmin && (
+          {/* 1. High Command (Super Admin, Asst Super Admin, KMP Cmdr, Deputy KMP Cmdr, KMP Admin): Global Toggle */}
+          {dbQueryStatus.can_toggle_global && (
             <button
-              onClick={handleKillSwitchToggle}
+              onClick={() => handleKillSwitchToggle('GLOBAL')}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border ${
-                isDbKillActive 
-                  ? 'bg-emerald-950 border-emerald-600 text-emerald-200 hover:bg-emerald-900' 
+                !dbQueryStatus.global_db_query_enabled
+                  ? 'bg-emerald-950 border-emerald-600 text-emerald-200 hover:bg-emerald-900'
                   : 'bg-red-950 border-red-600 text-red-200 hover:bg-red-900'
               }`}
-              title="Toggle AI Direct Database Querying Access"
+              title="Toggle System-Wide AI DB Query (Super Admin remains exempt)"
             >
               <Power className="w-3.5 h-3.5" />
-              <span>{isDbKillActive ? 'Enable AI DB Query' : 'Kill AI DB Query'}</span>
+              <span>{dbQueryStatus.global_db_query_enabled ? 'Kill System AI DB' : 'Enable System AI DB'}</span>
+            </button>
+          )}
+
+          {/* 2. Principal Super Admin ONLY: Second Button for Universal Kill */}
+          {dbQueryStatus.can_toggle_universal && (
+            <button
+              onClick={() => handleKillSwitchToggle('UNIVERSAL')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-colors cursor-pointer border ${
+                dbQueryStatus.universal_kill_active
+                  ? 'bg-amber-950 border-amber-500 text-amber-200 hover:bg-amber-900 animate-pulse'
+                  : 'bg-rose-950 border-rose-500 text-rose-200 hover:bg-rose-900'
+              }`}
+              title="Super Admin Master Override: Blocks AI DB Query for ALL other accounts including High Command"
+            >
+              <Shield className="w-3.5 h-3.5" />
+              <span>{dbQueryStatus.universal_kill_active ? 'Lift Universal Kill' : 'Universal Kill'}</span>
+            </button>
+          )}
+
+          {/* 3. Cleared Regional / Delegated Users ONLY: Personal Session Toggle (resets on close) */}
+          {dbQueryStatus.can_toggle_personal && (
+            <button
+              onClick={() => handleKillSwitchToggle('PERSONAL')}
+              disabled={dbQueryStatus.universal_kill_active || !dbQueryStatus.global_db_query_enabled}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border disabled:opacity-40 disabled:cursor-not-allowed ${
+                dbQueryStatus.personal_db_query_enabled
+                  ? 'bg-emerald-950 border-emerald-500 text-emerald-200 hover:bg-emerald-900'
+                  : 'bg-slate-900 border-slate-600 text-slate-200 hover:bg-slate-800'
+              }`}
+              title="Affects only your current AI Console session; resets automatically when closed"
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>{dbQueryStatus.personal_db_query_enabled ? 'My AI DB: ON' : 'My AI DB: OFF'}</span>
             </button>
           )}
 
@@ -609,7 +720,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
           </button>
 
           {onBack && (
-            <button onClick={onBack} className="p-2 bg-red-950 hover:bg-red-900 border border-red-700 rounded-lg text-red-200 hover:text-white transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-bold">
+            <button onClick={handleCloseConsole} className="p-2 bg-red-950 hover:bg-red-900 border border-red-700 rounded-lg text-red-200 hover:text-white transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-bold">
               <X className="w-4 h-4" />
               <span className="hidden sm:inline">Close</span>
             </button>
