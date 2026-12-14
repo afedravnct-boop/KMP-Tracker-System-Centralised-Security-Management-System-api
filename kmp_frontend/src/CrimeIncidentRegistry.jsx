@@ -1852,7 +1852,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       <div className="text-center mb-3 flex flex-col items-center">
         <img src="/upf_badge.png" alt="UPF Logo" className="w-10 h-10 mb-1 object-contain contrast-200 brightness-75 drop-shadow-sm" onError={(e) => { e.target.style.display = 'none'; }} />
         <h1 className="text-xl text-red-500 mt-0.5 font-bold uppercase tracking-wider">Crime/Incident Registry</h1>
-        <h2 className="text-[11px] text-amber-500 mt-0.5 font-bold">Centralised Crime & Incident Compilation</h2>
+        <h2 className="inline-block text-[11px] text-amber-800 bg-amber-100 border border-amber-300 px-2.5 py-0.5 rounded-md mt-1 font-bold tracking-wide">Centralised Crime &amp; Incident Compilation</h2>
      </div>
 
      <div className="bg-white/80 dark:bg-slate-800/80 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm relative">

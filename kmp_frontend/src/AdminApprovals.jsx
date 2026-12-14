@@ -1502,35 +1502,91 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
       </div>
 
       <div className="flex border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-t-xl shadow-sm overflow-x-auto custom-scrollbar">
-        <button onClick={() => setActiveTab('approvals')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'approvals' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-blue-600 text-blue-700 dark:text-blue-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
-          <UserPlus className="w-4 h-4 mr-2"/> Authorizations ({loadingPending ? '...' : filteredPending.length})
+        <button
+          type="button"
+          onClick={() => setActiveTab('approvals')}
+          className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'approvals'
+              ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-blue-600 text-blue-700 dark:text-blue-400 shadow-inner'
+              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+          }`}
+        >
+          <UserPlus className="w-3.5 h-3.5 shrink-0" /> Authorizations ({loadingPending ? '...' : filteredPending.length})
         </button>
-        <button onClick={() => setActiveTab('matrix')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'matrix' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-indigo-600 text-indigo-700 dark:text-indigo-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
-          <Shield className="w-4 h-4 mr-2"/> Clearance Matrix
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('matrix')}
+          className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'matrix'
+              ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-indigo-600 text-indigo-700 dark:text-indigo-400 shadow-inner'
+              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+          }`}
+        >
+          <Shield className="w-3.5 h-3.5 shrink-0" /> Clearance Matrix
         </button>
-        <button onClick={() => setActiveTab('roster')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'roster' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-cyan-600 text-cyan-700 dark:text-cyan-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
-          <Users className="w-4 h-4 mr-2"/> Directory Roster ({filteredSystemUsers.length})
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('roster')}
+          className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'roster'
+              ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-cyan-600 text-cyan-700 dark:text-cyan-400 shadow-inner'
+              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+          }`}
+        >
+          <Users className="w-3.5 h-3.5 shrink-0" /> Directory ({filteredSystemUsers.length})
         </button>
-        <button onClick={() => setActiveTab('requests')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'requests' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-amber-500 text-amber-700 dark:text-amber-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
-          <RefreshCw className="w-4 h-4 mr-2"/> HR Transfers ({filteredRequests.length})
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('requests')}
+          className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'requests'
+              ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-amber-500 text-amber-700 dark:text-amber-400 shadow-inner'
+              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+          }`}
+        >
+          <RefreshCw className="w-3.5 h-3.5 shrink-0" /> HR Transfers ({filteredRequests.length})
         </button>
-        <button onClick={() => setActiveTab('resets')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'resets' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-red-600 text-red-700 dark:text-red-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
-          <KeyRound className="w-4 h-4 mr-2"/> Password Resets ({filteredResets.length})
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('logs')}
+          className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'logs'
+              ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-emerald-600 text-emerald-700 dark:text-emerald-400 shadow-inner'
+              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+          }`}
+        >
+          <FileText className="w-3.5 h-3.5 shrink-0" /> Audit Logs ({filteredLogs.length})
         </button>
-        <button onClick={() => setActiveTab('logs')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'logs' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-emerald-600 text-emerald-700 dark:text-emerald-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
-          <FileText className="w-4 h-4 mr-2"/> Audit Logs ({filteredLogs.length})
-<button
-  onClick={() => setActiveTab('account-activity')}
-  className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${
-    activeTab === 'account-activity'
-      ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-cyan-500 text-cyan-700 dark:text-cyan-400 shadow-inner'
-      : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
-  }`}
->
-  <Activity className="w-4 h-4 mr-2" /> Account Activity Trail
-</button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('account-activity')}
+          className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'account-activity'
+              ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-cyan-500 text-cyan-700 dark:text-cyan-400 shadow-inner'
+              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+          }`}
+        >
+          <Activity className="w-3.5 h-3.5 shrink-0" /> Account History
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('resets')}
+          className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+            activeTab === 'resets'
+              ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-red-600 text-red-700 dark:text-red-400 shadow-inner'
+              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+          }`}
+        >
+          <KeyRound className="w-3.5 h-3.5 shrink-0" /> Password Resets ({filteredResets.length})
         </button>
       </div>
+
 
       {!activeTab && (
         <div className="bg-white dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-800 rounded-xl p-16 text-center flex flex-col items-center justify-center min-h-[400px] shadow-sm">
@@ -1848,19 +1904,21 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
 
       {activeTab === 'logs' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-xs border border-slate-200 dark:border-slate-800 overflow-hidden w-full flex flex-col">
-          <div className="bg-slate-900 dark:bg-slate-950 px-4 py-2.5 text-white font-semibold text-xs uppercase shrink-0">
-            System Audit & Authentication Logs
+          <div className="bg-slate-900 dark:bg-slate-950 px-4 py-2.5 text-white font-semibold text-xs uppercase shrink-0 flex items-center justify-between">
+            <span>System Audit &amp; Authentication Logs</span>
+            <span className="text-[10px] text-slate-400 font-normal normal-case">
+              Click any row to open full forensic dossier
+            </span>
           </div>
-          {/* 🟢 Added max-h-[65vh] and overflow-auto to strictly contain the vertical scroll */}
+
           <div className="w-full overflow-auto max-h-[65vh] custom-scrollbar">
             <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-              {/* 🟢 Added sticky top-0, z-20, and shadow-md so the header stays pinned while scrolling */}
-              <thead className="bg-slate-900 dark:bg-slate-950 text-blue-100 uppercase font-black text-[11px] whitespace-nowrap sticky top-0 z-20 shadow-md">
+              <thead className="bg-slate-900 dark:bg-slate-950 text-blue-100 uppercase font-black text-[10px] whitespace-nowrap sticky top-0 z-20 shadow-md">
                 <tr>
-                  <th className="px-4 py-3.5 text-left w-32">Timestamp</th>
-                  <th className="px-4 py-3.5 text-left w-48">User</th>
-                  <th className="px-4 py-3.5 text-left w-40">Event Type</th>
-                  <th className="px-4 py-3.5 text-left">Details / Lifecycle Context</th>
+                  <th className="px-4 py-3 text-left w-36">Timestamp</th>
+                  <th className="px-4 py-3 text-left w-44">User</th>
+                  <th className="px-4 py-3 text-left w-36">Event Type</th>
+                  <th className="px-4 py-3 text-left">Details / Lifecycle Context</th>
                 </tr>
               </thead>
               <tbody className="bg-white dark:bg-slate-900 divide-y divide-slate-200 dark:divide-slate-800">
@@ -1874,26 +1932,18 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                   } else if (evType.includes('SUBMIT') || evType.includes('CREATE') || evType.includes('REGISTER')) {
                     badgeColor = 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300';
                   }
-<tr
-  key={log.id}
-  onClick={() => setSelectedAuditLog(log)}
-  className="hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer transition-colors"
->
-  ...
-  <td className="px-4 py-2.5 text-[11px] text-slate-700 dark:text-slate-300 font-medium max-w-xl">
-    <div className="line-clamp-2 break-words">
-      {log.details?.includes('Target: SYSTEM | Changes: | Remarks:')
-        ? 'Standard System Authentication / Active Session Lifecycle'
-        : log.details}
-    </div>
-  </td>
-</tr>
 
                   return (
-                    <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800">
-                      <td className="px-4 py-2.5 font-mono text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap">{log.created_at}</td>
-                        
-                      <td className="px-4 py-2.5 font-extrabold text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                    <tr
+                      key={log.id}
+                      onClick={() => setSelectedAuditLog(log)}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer transition-colors"
+                    >
+                      <td className="px-4 py-2.5 font-mono text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {log.created_at}
+                      </td>
+
+                      <td className="px-4 py-2.5 font-extrabold text-blue-700 dark:text-blue-400 whitespace-nowrap text-[11px]">
                         {log.user_fnum} {log.user_name ? `- ${log.user_name}` : ''}
                       </td>
 
@@ -1903,10 +1953,12 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                         </span>
                       </td>
 
-                      <td className="px-4 py-2.5 text-[11px] text-slate-700 dark:text-slate-300 font-medium whitespace-normal break-words min-w-[500px] w-full">
-                        {log.details?.includes('Target: SYSTEM | Changes: | Remarks:') 
-                          ? 'Standard System Authentication / Active Session Lifecycle' 
-                          : log.details}
+                      <td className="px-4 py-2.5 text-[11px] text-slate-700 dark:text-slate-300 font-medium max-w-xl">
+                        <div className="line-clamp-2 break-words">
+                          {log.details?.includes('Target: SYSTEM | Changes: | Remarks:')
+                            ? 'Standard System Authentication / Active Session Lifecycle'
+                            : log.details}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -1918,7 +1970,6 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
       )}
 
       {activeTab === 'account-activity' && <AccountActivityHistoryTab />}
-
 
       {activeTab === 'resets' && (  
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-xs border border-red-200 dark:border-red-900/50 overflow-hidden w-full">
