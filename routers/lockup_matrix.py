@@ -2,6 +2,7 @@
 import json
 import csv
 import io
+import re
 import os
 import tempfile
 import zipfile
@@ -115,6 +116,7 @@ def is_station_equivalent(stat_a: str, stat_b: str) -> bool:
 
 
 fn = lambda v: v.isoformat() if hasattr(v, 'isoformat') else v
+
 def serialize_model_row(row):
     if not row:
         return {}
@@ -902,6 +904,64 @@ def update_lockup_entry(
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to update entry: {str(e)}")
 
+@router.get("/suspect-register/by-reference")
+def get_suspects_by_station_and_reference(
+    station: str = Query(...),
+    reference: str = Query(...),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    """
+    Looks up pre-existing suspects at the SAME station whose reference matches
+    the incoming Crime Incident Registry report reference.
+    """
+    target_stn = normalize_station_key(station)
+    target_ref = _normalize_suspect_ref(reference)
+
+    if not target_stn or not _has_valid_suspect_reference(target_ref):
+        return []
+
+    SuspectRegModel = get_model_safe('Daily_Suspect_Register', 'DailySuspectRegister', 'suspect_register')
+    if not SuspectRegModel:
+        return []
+
+    query = db.query(SuspectRegModel)
+    query = apply_opsec_scope(current_user, query, SuspectRegModel)
+
+    seen_keys = set()
+    matches = []
+
+    for rec in query.all():
+        rec_stn = normalize_station_key(getattr(rec, "station", ""))
+        if not is_station_equivalent(rec_stn, target_stn):
+            continue
+
+        rec_ref = _normalize_suspect_ref(
+            getattr(rec, "reference", None) or getattr(rec, "sd_ref", None) or ""
+        )
+        if rec_ref != target_ref:
+            continue
+
+        rec_name = _normalize_suspect_name(getattr(rec, "name", ""))
+        if not rec_name:
+            continue
+
+        comp_key = f"{rec_stn}::{rec_ref}::{rec_name}"
+        if comp_key in seen_keys:
+            continue
+        seen_keys.add(comp_key)
+
+        row = serialize_model_row(rec)
+        row["name"] = rec_name
+        row["reference"] = rec_ref
+        row["sd_ref"] = rec_ref
+        row["station"] = rec_stn
+        row["composite_key"] = comp_key
+        matches.append(row)
+
+    return matches
+
+
 # ====================================================================
 # 2. REAL DAILY SUSPECT REGISTER
 # ====================================================================
@@ -916,45 +976,173 @@ def get_suspect_register(
     current_user: models.Users = Depends(get_current_user)
 ):
     SuspectRegModel = get_model_safe('Daily_Suspect_Register', 'DailySuspectRegister', 'suspect_register')
-    if not SuspectRegModel:
-        return []
+    records = []
 
-    query = db.query(SuspectRegModel)
-    query = apply_opsec_scope(current_user, query, SuspectRegModel)
+    if SuspectRegModel:
+        query = db.query(SuspectRegModel)
+        query = apply_opsec_scope(current_user, query, SuspectRegModel)
 
-    if region and region.upper() not in ["ALL REGIONS", "ALL"]:
-        if hasattr(SuspectRegModel, 'region'):
-            query = query.filter(func.upper(SuspectRegModel.region) == region.upper())
-            
-    if station and station.upper() not in ["ALL STATIONS", "ALL"]:
-        if hasattr(SuspectRegModel, 'station'):
-            clean_stn = station.upper().replace(' HEADQUARTERS', '').replace(' HQ', '')
-            query = query.filter(
-                or_(
-                    func.upper(SuspectRegModel.station) == station.upper(),
-                    func.upper(SuspectRegModel.station) == clean_stn,
-                    func.upper(SuspectRegModel.station) == f"{clean_stn} HEADQUARTERS"
+        if region and region.upper() not in ["ALL REGIONS", "ALL"]:
+            if hasattr(SuspectRegModel, 'region'):
+                query = query.filter(func.upper(SuspectRegModel.region) == region.upper())
+
+        if station and station.upper() not in ["ALL STATIONS", "ALL"]:
+            if hasattr(SuspectRegModel, 'station'):
+                clean_stn = station.upper().replace(' HEADQUARTERS', '').replace(' HQ', '')
+                query = query.filter(
+                    or_(
+                        func.upper(SuspectRegModel.station) == station.upper(),
+                        func.upper(SuspectRegModel.station) == clean_stn,
+                        func.upper(SuspectRegModel.station) == f"{clean_stn} HEADQUARTERS"
+                    )
                 )
-            )
 
-    if status and status.upper() not in ["ALL"]:
-        if hasattr(SuspectRegModel, 'status'):
-            query = query.filter(func.upper(SuspectRegModel.status) == status.upper())
+        if status and status.upper() not in ["ALL"]:
+            if hasattr(SuspectRegModel, 'status'):
+                query = query.filter(func.upper(SuspectRegModel.status) == status.upper())
+
+        pk_col = getattr(SuspectRegModel, 'id', getattr(SuspectRegModel, 'sn', None))
+        records = query.order_by(pk_col.desc()).all() if pk_col else query.all()
+
+    seen_keys = set()
+    merged_records = []
+
+    # 1. Manual / book-station suspect entries (strictly require valid reference)
+    for r in records:
+        row_dict = serialize_model_row(r)
+        row_stn = normalize_station_key(row_dict.get("station") or "")
+        row_ref = _normalize_suspect_ref(row_dict.get("reference") or row_dict.get("sd_ref") or "")
+        row_name = _normalize_suspect_name(row_dict.get("name") or "")
+
+        if not _has_valid_suspect_reference(row_ref) or not row_name:
+            continue
+
+        comp_key = f"{row_stn}::{row_ref}::{row_name}"
+        if comp_key in seen_keys:
+            continue
+        seen_keys.add(comp_key)
+
+        row_dict["name"] = row_name
+        row_dict["reference"] = row_ref
+        row_dict["sd_ref"] = row_ref
+        row_dict["station"] = row_stn
+        row_dict["composite_key"] = comp_key
+        row_dict.setdefault("source", "BOOK_MANUAL")
+        merged_records.append(row_dict)
+
+    # 2. Crime Incident Registry suspects (same station + valid reference, deduplicated)
+    ReportModel = get_model_safe('CrimeReport', 'Crime_Report', 'IncidentReport', 'Incident_Report')
+    if ReportModel:
+        rep_query = db.query(ReportModel)
+        rep_query = apply_opsec_scope(current_user, rep_query, ReportModel)
+
+        for rep in rep_query.all():
+            rep_stn = normalize_station_key(getattr(rep, "station", "") or "")
+            rep_reg = str(getattr(rep, "region", "") or "").strip().upper()
+
+            if region and region.upper() not in ["ALL REGIONS", "ALL"]:
+                if rep_reg != region.strip().upper():
+                    continue
+
+            if station and station.upper() not in ["ALL STATIONS", "ALL"]:
+                if not is_station_equivalent(rep_stn, station):
+                    continue
+
+            rep_status = str(getattr(rep, "status", "") or "").strip().upper()
+            if status and status.upper() not in ["ALL"]:
+                if rep_status != status.strip().upper():
+                    continue
+
+            rep_ref = _normalize_suspect_ref(getattr(rep, "sd_ref", None) or getattr(rep, "sdRef", None) or "")
+            raw_suspects = (
+                getattr(rep, "suspect_details", None)
+                or getattr(rep, "suspectDetails", None)
+                or []
+            )
+            if isinstance(raw_suspects, str):
+                try:
+                    raw_suspects = json.loads(raw_suspects)
+                except Exception:
+                    raw_suspects = []
+
+            if not isinstance(raw_suspects, list):
+                continue
+
+            for s in raw_suspects:
+                if not isinstance(s, dict):
+                    continue
+                s_ref = _normalize_suspect_ref(s.get("sd_ref") or s.get("sdRef") or rep_ref)
+                s_name = _normalize_suspect_name(s.get("name") or s.get("suspect_name") or "")
+
+                if not _has_valid_suspect_reference(s_ref) or not s_name:
+                    continue
+
+                comp_key = f"{rep_stn}::{s_ref}::{s_name}"
+                if comp_key in seen_keys:
+                    continue
+                seen_keys.add(comp_key)
+
+                s_status = str(s.get("status") or getattr(rep, "status", "") or "IN CUSTODY").strip().upper()
+                if status and status.upper() not in ["ALL"] and s_status != status.strip().upper():
+                    continue
+
+                merged_records.append({
+                    "id": s.get("id") or f"cr-{getattr(rep, 'sn', getattr(rep, 'id', ''))}-{s_name}",
+                    "name": s_name,
+                    "sex": s.get("sex", "MALE"),
+                    "age": s.get("age", ""),
+                    "tribe": s.get("tribe", ""),
+                    "nationality": s.get("nationality", ""),
+                    "residence": s.get("residence", ""),
+                    "contact": s.get("contact", ""),
+                    "mental_health_status": s.get("mental_health_status", "NORMAL"),
+                    "reference": s_ref,
+                    "sd_ref": s_ref,
+                    "date_in": getattr(rep, "date", ""),
+                    "status": s_status,
+                    "station": rep_stn,
+                    "region": rep_reg,
+                    "entered_by": getattr(rep, "last_updated_by", "") or "CRIME_INCIDENT_REGISTRY",
+                    "source": "CRIME_REGISTRY",
+                    "composite_key": comp_key,
+                    "app": s.get("app"),
+                })
 
     if search:
-        term = f"%{search.strip().upper()}%"
-        search_conds = []
-        if hasattr(SuspectRegModel, 'name'): search_conds.append(SuspectRegModel.name.ilike(term))
-        if hasattr(SuspectRegModel, 'reference'): search_conds.append(SuspectRegModel.reference.ilike(term))
-        if hasattr(SuspectRegModel, 'reason_for_detention'): search_conds.append(SuspectRegModel.reason_for_detention.ilike(term))
-        if hasattr(SuspectRegModel, 'station'): search_conds.append(SuspectRegModel.station.ilike(term))
-        if search_conds:
-            query = query.filter(or_(*search_conds))
+        term = search.strip().upper()
+        merged_records = [
+            item for item in merged_records
+            if term in str(item.get("name", "")).upper()
+            or term in str(item.get("reference", "")).upper()
+            or term in str(item.get("station", "")).upper()
+            or term in str(item.get("reason_for_detention", "")).upper()
+        ]
 
-    pk_col = getattr(SuspectRegModel, 'id', getattr(SuspectRegModel, 'sn', None))
-    records = query.order_by(pk_col.desc()).all() if pk_col else query.all()
-    
-    return [serialize_model_row(r) for r in records]
+    return merged_records
+
+INVALID_SUSPECT_REFS = {"", "N/A", "NA", "NONE", "NULL", "NIL", "PENDING", "PENDING SD REF"}
+
+
+def _normalize_suspect_name(val: Optional[str]) -> str:
+    return " ".join(str(val or "").strip().upper().split())
+
+
+def _normalize_suspect_ref(val: Optional[str]) -> str:
+    cleaned = re.sub(r":\s*", ": ", str(val or "").strip().upper())
+    return " ".join(cleaned.split())
+
+
+def _canonical_suspect_ref(val: Optional[str]) -> str:
+    return " ".join(_normalize_suspect_ref(val).replace(":", "").split())
+
+
+def _has_valid_suspect_reference(val: Optional[str]) -> bool:
+    norm = _normalize_suspect_ref(val)
+    if not norm or norm in INVALID_SUSPECT_REFS:
+        return False
+    # Accepts SD Ref, CRB, CRR, DEF, GEF, TAR, CID, OB, or book refs as long as a number is present
+    return bool(re.search(r"\d", norm))
+
 
 @router.post("/suspect-register")
 def create_suspect_register_entry(
@@ -978,28 +1166,57 @@ def create_suspect_register_entry(
 
         norm_stn = normalize_station_key(data.get("station") or current_user.station)
         data["station"] = norm_stn
-        clean_name = " ".join(str(data.get("name") or "").strip().upper().split())
-        clean_ref = " ".join(str(data.get("reference") or "").strip().upper().split())
+
+        clean_name = _normalize_suspect_name(data.get("name"))
+        clean_ref = _normalize_suspect_ref(data.get("reference") or data.get("sd_ref"))
         clean_date_in = str(data.get("date_in") or "").strip().split("T")[0]
 
-        if clean_name:
-            dup_q = db.query(SuspectRegModel).filter(
-                func.upper(func.trim(SuspectRegModel.name)) == clean_name
+        if not clean_name:
+            raise HTTPException(
+                status_code=400,
+                detail="Rejected: Suspect name is mandatory before entering the register."
             )
-            for rec in dup_q.all():
-                if not is_station_equivalent(getattr(rec, "station", ""), norm_stn):
-                    continue
-                rec_ref = " ".join(str(getattr(rec, "reference", "") or "").strip().upper().split())
-                rec_date = str(getattr(rec, "date_in", "") or "").strip().split("T")[0]
-                if (clean_ref and rec_ref == clean_ref) or (clean_date_in and rec_date == clean_date_in):
-                    entered_by = getattr(rec, "entered_by", None) or "another station officer/desk"
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            f"Duplicate Blocked: Suspect '{clean_name}' (Ref: {clean_ref or 'N/A'}) at {norm_stn} "
-                            f"was already registered by {entered_by}."
-                        ),
-                    )
+
+        # Hard Reference Gate: reject any entry without a valid SD/book reference
+        if not _has_valid_suspect_reference(clean_ref):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Rejected suspect '{clean_name}': A valid SD reference or book entry reference "
+                    f"is mandatory. Entries without a reference are not permitted."
+                ),
+            )
+
+        data["name"] = clean_name
+        data["reference"] = clean_ref
+        if hasattr(SuspectRegModel, "sd_ref"):
+            data["sd_ref"] = clean_ref
+
+        # Composite-key deduplication: station + reference + suspect_name
+        incoming_composite = f"{norm_stn}::{clean_ref}::{clean_name}"
+
+        dup_q = db.query(SuspectRegModel).filter(
+            func.upper(func.trim(SuspectRegModel.name)) == clean_name
+        )
+        for rec in dup_q.all():
+            rec_stn = normalize_station_key(getattr(rec, "station", ""))
+            if not is_station_equivalent(rec_stn, norm_stn):
+                continue
+
+            rec_ref = _normalize_suspect_ref(
+                getattr(rec, "reference", None) or getattr(rec, "sd_ref", None) or ""
+            )
+            rec_composite = f"{rec_stn}::{rec_ref}::{clean_name}"
+
+            if rec_composite == incoming_composite:
+                entered_by = getattr(rec, "entered_by", None) or "another station officer/desk"
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Duplicate Blocked: Suspect '{clean_name}' (Ref: {clean_ref}) at {norm_stn} "
+                        f"was already registered by {entered_by}."
+                    ),
+                )
 
         data["entered_by"] = get_officer_signature(current_user)
         data["created_at"] = datetime.now().isoformat()
@@ -1018,7 +1235,7 @@ def create_suspect_register_entry(
             action_type="REGISTER",
             module="SUSPECT_REGISTER",
             target_id=str(getattr(new_record, 'id', getattr(new_record, 'sn', 1))),
-            changes_summary=f"Registered detailed suspect {data.get('name')} for station {data.get('station')}."
+            changes_summary=f"Registered detailed suspect {clean_name} (Ref: {clean_ref}) for station {norm_stn}."
         )
         return serialize_model_row(new_record)
     except HTTPException:
@@ -1034,6 +1251,7 @@ def create_suspect_register_entry(
         db.rollback()
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @router.put("/suspect-register/{record_id}")

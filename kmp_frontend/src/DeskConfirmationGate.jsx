@@ -1,17 +1,42 @@
 // src/DeskConfirmationGate.jsx
 import React, { useState, useEffect } from 'react';
-import { Shield, Lock, Unlock, Smartphone, CheckCircle, AlertTriangle, RefreshCw, LogOut } from 'lucide-react';
+import {
+  Shield,
+  Lock,
+  Unlock,
+  Smartphone,
+  Mail,
+  CheckCircle,
+  AlertTriangle,
+  RefreshCw,
+  LogOut,
+  Clock,
+  Send
+} from 'lucide-react';
 import { authFetch } from './api';
+
+const formatCountdown = (totalSeconds) => {
+  const safe = Math.max(0, Number(totalSeconds) || 0);
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+};
 
 const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
   const initialCo = currentUser?.charge_office || {};
   const [board, setBoard] = useState(initialCo.desks_board || []);
   const [selectedDesk, setSelectedDesk] = useState(initialCo.desk_number || 1);
   const [smsInfo, setSmsInfo] = useState(initialCo.sms_dispatch || null);
+  const [otpSecondsLeft, setOtpSecondsLeft] = useState(
+    Number(initialCo.otp_expires_in_seconds || 0)
+  );
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [codeInput, setCodeInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resending, setResending] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
+  const [infoMsg, setInfoMsg] = useState(null);
 
   const refreshBoard = async () => {
     setLoading(true);
@@ -22,6 +47,13 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
         if (Array.isArray(data.desks_board)) setBoard(data.desks_board);
         if (data.active_session?.is_desk_verified) {
           onVerified(data.active_session);
+          return;
+        }
+        if (typeof data.active_session?.otp_expires_in_seconds === 'number') {
+          setOtpSecondsLeft(data.active_session.otp_expires_in_seconds);
+        }
+        if (data.active_session?.desk_number) {
+          setSelectedDesk(data.active_session.desk_number);
         }
       }
     } finally {
@@ -33,30 +65,85 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
     refreshBoard();
   }, []);
 
-  const handleToggleDesk = async (deskObj) => {
-    if (deskObj.is_locked || !deskObj.can_toggle) return;
+  useEffect(() => {
+    if (otpSecondsLeft <= 0) return;
+    const timer = setInterval(() => {
+      setOtpSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [otpSecondsLeft > 0]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown > 0]);
+
+  const requestDeskCode = async (deskNumber, forceResend = false) => {
     setErrorMsg(null);
-    setSelectedDesk(deskObj.desk_number);
-    setLoading(true);
+    setInfoMsg(null);
+    setSelectedDesk(deskNumber);
+    if (forceResend) {
+      setResending(true);
+    } else {
+      setLoading(true);
+    }
+
     try {
       const res = await authFetch('/api/v1/charge-office/desks/select-and-send-code', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ desk_number: deskObj.desk_number }),
+        body: JSON.stringify({
+          desk_number: Number(deskNumber),
+          force_resend: Boolean(forceResend),
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.detail || 'Unable to toggle desk.');
+        throw new Error(data.detail || 'Unable to dispatch verification code.');
       }
+
+      if (data.status === 'already_verified' && data.active_session) {
+        onVerified(data.active_session);
+        return;
+      }
+
       if (Array.isArray(data.desks_board)) setBoard(data.desks_board);
       if (data.sms_dispatch) setSmsInfo(data.sms_dispatch);
+
+      const remaining =
+        typeof data.otp_expires_in_seconds === 'number'
+          ? data.otp_expires_in_seconds
+          : Number(data.active_session?.otp_expires_in_seconds || 0);
+      setOtpSecondsLeft(remaining);
+
+      if (data.sms_dispatch?.reused) {
+        setInfoMsg(`An active verification code for DESK ${deskNumber} is still valid. Enter it below or click Resend Code.`);
+      } else {
+        setResendCooldown(60);
+        setInfoMsg(`Fresh verification code dispatched for DESK ${deskNumber}.`);
+      }
+
       setCodeInput('');
     } catch (err) {
       setErrorMsg(err.message);
       await refreshBoard();
     } finally {
       setLoading(false);
+      setResending(false);
     }
+  };
+
+  const handleToggleDesk = async (deskObj) => {
+    if (deskObj.is_locked || !deskObj.can_toggle) return;
+    await requestDeskCode(deskObj.desk_number, false);
+  };
+
+  const handleResendCode = async () => {
+    if (resendCooldown > 0 || resending || loading) return;
+    await requestDeskCode(selectedDesk, true);
   };
 
   const handleVerifySubmit = async (e) => {
@@ -86,6 +173,11 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
   };
 
   const deskOfficer = initialCo.desk_officer || {};
+  const hasDispatchedCode =
+    Boolean(smsInfo?.sent) &&
+    smsInfo?.mode !== 'AWAITING_DESK_SELECTION' &&
+    otpSecondsLeft > 0;
+  const deliveryChannels = Array.isArray(smsInfo?.channels) ? smsInfo.channels : [];
 
   return (
     <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
@@ -99,7 +191,8 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
               </h1>
             </div>
             <p className="text-xs text-slate-300 mt-1">
-              {currentUser?.station} ({currentUser?.region}) • Account: <span className="font-mono font-bold text-amber-300">{currentUser?.fnum}</span>
+              {currentUser?.station} ({currentUser?.region}) • Account:{' '}
+              <span className="font-mono font-bold text-amber-300">{currentUser?.fnum}</span>
             </p>
           </div>
           <button
@@ -119,6 +212,13 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
             </div>
           )}
 
+          {infoMsg && !errorMsg && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
+              <CheckCircle size={16} className="shrink-0" />
+              <span>{infoMsg}</span>
+            </div>
+          )}
+
           {/* GATEWAY 1: DESK TERMINAL SELECTION & LOCK BOARD */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
@@ -135,12 +235,15 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
-              {(board.length > 0 ? board : [1, 2, 3, 4, 5].map((n) => ({
-                desk_number: n,
-                desk_label: `DESK ${n}`,
-                is_locked: false,
-                can_toggle: true,
-              }))).map((d) => {
+              {(board.length > 0
+                ? board
+                : [1, 2, 3, 4, 5].map((n) => ({
+                    desk_number: n,
+                    desk_label: `DESK ${n}`,
+                    is_locked: false,
+                    can_toggle: true,
+                  }))
+              ).map((d) => {
                 const isSelected = Number(selectedDesk) === Number(d.desk_number) && !d.is_locked;
                 return (
                   <button
@@ -172,9 +275,11 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
                       </div>
                     ) : (
                       <div className="mt-2">
-                        <span className={`inline-block text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${
-                          isSelected ? 'bg-slate-900 text-amber-300' : 'bg-emerald-100 text-emerald-800'
-                        }`}>
+                        <span
+                          className={`inline-block text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${
+                            isSelected ? 'bg-slate-900 text-amber-300' : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
                           {isSelected ? 'Selected' : 'Available'}
                         </span>
                       </div>
@@ -185,26 +290,64 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
             </div>
           </div>
 
-          {/* GATEWAY 2: PERSONAL PHONE CODE VERIFICATION */}
+          {/* GATEWAY 2: OUT-OF-BAND OTP VERIFICATION */}
           <form onSubmit={handleVerifySubmit} className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
-            <div className="flex items-center gap-2 text-xs font-black uppercase text-slate-800">
-              <Smartphone size={16} className="text-blue-600" />
-              <span>Gateway 2 — Enter Personal Phone Verification Code for DESK {selectedDesk}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-black uppercase text-slate-800">
+                <Smartphone size={16} className="text-blue-600" />
+                <span>Gateway 2 — Verify DESK {selectedDesk} via Personal OTP</span>
+              </div>
+
+              {otpSecondsLeft > 0 ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 text-[11px] font-mono font-black">
+                  <Clock size={12} /> Expires in {formatCountdown(otpSecondsLeft)}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-200 text-slate-700 text-[11px] font-bold">
+                  Awaiting Desk Toggle
+                </span>
+              )}
             </div>
 
-            <p className="text-xs text-slate-600 leading-relaxed">
-              A 6-digit confirmation code was dispatched to{' '}
-              <span className="font-bold text-slate-900">
-                {deskOfficer.rank} {deskOfficer.name}
-              </span>{' '}
-              at <span className="font-mono font-bold text-blue-700">{smsInfo?.masked_phone || deskOfficer.phone}</span>.
-              Once verified, <span className="font-bold">DESK {selectedDesk}</span> will lock exclusively to you until shift expiry (12h) or handover.
-            </p>
-
-            {smsInfo?.fallback_code && (
-              <div className="p-2.5 rounded-lg bg-amber-100 border border-amber-300 text-amber-950 text-xs font-mono font-bold">
-                SMS Gateway Notice (Dev/Fallback Mode): Code is {smsInfo.fallback_code}
+            {hasDispatchedCode ? (
+              <div className="text-xs text-slate-600 leading-relaxed space-y-1">
+                <p>
+                  A 6-digit verification code was sent to{' '}
+                  <span className="font-bold text-slate-900">
+                    {deskOfficer.rank} {deskOfficer.name}
+                  </span>
+                  :
+                </p>
+                <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                  {(smsInfo?.masked_phone || deskOfficer.masked_phone || deskOfficer.phone) && (
+                    <span className="inline-flex items-center gap-1 font-mono font-bold text-blue-700">
+                      <Smartphone size={13} />
+                      {smsInfo?.masked_phone || deskOfficer.masked_phone || deskOfficer.phone}
+                    </span>
+                  )}
+                  {smsInfo?.masked_email && (
+                    <span className="inline-flex items-center gap-1 font-mono font-bold text-emerald-700">
+                      <Mail size={13} />
+                      {smsInfo.masked_email}
+                    </span>
+                  )}
+                  {deliveryChannels.length > 0 && (
+                    <span className="text-[10px] font-black uppercase bg-slate-200 text-slate-700 px-2 py-0.5 rounded">
+                      Via {deliveryChannels.join(' + ')}
+                    </span>
+                  )}
+                </div>
               </div>
+            ) : (
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Select an available desk in <span className="font-bold text-slate-900">Gateway 1</span> above to send a
+                6-digit verification code to{' '}
+                <span className="font-bold text-slate-900">
+                  {deskOfficer.rank} {deskOfficer.name}
+                </span>{' '}
+                (<span className="font-mono font-bold text-blue-700">{smsInfo?.masked_phone || deskOfficer.masked_phone || deskOfficer.phone}</span>).
+                Once verified, <span className="font-bold">DESK {selectedDesk}</span> locks exclusively to you until shift expiry (12h) or handover.
+              </p>
             )}
 
             <div className="flex flex-col sm:flex-row gap-2">
@@ -215,7 +358,7 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
                 required
                 value={codeInput}
                 onChange={(e) => setCodeInput(e.target.value.replace(/\D/g, ''))}
-                placeholder="Enter 6-digit SMS code"
+                placeholder="Enter 6-digit OTP code"
                 className="flex-1 p-3 rounded-xl border border-slate-300 bg-white text-center font-mono text-base font-black tracking-widest uppercase focus:ring-2 focus:ring-blue-600 outline-none"
               />
               <button
@@ -225,6 +368,25 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
               >
                 <CheckCircle size={16} />
                 {verifying ? 'Verifying...' : `Confirm & Lock DESK ${selectedDesk}`}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <span className="text-[11px] text-slate-500">
+                Didn&apos;t receive the code via SMS or Email?
+              </span>
+              <button
+                type="button"
+                disabled={resendCooldown > 0 || resending || loading}
+                onClick={handleResendCode}
+                className="text-xs font-bold text-blue-700 hover:underline disabled:text-slate-400 disabled:no-underline flex items-center gap-1 cursor-pointer"
+              >
+                <Send size={12} />
+                {resending
+                  ? 'Sending...'
+                  : resendCooldown > 0
+                    ? `Resend in ${resendCooldown}s`
+                    : 'Resend Code'}
               </button>
             </div>
           </form>

@@ -1,4 +1,5 @@
 # routers/charge_office_handover.py
+import hmac
 import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -22,7 +23,6 @@ from services.charge_office_handover import (
     apply_charge_office_handover,
     build_station_desks_board,
     close_charge_office_session,
-    dispatch_desk_otp_sms,
     generate_desk_otp,
     get_all_active_charge_office_stations,
     get_charge_office_context_payload,
@@ -34,8 +34,13 @@ from services.charge_office_handover import (
     resolve_station_oc_from_nominal_roll,
     validate_active_charge_office_session,
 )
+from services.desk_otp_notifier import send_charge_office_desk_otp
 
 router = APIRouter(prefix="/api/v1/charge-office", tags=["Charge Office Handover"])
+
+DESK_OTP_RESEND_COOLDOWN_SECONDS = 60
+DESK_OTP_MAX_ATTEMPTS = 5
+_OTP_FAILED_ATTEMPTS: Dict[str, int] = {}
 
 
 def _current_user_dep(
@@ -53,6 +58,7 @@ def _current_user_dep(
 # ====================================================================
 class DeskToggleRequest(BaseModel):
     desk_number: int
+    force_resend: bool = False
 
 
 class DeskVerifyCodeRequest(BaseModel):
@@ -128,28 +134,91 @@ def select_desk_and_send_code(
             "desks_board": build_station_desks_board(db, station, my_row.jti),
         }
 
-    my_row.desk_number = int(payload.desk_number)
-    my_row.desk_label = f"DESK {int(payload.desk_number)}"
-    otp_code = generate_desk_otp()
-    my_row.otp_code = otp_code
-    my_row.otp_expires_at = now_dt + timedelta(minutes=DESK_OTP_EXPIRY_MINUTES)
-    db.commit()
-    db.refresh(my_row)
-
-    sms_result = dispatch_desk_otp_sms(
-        phone=my_row.desk_officer_phone or "",
-        station=station,
-        desk_label=my_row.desk_label,
-        officer_name=f"{my_row.desk_officer_rank or ''} {my_row.desk_officer_name or ''}".strip(),
-        otp_code=otp_code,
+    same_desk = int(my_row.desk_number or 0) == int(payload.desk_number)
+    has_live_otp = bool(
+        my_row.otp_code and my_row.otp_expires_at and now_dt < my_row.otp_expires_at
     )
 
+    my_row.desk_number = int(payload.desk_number)
+    my_row.desk_label = f"DESK {int(payload.desk_number)}"
+    my_row.last_seen_at = now_dt
+
+    if same_desk and has_live_otp and not payload.force_resend:
+        db.commit()
+        db.refresh(my_row)
+        sms_result = {
+            "sent": True,
+            "mode": "REUSED_ACTIVE_OTP",
+            "masked_phone": mask_phone(my_row.desk_officer_phone),
+            "reused": True,
+        }
+    else:
+        if same_desk and has_live_otp and payload.force_resend:
+            issued_at = my_row.otp_expires_at - timedelta(minutes=DESK_OTP_EXPIRY_MINUTES)
+            elapsed_sec = int((now_dt - issued_at).total_seconds())
+            if elapsed_sec < DESK_OTP_RESEND_COOLDOWN_SECONDS:
+                wait_sec = DESK_OTP_RESEND_COOLDOWN_SECONDS - elapsed_sec
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"Please wait {wait_sec} seconds before requesting a new verification code.",
+                )
+
+        otp_code = generate_desk_otp()
+        my_row.otp_code = otp_code
+        my_row.otp_expires_at = now_dt + timedelta(minutes=DESK_OTP_EXPIRY_MINUTES)
+        db.commit()
+        db.refresh(my_row)
+
+        with _CHARGE_OFFICE_LOCK:
+            _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
+
+        officer_email = None
+        fnum_lookup = str(my_row.desk_officer_fnum or "").strip().upper()
+        if fnum_lookup:
+            user_match = (
+                db.query(models.Users)
+                .filter(func.upper(models.Users.fnum) == fnum_lookup)
+                .first()
+            )
+            if user_match and getattr(user_match, "email", None):
+                officer_email = user_match.email
+            else:
+                nom_match = (
+                    db.query(models.NominalRoll)
+                    .filter(func.upper(models.NominalRoll.f_num) == fnum_lookup)
+                    .first()
+                )
+                if nom_match and getattr(nom_match, "email", None):
+                    officer_email = nom_match.email
+
+        sms_result = send_charge_office_desk_otp(
+            phone=my_row.desk_officer_phone or "",
+            email=officer_email,
+            station=station,
+            region=str(my_row.region or current_user.region or "KMP"),
+            desk_label=my_row.desk_label,
+            officer_name=f"{my_row.desk_officer_rank or ''} {my_row.desk_officer_name or ''}".strip(),
+            otp_code=otp_code,
+            expiry_minutes=DESK_OTP_EXPIRY_MINUTES,
+        )
+
+        if not sms_result.get("sent"):
+            my_row.otp_code = None
+            my_row.otp_expires_at = None
+            db.commit()
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to deliver desk verification OTP via SMS or Email. Check gateway settings and officer contact details.",
+            )
+
+    serialized = _serialize_desk_session(my_row)
     return {
         "status": "code_sent",
         "desk_number": my_row.desk_number,
         "desk_label": my_row.desk_label,
+        "otp_expires_in_seconds": serialized.get("otp_expires_in_seconds", DESK_OTP_EXPIRY_MINUTES * 60),
         "sms_dispatch": sms_result,
-        "active_session": _serialize_desk_session(my_row),
+        "active_session": serialized,
         "desks_board": build_station_desks_board(db, station, my_row.jti),
     }
 
@@ -202,19 +271,38 @@ def verify_desk_personal_code(
                 status_code=400, detail="Desk number mismatch. Please toggle your assigned desk first."
             )
 
-        if not my_row.otp_expires_at or now_dt > my_row.otp_expires_at:
+        if not my_row.otp_code or not my_row.otp_expires_at or now_dt > my_row.otp_expires_at:
+            _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
             raise HTTPException(
                 status_code=400, detail="Verification code expired. Toggle your desk again to receive a fresh code."
             )
 
-        if str(payload.code or "").strip() != str(my_row.otp_code or "").strip():
+        submitted_code = str(payload.code or "").strip()
+        expected_code = str(my_row.otp_code or "").strip()
+        if not hmac.compare_digest(submitted_code, expected_code):
+            attempts = _OTP_FAILED_ATTEMPTS.get(my_row.jti, 0) + 1
+            if attempts >= DESK_OTP_MAX_ATTEMPTS:
+                _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
+                my_row.otp_code = None
+                my_row.otp_expires_at = None
+                db.commit()
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many incorrect attempts. Verification code invalidated — request a fresh code.",
+                )
+            _OTP_FAILED_ATTEMPTS[my_row.jti] = attempts
+            remaining = DESK_OTP_MAX_ATTEMPTS - attempts
             raise HTTPException(
-                status_code=400, detail="Invalid verification code. Check the SMS sent to your personal phone."
+                status_code=400,
+                detail=f"Invalid verification code. {remaining} attempt(s) remaining.",
             )
 
+        _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
         my_row.is_verified = True
         my_row.verified_at = now_dt
+        my_row.last_seen_at = now_dt
         my_row.otp_code = None
+        my_row.otp_expires_at = None
         db.commit()
         db.refresh(my_row)
 
@@ -264,6 +352,7 @@ def _is_god_mode_user(user: models.Users) -> bool:
         or "KMP ADMIN" in pos
     )
 
+
 def _is_regional_command_user(user: models.Users) -> bool:
     role = str(getattr(user, "role", "") or "").strip().upper()
     pos = str(getattr(user, "position", "") or "").strip().upper()
@@ -277,7 +366,6 @@ def _is_regional_command_user(user: models.Users) -> bool:
         or "REGIONAL COMMANDER" in pos
         or "REGIONAL ADMIN" in pos
     )
-
 
 
 def _is_division_or_oc_user(user: models.Users) -> bool:
@@ -675,5 +763,3 @@ def get_active_charge_office_stations_god_mode(
         "total_active_stations": len(stations),
         "stations": stations,
     }
-
-

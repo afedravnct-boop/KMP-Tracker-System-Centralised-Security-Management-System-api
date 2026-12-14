@@ -19,7 +19,7 @@ from app import database, models
 
 CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS = 5
 CHARGE_OFFICE_SHIFT_HOURS = 12
-DESK_OTP_EXPIRY_MINUTES = 10
+DESK_OTP_EXPIRY_MINUTES = 15
 CHARGE_OFFICE_IDLE_RELEASE_MINUTES = 35
 
 
@@ -71,6 +71,7 @@ def normalize_ug_phone(phone_str: Optional[str]) -> str:
         return f"+256{digits}"
     raw = str(phone_str or "").strip()
     return raw if raw.startswith("+") else f"+{digits}"
+
 
 def mask_phone(phone_str: Optional[str]) -> str:
     clean = str(phone_str or "").strip()
@@ -154,13 +155,14 @@ def dispatch_desk_otp_sms(
         except Exception as exc:
             print(f"⚠️ Twilio SMS dispatch error: {exc}")
 
-    # 3. Fallback when SMS gateway env keys are not yet configured
+    # 3. Fallback when SMS gateway env keys are not yet configured (OOB-safe: never return code in API payload)
     print(f"📲 [DESK OTP FALLBACK] {station} {desk_label} -> {e164_phone} | CODE: {otp_code}")
+    debug_allowed = os.getenv("SMS_DEBUG_SHOW_CODE", "false").lower() == "true"
     return {
         "sent": True,
         "mode": "GATEWAY_PENDING_FALLBACK",
         "masked_phone": mask_phone(e164_phone),
-        "fallback_code": otp_code if os.getenv("SMS_DEBUG_SHOW_CODE", "true").lower() == "true" else None,
+        "debug_logged": debug_allowed,
     }
 
 
@@ -424,7 +426,6 @@ def get_station_nominal_candidates(db: Session, station: Optional[str]) -> List[
         return []
 
 
-
 KNOWN_UPF_RANKS = {
     "IGP", "DIGP", "AIGP", "SCP", "CP", "ACP", "SSP", "SP", "SASP", "ASP",
     "IP", "AIP", "HCM", "HC", "S/SGT", "SSGT", "SGT", "CPL", "L/CPL", "LCPL",
@@ -472,7 +473,6 @@ def lookup_nominal_officer(
         "position": "DUTY / SD DESK",
         "from_nominal_roll": False,
     }
-
 
 
 def normalize_constable_tags(
@@ -598,6 +598,17 @@ def _prune_expired_db_sessions(
             dirty = True
             continue
         if (
+            not row.is_verified
+            and not row.otp_expires_at
+            and row.last_seen_at
+            and now_dt >= (row.last_seen_at + timedelta(minutes=CHARGE_OFFICE_IDLE_RELEASE_MINUTES))
+        ):
+            row.active = False
+            row.ended_at = now_dt
+            row.ended_reason = "DESK_GATE_TIMEOUT"
+            dirty = True
+            continue
+        if (
             row.is_verified
             and row.last_seen_at
             and now_dt >= (row.last_seen_at + timedelta(minutes=CHARGE_OFFICE_IDLE_RELEASE_MINUTES))
@@ -608,7 +619,6 @@ def _prune_expired_db_sessions(
             dirty = True
             continue
         active.append(row)
-
 
     if dirty:
         db.commit()
@@ -631,6 +641,11 @@ def _serialize_desk_session(row: models.ChargeOfficeDeskSession) -> Dict[str, An
         else f"{row.account_fnum} • {row.desk_label}"
     )
 
+    now_dt = get_eat_now_naive()
+    otp_remaining_sec = 0
+    if not row.is_verified and row.otp_expires_at:
+        otp_remaining_sec = max(0, int((row.otp_expires_at - now_dt).total_seconds()))
+
     return {
         "jti": row.jti,
         "slot": row.desk_number,
@@ -647,6 +662,8 @@ def _serialize_desk_session(row: models.ChargeOfficeDeskSession) -> Dict[str, An
         "additional_personnel": _json_load_list(row.additional_personnel_json),
         "is_desk_verified": bool(row.is_verified),
         "verified_at": row.verified_at.isoformat() if row.verified_at else None,
+        "otp_expires_at": row.otp_expires_at.isoformat() if row.otp_expires_at else None,
+        "otp_expires_in_seconds": otp_remaining_sec,
         "shift_started_at": row.shift_started_at.isoformat() if row.shift_started_at else "",
         "shift_expires_at": row.shift_expires_at.isoformat() if row.shift_expires_at else "",
     }
@@ -916,20 +933,16 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             fallback_constable=sd_constable,
         )
 
-        # 5. Generate Gateway 2 SMS Verification Code immediately upon sign-in
-        otp_code = generate_desk_otp()
-        otp_expires_at = now_dt + timedelta(minutes=DESK_OTP_EXPIRY_MINUTES)
+        # 5. Open pending desk session (OTP is generated only when the officer toggles a desk)
         session_jti = str(uuid.uuid4())
         shift_expires_at = now_dt + timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS)
         desk_label = f"DESK {desk_number}"
 
-        sms_result = dispatch_desk_otp_sms(
-            phone=desk_officer["phone"],
-            station=station,
-            desk_label=desk_label,
-            officer_name=f"{desk_officer.get('rank', '')} {desk_officer.get('name', '')}".strip(),
-            otp_code=otp_code,
-        )
+        sms_result = {
+            "sent": False,
+            "mode": "AWAITING_DESK_SELECTION",
+            "masked_phone": mask_phone(desk_officer["phone"]),
+        }
 
         db_session = models.ChargeOfficeDeskSession(
             jti=session_jti,
@@ -946,8 +959,8 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             duty_officer_json=json.dumps(duty_officer),
             sd_constable_json=json.dumps(sd_constable),
             additional_personnel_json=json.dumps(additional_personnel),
-            otp_code=otp_code,
-            otp_expires_at=otp_expires_at,
+            otp_code=None,
+            otp_expires_at=None,
             is_verified=False,
             active=True,
             shift_started_at=now_dt,
@@ -1212,7 +1225,6 @@ def get_all_active_charge_office_stations(
 
     all_active = query.all()
 
-
     grouped: Dict[str, List[models.ChargeOfficeDeskSession]] = {}
     dirty = False
     for row in all_active:
@@ -1232,7 +1244,6 @@ def get_all_active_charge_office_stations(
             dirty = True
             continue
         grouped.setdefault(row.station, []).append(row)
-
 
     if dirty:
         db.commit()

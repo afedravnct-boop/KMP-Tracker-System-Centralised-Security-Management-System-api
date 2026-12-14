@@ -154,7 +154,7 @@ const PrisonerPropertyAppModal = ({
               Property Items (Select All That Apply)
             </label>
 
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap gap-1">
               {APP_PROPERTY_TAGS.map((tag) => {
                 const active = selectedTags.includes(tag);
                 return (
@@ -162,9 +162,9 @@ const PrisonerPropertyAppModal = ({
                     key={tag}
                     type="button"
                     onClick={() => onToggleTag(tag)}
-                    className={`px-2.5 py-1 rounded-md text-[10px] font-extrabold uppercase border transition cursor-pointer ${
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-tight leading-tight border transition cursor-pointer ${
                       active
-                        ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
+                        ? 'bg-indigo-600 text-white border-indigo-700 shadow-2xs'
                         : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:border-indigo-400'
                     }`}
                   >
@@ -177,13 +177,13 @@ const PrisonerPropertyAppModal = ({
               {customTags.map((custom) => (
                 <span
                   key={custom}
-                  className="px-2.5 py-1 rounded-md text-[10px] font-extrabold uppercase bg-amber-600 text-white inline-flex items-center gap-1"
+                  className="px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-tight leading-tight bg-amber-600 text-white inline-flex items-center gap-1"
                 >
                   {custom}
                   <button
                     type="button"
                     onClick={() => onToggleTag(custom)}
-                    className="cursor-pointer"
+                    className="cursor-pointer leading-none"
                   >
                     ×
                   </button>

@@ -56,6 +56,53 @@ const isStationEquivalent = (statA, statB) => {
   return cleanA === cleanB && cleanA.length > 0;
 };
 
+const INVALID_SUSPECT_REFS = new Set([
+  '', 'N/A', 'NA', 'NONE', 'NULL', 'NIL', 'PENDING', 'PENDING SD REF', 'SYNCING...'
+]);
+
+const normalizeSuspectRef = (val) =>
+  stripHtmlTags(val || '')
+    .trim()
+    .toUpperCase()
+    .replace(/:\s*/g, ': ')   // standardize "CRB:001/2026" -> "CRB: 001/2026"
+    .replace(/\s+/g, ' ');
+
+const normalizeSuspectName = (val) =>
+  stripHtmlTags(val || '').trim().toUpperCase().replace(/\s+/g, ' ');
+
+
+// Canonical form for matching & deduplication (treats "CRB: 001/2026" and "CRB 001/2026" as identical)
+const canonicalSuspectRef = (val) =>
+  normalizeSuspectRef(val).replace(/:/g, '').replace(/\s+/g, ' ').trim();
+
+const hasValidSuspectRef = (val) => {
+  const norm = normalizeSuspectRef(val);
+  if (!norm || INVALID_SUSPECT_REFS.has(norm)) return false;
+  // Must contain at least one digit (blocks bare prefixes like "SD REF:", "CRB:", "OB:", etc.)
+  return /\d/.test(norm);
+};
+
+const buildSuspectCompositeKey = (station, ref, name) =>
+  `${normalizeSuspectName(station)}::${canonicalSuspectRef(ref)}::${normalizeSuspectName(name)}`;
+
+
+const resolveActiveCaseRef = (operation, formData) => {
+  if (operation === 'update') {
+    return normalizeSuspectRef(formData.sd_ref);
+  }
+  const cleanNum = stripHtmlTags(formData.ref_number || '').trim();
+  if (!cleanNum || cleanNum.toUpperCase() === 'SYNCING...') return '';
+
+  const prefix = stripHtmlTags(formData.ref_type || '').trim();
+  const barePrefix = prefix.replace(/:$/, '').trim();
+  const alreadyHasPrefix =
+    barePrefix &&
+    new RegExp(`^${barePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?::\\s*|\\s+)`, 'i').test(cleanNum);
+
+  return normalizeSuspectRef(alreadyHasPrefix ? cleanNum : `${prefix} ${cleanNum}`);
+};
+
+
 const getOfficialRegionForStation = (stationName, dbRegion) => {
   const cleanStation = stripHtmlTags(stationName || '').trim().toUpperCase();
   const cleanDbRegion = stripHtmlTags(dbRegion || '').trim().toUpperCase();
@@ -801,6 +848,101 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     fetchAutoNextReference();
   }, [fetchAutoNextReference]);
      
+  useEffect(() => {
+    if (operation !== 'new' || !hasValidSession()) return;
+
+    const activeStation = normalizeSuspectName(formData.station || '');
+    const activeRef = resolveActiveCaseRef(operation, formData);
+
+    if (!activeStation || !hasValidSuspectRef(activeRef)) return;
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({
+          station: activeStation,
+          reference: activeRef,
+        });
+        const res = await authFetch(`/api/v1/suspect-register/by-reference?${params.toString()}`);
+        if (!res.ok || cancelled) return;
+
+        const matches = await res.json();
+        if (!Array.isArray(matches) || matches.length === 0 || cancelled) return;
+
+        setFormData((prev) => {
+          const existingKeys = new Set(
+            (prev.suspectDetails || []).map((s) =>
+              buildSuspectCompositeKey(
+                s.station || activeStation,
+                s.sd_ref || s.reference || activeRef,
+                s.name
+              )
+            )
+          );
+
+          const additions = [];
+          for (const m of matches) {
+            const mStation = normalizeSuspectName(m.station || activeStation);
+            if (!isStationEquivalent(mStation, activeStation)) continue;
+
+            const mRef = normalizeSuspectRef(m.reference || m.sd_ref || activeRef);
+            if (canonicalSuspectRef(mRef) !== canonicalSuspectRef(activeRef) || !hasValidSuspectRef(mRef)) continue;
+
+            const mName = normalizeSuspectName(m.name || m.suspect_name);
+            if (!mName) continue;
+
+            const key = buildSuspectCompositeKey(mStation, mRef, mName);
+            if (existingKeys.has(key)) continue;
+            existingKeys.add(key);
+
+            additions.push({
+              id: m.id || `reg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              name: mName,
+              sex: m.sex || 'MALE',
+              age: m.age !== undefined && m.age !== null ? String(m.age) : '',
+              tribe: m.tribe || '',
+              nationality: m.nationality || '',
+              residence: m.residence || '',
+              contact: m.contact || '',
+              mental_health_status: m.mental_health_status || 'NORMAL',
+              photo_url: m.photo_url || '',
+              sd_ref: mRef,
+              reference: mRef,
+              station: mStation,
+              source: 'SUSPECT_REGISTER',
+              composite_key: key,
+              app: m.app || null,
+            });
+          }
+
+          if (additions.length === 0) return prev;
+
+          setTimeout(() => {
+            if (!cancelled) {
+              setNotification(
+                `✅ Auto-populated ${additions.length} suspect(s) from ${activeStation} matching ${activeRef}.`
+              );
+            }
+          }, 0);
+
+          return {
+            ...prev,
+            suspectDetails: [...(prev.suspectDetails || []), ...additions],
+          };
+        });
+      } catch (err) {
+        console.error('Failed to auto-populate suspects by station and reference:', err);
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [operation, formData.station, formData.ref_type, formData.ref_number]);
+
+
+
   const resetFormToBlank = () => {
     const nextRegion = canViewGlobalActive ? (formData.region || 'KMP NORTH') : userRegClean;
     const nextStation = canViewGlobalActive
@@ -954,33 +1096,79 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     }
   };
 
-  const handleAddSuspect = () => {
-    if (!newSuspect.name.trim()) return alert("Suspect name is required.");
-    const sanitizedSuspect = {
-      ...newSuspect,
-      name: stripHtmlTags(newSuspect.name),
-      tribe: stripHtmlTags(newSuspect.tribe),
-      nationality: stripHtmlTags(newSuspect.nationality),
-      residence: stripHtmlTags(newSuspect.residence),
-      contact: stripHtmlTags(newSuspect.contact),
-      id: editingSuspectId || Date.now()
-    };
 
-    if (editingSuspectId !== null) {
-      setFormData({
-        ...formData,
-        suspectDetails: formData.suspectDetails.map(s => s.id === editingSuspectId ? sanitizedSuspect : s)
-      });
-      setEditingSuspectId(null);
-    } else {
-      setFormData({
-        ...formData,
-        suspectDetails: [...formData.suspectDetails, sanitizedSuspect]
-      });
-    }
+const handleAddSuspect = () => {
+  const cleanName = normalizeSuspectName(newSuspect.name);
+  if (!cleanName) return alert("Suspect name is required.");
 
-    setNewSuspect({ name: '', sex: 'MALE', age: '', tribe: '', nationality: '', residence: '', contact: '', mental_health_status: 'NORMAL', photo_url: '', app: null });
+  const resolvedRef = normalizeSuspectRef(
+    newSuspect.sd_ref ||
+      newSuspect.reference ||
+      resolveActiveCaseRef(operation, formData)
+  );
+
+
+  // Hard Reference Gate: reject any suspect without a valid SD/book reference
+  if (!hasValidSuspectRef(resolvedRef)) {
+    return alert("Rejected: Every suspect must have a valid SD reference or book entry reference.");
+  }
+
+  const activeStation = normalizeSuspectName(formData.station || currentUser?.station || '');
+  const compKey = buildSuspectCompositeKey(activeStation, resolvedRef, cleanName);
+
+  const sanitizedSuspect = {
+    ...newSuspect,
+    name: cleanName,
+    sd_ref: resolvedRef,
+    reference: resolvedRef,
+    station: activeStation,
+    tribe: stripHtmlTags(newSuspect.tribe),
+    nationality: stripHtmlTags(newSuspect.nationality),
+    residence: stripHtmlTags(newSuspect.residence),
+    contact: stripHtmlTags(newSuspect.contact),
+    id: editingSuspectId || Date.now(),
+    composite_key: compKey,
   };
+
+  if (editingSuspectId !== null) {
+    setFormData((prev) => ({
+      ...prev,
+      suspectDetails: prev.suspectDetails.map((s) => (s.id === editingSuspectId ? sanitizedSuspect : s)),
+    }));
+    setEditingSuspectId(null);
+  } else {
+    const duplicateExists = (formData.suspectDetails || []).some(
+      (s) =>
+        buildSuspectCompositeKey(
+          s.station || activeStation,
+          s.sd_ref || s.reference || resolvedRef,
+          s.name
+        ) === compKey
+    );
+    if (duplicateExists) {
+      return alert(`Suspect ${cleanName} under ${resolvedRef} at ${activeStation} is already listed.`);
+    }
+    setFormData((prev) => ({
+      ...prev,
+      suspectDetails: [...(prev.suspectDetails || []), sanitizedSuspect],
+    }));
+  }
+
+  setNewSuspect({
+    name: '',
+    sex: 'MALE',
+    age: '',
+    tribe: '',
+    nationality: '',
+    residence: '',
+    contact: '',
+    mental_health_status: 'NORMAL',
+    photo_url: '',
+    sd_ref: '',
+    app: null,
+  });
+};
+
 
   const handleRemoveSuspect = (id) => {
     setFormData({ ...formData, suspectDetails: formData.suspectDetails.filter(s => s.id !== id) });
@@ -1163,6 +1351,35 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         ? getOfficialRegionForStation(formData.station, filterRegion !== 'ALL REGIONS' ? filterRegion : formData.region)
         : getOfficialRegionForStation(formData.station, formData.region);
 
+      const activeStation = normalizeSuspectName(formData.station || '');
+const normalizedSuspects = [];
+const seenSubmissionKeys = new Set();
+
+for (const s of (formData.suspectDetails || [])) {
+  const sName = normalizeSuspectName(s?.name || s?.suspect_name);
+  const sRef = normalizeSuspectRef(s?.sd_ref || s?.reference || final_reference);
+
+  if (!sName || !hasValidSuspectRef(sRef)) {
+    return setNotification(
+      `⚠️ Rejected: Suspect '${sName || 'UNNAMED'}' lacks a valid SD or book entry reference.`
+    );
+  }
+
+  const sStation = normalizeSuspectName(s?.station || activeStation);
+  const compKey = buildSuspectCompositeKey(sStation, sRef, sName);
+  if (seenSubmissionKeys.has(compKey)) continue;
+  seenSubmissionKeys.add(compKey);
+
+  normalizedSuspects.push({
+    ...s,
+    name: sName,
+    sd_ref: sRef,
+    reference: sRef,
+    station: sStation,
+    composite_key: compKey,
+  });
+}
+
       const apiPayload = {
         sd_ref: final_reference,
         ref_mode: isChargeOfficeDesk ? 'AUTO' : refMode,
@@ -1175,9 +1392,9 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         category: formData.category,
         narrative: plainNarrative,
         status: stripHtmlTags(formData.status),
-        suspects: formData.suspectDetails.length,
+        suspects: normalizedSuspects.length,
         last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`,
-        suspectDetails: formData.suspectDetails,
+        suspectDetails: normalizedSuspects,
         exhibitDetails: formData.exhibitDetails,
         daily_lock_up: 0,
         complainant_name: stripHtmlTags(formData.complainant_name || '').trim() || 'COMPLAINANT',
@@ -1185,6 +1402,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
         client_email: stripHtmlTags(formData.client_email || '').trim() || null,
         send_client_receipt: Boolean(formData.send_client_receipt)
       };
+
               
       try {
         const response = await authFetch(`/api/v1/reports`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(apiPayload) });
@@ -1964,10 +2182,10 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              setRefMode('MANUAL');
-                              setFormData((prev) => ({ ...prev, ref_number: '' }));
-                            }}
+onClick={() => {
+  setRefMode('MANUAL');
+  setFormData((prev) => ({ ...prev, ref_number: '', sd_ref: '' }));
+}}
                             className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded transition cursor-pointer ${
                               refMode === 'MANUAL'
                                 ? 'bg-amber-600 text-white shadow-xs'

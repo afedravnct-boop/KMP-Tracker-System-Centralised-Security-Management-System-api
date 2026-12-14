@@ -38,6 +38,18 @@ from services.charge_office_handover import (
     validate_active_charge_office_session,
 )
 
+from routers.activity_logger import record_neon_activity
+
+def log_independent_activity(logs_db: Session, fnum: str, action: str, module: str, details: str):
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=fnum,
+        action_type=action,
+        module=module,
+        target_id="AUTH_EVENT",
+        changes_summary=details,
+    )
+
 router = APIRouter()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
@@ -249,6 +261,10 @@ def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access Denied: Account is revoked or pending approval."
         )
+
+    if is_charge_office_user(user):
+        co_jti = payload.get("co_jti")
+        matched = validate_active_charge_office_session(db, user, co_jti)
         setattr(user, "_charge_office_session", matched)
         setattr(user, "_charge_office_oc", resolve_station_oc_from_nominal_roll(db, user.station, user.region))
 
@@ -274,6 +290,7 @@ def get_current_user(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Desk Verification Required: Please toggle your assigned Desk (1–5) and enter your personal phone verification code to unlock this Charge Office session.",
                 )
+
 
     # ================================================================
     # 🟢 THE UNIVERSAL READ-ONLY MUTATION GUARD
@@ -1441,7 +1458,7 @@ def log_user_logout(
         current_sess = getattr(current_user, "_charge_office_session", None)
         if current_sess and current_sess.get("officer_signature"):
             desk_sig = f" [{current_sess['officer_signature']}]"
-        close_charge_office_session(db, current_user, co_jti, reason="LOGOUT")
+        close_charge_office_session(current_user, co_jti, reason="LOGOUT")
 
     log_independent_activity(
         logs_db=logs_db,
@@ -1451,6 +1468,7 @@ def log_user_logout(
         details=f"Officer {current_user.fnum}{desk_sig} {current_user.rank or ''} {current_user.name or ''} securely logged out.".strip()
     )
     return {"status": "success", "message": "Logout recorded."}
+
 
 @router.post("/log-timeout")
 @router.post("/api/auth/log-timeout")
