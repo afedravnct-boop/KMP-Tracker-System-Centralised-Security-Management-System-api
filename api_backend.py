@@ -82,7 +82,8 @@ from routers import (
     hr_router,
     consolidated_ledger,
     admin_users,
-    charge_office_handover
+    charge_office_handover,
+    account_activity_history
 )
 
 # ==========================================
@@ -107,6 +108,7 @@ app.include_router(hr_router.router)
 app.include_router(consolidated_ledger.router)
 app.include_router(admin_users.router)
 app.include_router(charge_office_handover.router)
+app.include_router(account_activity_history.router)
 
 # ==========================================
 # GLOBAL EXCEPTION HANDLER

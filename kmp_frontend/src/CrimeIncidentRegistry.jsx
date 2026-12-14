@@ -1851,8 +1851,8 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       {/* --- MAIN UI SECTION --- */}
       <div className="text-center mb-3 flex flex-col items-center">
         <img src="/upf_badge.png" alt="UPF Logo" className="w-10 h-10 mb-1 object-contain contrast-200 brightness-75 drop-shadow-sm" onError={(e) => { e.target.style.display = 'none'; }} />
-        <h1 className="text-xl text-red-500 mt-0.5 font-bold">Crime/Incident Registry</h1>
-        <h2 className="text-[11px] text-red-300 mt-0.5 font-medium uppercase tracking-wider">Centralised Crime/Incident Compilation</h2>
+        <h1 className="text-xl text-red-500 mt-0.5 font-bold uppercase tracking-wider">Crime/Incident Registry</h1>
+        <h2 className="text-[11px] text-amber-500 mt-0.5 font-bold">Centralised Crime & Incident Compilation</h2>
      </div>
 
      <div className="bg-white/80 dark:bg-slate-800/80 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm relative">

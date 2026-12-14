@@ -8,6 +8,9 @@ import {
 import { stripHtmlTags } from "./helpers";
 import { authFetch, hasValidSession } from './api';
 
+import AuditLogDossierModal from './AuditLogDossierModal';
+import AccountActivityHistoryTab from './AccountActivityHistoryTab';
+
 import { 
   TOP_TIER_ROLES, getRoleWeight, canModifyUser, 
   grantExpressAccess, CLEARANCE_MATRIX_COLS, formatOfficerHeader 
@@ -630,6 +633,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
   const [selectedPendingUser, setSelectedPendingUser] = useState(null);
   const [selectedClearanceUser, setSelectedClearanceUser] = useState(null);
   const [selectedModRequest, setSelectedModRequest] = useState(null);
+  const [selectedAuditLog, setSelectedAuditLog] = useState(null);
   const [viewingPhotoModal, setViewingPhotoModal] = useState(null);
   const [isProcessingAction, setIsProcessingAction] = useState(false);
  
@@ -1274,6 +1278,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
       'roster': 'Command Directory Roster',
       'requests': 'HR Modification Requests',
       'logs': 'System Audit Logs',
+      'account-activity': 'Individual Account Activity Trail',
       'resets': 'Password Reset Queue'
     };
     
@@ -1509,11 +1514,21 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
         <button onClick={() => setActiveTab('requests')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'requests' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-amber-500 text-amber-700 dark:text-amber-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
           <RefreshCw className="w-4 h-4 mr-2"/> HR Transfers ({filteredRequests.length})
         </button>
-        <button onClick={() => setActiveTab('logs')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'logs' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-emerald-600 text-emerald-700 dark:text-emerald-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
-          <FileText className="w-4 h-4 mr-2"/> Audit Logs ({filteredLogs.length})
-        </button>
         <button onClick={() => setActiveTab('resets')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'resets' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-red-600 text-red-700 dark:text-red-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
           <KeyRound className="w-4 h-4 mr-2"/> Password Resets ({filteredResets.length})
+        </button>
+        <button onClick={() => setActiveTab('logs')} className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'logs' ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-emerald-600 text-emerald-700 dark:text-emerald-400 shadow-inner' : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'}`}>
+          <FileText className="w-4 h-4 mr-2"/> Audit Logs ({filteredLogs.length})
+<button
+  onClick={() => setActiveTab('account-activity')}
+  className={`flex-1 py-3.5 px-4 text-xs uppercase tracking-wider font-extrabold flex items-center justify-center transition-all min-w-max cursor-pointer ${
+    activeTab === 'account-activity'
+      ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-cyan-500 text-cyan-700 dark:text-cyan-400 shadow-inner'
+      : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+  }`}
+>
+  <Activity className="w-4 h-4 mr-2" /> Account Activity Trail
+</button>
         </button>
       </div>
 
@@ -1859,6 +1874,20 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                   } else if (evType.includes('SUBMIT') || evType.includes('CREATE') || evType.includes('REGISTER')) {
                     badgeColor = 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300';
                   }
+<tr
+  key={log.id}
+  onClick={() => setSelectedAuditLog(log)}
+  className="hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer transition-colors"
+>
+  ...
+  <td className="px-4 py-2.5 text-[11px] text-slate-700 dark:text-slate-300 font-medium max-w-xl">
+    <div className="line-clamp-2 break-words">
+      {log.details?.includes('Target: SYSTEM | Changes: | Remarks:')
+        ? 'Standard System Authentication / Active Session Lifecycle'
+        : log.details}
+    </div>
+  </td>
+</tr>
 
                   return (
                     <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800">
@@ -1887,6 +1916,9 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
           </div>
         </div>
       )}
+
+      {activeTab === 'account-activity' && <AccountActivityHistoryTab />}
+
 
       {activeTab === 'resets' && (  
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-xs border border-red-200 dark:border-red-900/50 overflow-hidden w-full">
@@ -2197,6 +2229,11 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
           fetchAllSystemUsers();
           fetchAuditLogs();
         }}
+      />
+
+      <AuditLogDossierModal
+        log={selectedAuditLog}
+        onClose={() => setSelectedAuditLog(null)}
       />
 
       {viewingPhotoModal && (

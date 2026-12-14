@@ -1145,6 +1145,9 @@ def permanent_delete_user(
             detail="Pending Revocation Recommendation: Please acknowledge the regional revocation recommendation via /acknowledge-revocation before permanently deleting this account."
         )
 
+    from routers.account_activity_history import save_deleted_account_snapshot
+    save_deleted_account_snapshot(db, target_user, current_user.fnum)
+
     db.delete(target_user)
     db.commit()
 
