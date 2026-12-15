@@ -1,6 +1,7 @@
 # services/desk_otp_notifier.py
 import asyncio
 import base64
+import json
 import os
 import re
 import urllib.error
@@ -111,6 +112,24 @@ def _send_at_sms_sync(to_phone: str, message: str) -> Optional[str]:
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
         raise RuntimeError(f"HTTP {exc.code} from Africa's Talking: {err_body}") from exc
+
+    try:
+        parsed = json.loads(body)
+        recipients = (parsed.get("SMSMessageData") or {}).get("Recipients") or []
+    except Exception:
+        recipients = []
+
+    if not recipients:
+        raise RuntimeError(f"Africa's Talking returned no recipients: {body}")
+
+    first = recipients[0]
+    status_code = int(first.get("statusCode") or 0)
+    status_text = str(first.get("status") or "").strip()
+    if status_code not in (100, 101, 102) and status_text.lower() != "success":
+        raise RuntimeError(
+            f"Africa's Talking rejected SMS ({status_code} {status_text}): {body}"
+        )
+
     return "AFRICASTALKING_SMS"
 
 
