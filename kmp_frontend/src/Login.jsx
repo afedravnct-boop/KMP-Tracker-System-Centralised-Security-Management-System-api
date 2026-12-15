@@ -83,10 +83,13 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   const [dutyOfficerFnum, setDutyOfficerFnum] = useState('');
   const [dutyOfficerName, setDutyOfficerName] = useState('');
   const [dutyOfficerPhone, setDutyOfficerPhone] = useState('');
-  const [dutyCadence, setDutyCadence] = useState('DAILY');
+  const [dutyCadence, setDutyCadence] = useState('DAILY DAY');
   const [sdConstableFnum, setSdConstableFnum] = useState('');
   const [sdConstableName, setSdConstableName] = useState('');
   const [sdConstablePhone, setSdConstablePhone] = useState('');
+  const [sdConstable2Fnum, setSdConstable2Fnum] = useState('');
+  const [sdConstable2Name, setSdConstable2Name] = useState('');
+  const [sdConstable2Phone, setSdConstable2Phone] = useState('');
   const [additionalPersonnel, setAdditionalPersonnel] = useState([]);
 
   const handleAddShiftPersonnel = (presetRole = '') => {
@@ -406,6 +409,18 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
             phone: (p.phone || '').trim(),
           }))
           .filter((p) => p.responsibility && (p.name || p.fnum));
+
+        const sd2Fnum = sdConstable2Fnum.trim().toUpperCase();
+        const sd2Name = sdConstable2Name.trim().toUpperCase();
+        const sd2Phone = sdConstable2Phone.trim();
+        if (sd2Fnum || sd2Name) {
+          cleanedAdditionalPersonnel.unshift({
+            responsibility: 'SD CONSTABLE',
+            fnum: sd2Fnum,
+            name: sd2Name,
+            phone: sd2Phone,
+          });
+        }
 
         const loginPayload = {
           username: cleanInput,
@@ -802,21 +817,21 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                   )}
 
                   {mode === 'login' && isChargeOfficeInput && (
-                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2.5 text-xs">
+                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-3 text-xs">
                       <div className="font-extrabold text-amber-900 uppercase tracking-wider text-[11px]">
                         Charge Office Terminal & Shift Personnel (Phone Required for Desk Verification)
                       </div>
 
-                      {/* 1. Independent Desk Terminal & Officer Signature Details */}
-                      <div className="bg-white/80 p-2 rounded border border-amber-300 space-y-1.5">
-                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
-                          1. Active Desk Terminal & Officer (Digital Signature) *
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                      {/* Top Filters: Desk Terminal + Shift Cadence Side-by-Side */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[10px] font-extrabold text-amber-900 uppercase mb-1">
+                            Active Desk Terminal *
+                          </label>
                           <select
                             value={deskNumber}
                             onChange={(e) => setDeskNumber(e.target.value)}
-                            className="p-2 border border-amber-400 rounded bg-amber-100/70 text-amber-950 text-xs font-black uppercase cursor-pointer"
+                            className="w-full p-2 border border-amber-400 rounded bg-amber-100/70 text-amber-950 text-xs font-black uppercase cursor-pointer"
                             title="Select Charge Office Computer Terminal"
                           >
                             <option value="1">DESK 1</option>
@@ -825,6 +840,32 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                             <option value="4">DESK 4</option>
                             <option value="5">DESK 5</option>
                           </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-extrabold text-amber-900 uppercase mb-1">
+                            Shift Cadence *
+                          </label>
+                          <select
+                            value={dutyCadence}
+                            onChange={(e) => setDutyCadence(e.target.value)}
+                            className="w-full p-2 border border-amber-400 rounded bg-amber-100/70 text-amber-950 text-xs font-black uppercase cursor-pointer"
+                            title="Select Shift Cadence"
+                          >
+                            <option value="DAILY DAY">DAILY DAY</option>
+                            <option value="DAILY NIGHT">DAILY NIGHT</option>
+                            <option value="WEEKLY DAY">WEEKLY DAY</option>
+                            <option value="WEEKLY NIGHT">WEEKLY NIGHT</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {/* 1. Active Desk Officer (Digital Signature) */}
+                      <div className="bg-white/80 p-2.5 rounded border border-amber-300 space-y-1.5">
+                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
+                          1. Active Desk Officer (Digital Signature) *
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           <input
                             type="text"
                             value={deskOfficerFnum}
@@ -849,71 +890,94 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                         </div>
                       </div>
 
-                      {/* 2. Duty Officer (Optional — Uses Last Signed Shift If Blank) */}
-                      <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-                        <input
-                          type="text"
-                          value={dutyOfficerFnum}
-                          onChange={(e) => setDutyOfficerFnum(e.target.value.toUpperCase())}
-                          placeholder="Duty Officer F/No"
-                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
-                        />
-                        <input
-                          type="text"
-                          value={dutyOfficerName}
-                          onChange={(e) => setDutyOfficerName(e.target.value.toUpperCase())}
-                          placeholder="Duty Officer Name"
-                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
-                        />
-                        <input
-                          type="tel"
-                          value={dutyOfficerPhone}
-                          onChange={(e) => setDutyOfficerPhone(e.target.value)}
-                          placeholder="Duty Officer Phone"
-                          className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
-                        />
-                        <select
-                          value={dutyCadence}
-                          onChange={(e) => setDutyCadence(e.target.value)}
-                          className="p-2 border border-amber-300 rounded bg-white text-xs font-bold"
-                        >
-                          <option value="WEEKLY">WEEKLY</option>   
-                          <option value="DAILY">DAILY</option>
-                          <option value="DAY">DAY SHIFT</option>
-                          <option value="NIGHT">NIGHT SHIFT</option>
-                        </select>
+                      {/* 2. Duty Officer */}
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
+                          2. Duty Officer
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={dutyOfficerFnum}
+                            onChange={(e) => setDutyOfficerFnum(e.target.value.toUpperCase())}
+                            placeholder="Duty Officer F/No"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={dutyOfficerName}
+                            onChange={(e) => setDutyOfficerName(e.target.value.toUpperCase())}
+                            placeholder="Duty Officer Name"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={dutyOfficerPhone}
+                            onChange={(e) => setDutyOfficerPhone(e.target.value)}
+                            placeholder="Duty Officer Phone"
+                            className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
                       </div>
 
-                      {/* 3. SD Constable (Optional — Uses Last Signed Shift If Blank) */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                        <input
-                          type="text"
-                          value={sdConstableFnum}
-                          onChange={(e) => setSdConstableFnum(e.target.value.toUpperCase())}
-                          placeholder="SD Constable F/No"
-                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
-                        />
-                        <input
-                          type="text"
-                          value={sdConstableName}
-                          onChange={(e) => setSdConstableName(e.target.value.toUpperCase())}
-                          placeholder="SD Constable Name"
-                          className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
-                        />
-                        <input
-                          type="tel"
-                          value={sdConstablePhone}
-                          onChange={(e) => setSdConstablePhone(e.target.value)}
-                          placeholder="SD Constable Phone"
-                          className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
-                        />
+                      {/* 3. SD Constables (2 Dedicated Slots) */}
+                      <div className="space-y-2">
+                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
+                          3. SD Constables (2 Slots — 2 Required for Major Stations)
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={sdConstableFnum}
+                            onChange={(e) => setSdConstableFnum(e.target.value.toUpperCase())}
+                            placeholder="SD Constable 1 F/No"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={sdConstableName}
+                            onChange={(e) => setSdConstableName(e.target.value.toUpperCase())}
+                            placeholder="SD Constable 1 Name"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={sdConstablePhone}
+                            onChange={(e) => setSdConstablePhone(e.target.value)}
+                            placeholder="SD Constable 1 Phone"
+                            className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={sdConstable2Fnum}
+                            onChange={(e) => setSdConstable2Fnum(e.target.value.toUpperCase())}
+                            placeholder="SD Constable 2 F/No"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={sdConstable2Name}
+                            onChange={(e) => setSdConstable2Name(e.target.value.toUpperCase())}
+                            placeholder="SD Constable 2 Name"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={sdConstable2Phone}
+                            onChange={(e) => setSdConstable2Phone(e.target.value)}
+                            placeholder="SD Constable 2 Phone"
+                            className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
                       </div>
 
                       {/* 4. Additional Shift Personnel (Standby CID, Cells Guard, Station Guard, Custom) */}
                       <div className="pt-2 border-t border-amber-200/80 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-1.5">
                           <span className="text-[10px] font-extrabold text-amber-900 uppercase tracking-wider">
-                            Additional Shift Personnel ({additionalPersonnel.length})
+                            4. Additional Shift Personnel ({additionalPersonnel.length})
                           </span>
                           <button
                             type="button"
