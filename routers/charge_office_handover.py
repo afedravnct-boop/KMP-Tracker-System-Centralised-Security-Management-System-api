@@ -765,10 +765,15 @@ def list_charge_office_handovers(
                 else r.handover_narrative
             ),
             "created_by_account": r.created_by_account,
+            "desk_label": getattr(r, "desk_label", None),
+            "officer_fnum": getattr(r, "officer_fnum", None),
+            "officer_rank": getattr(r, "officer_rank", None),
+            "officer_name": getattr(r, "officer_name", None),
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
         for r in filtered_rows
     ]
+
 
 
 @router.post("/handovers", status_code=status.HTTP_201_CREATED)
@@ -856,18 +861,6 @@ def create_charge_office_handover(
         officer_name=entry_officer_name,
     )
 
-    new_entry = HandoverModel(
-        sd_ref=clean_sd_ref,
-        station=final_station,
-        region=final_region,
-        division=final_division,
-        date_recorded=clean_date,
-        time_recorded=str(payload.time_recorded or "").strip(),
-        shift_label=entry_type,
-        handover_narrative=clean_narrative,
-        created_by_account=created_account,
-    )
-
     try:
         db.add(new_entry)
         db.commit()
@@ -901,6 +894,10 @@ def create_charge_office_handover(
             "is_red_ink": _is_red_ink_shift_label(new_entry.shift_label),
             "handover_narrative": new_entry.handover_narrative,
             "created_by_account": new_entry.created_by_account,
+            "desk_label": getattr(new_entry, "desk_label", None),
+            "officer_fnum": getattr(new_entry, "officer_fnum", None),
+            "officer_rank": getattr(new_entry, "officer_rank", None),
+            "officer_name": getattr(new_entry, "officer_name", None),
             "sd_lifecycle": updated_lifecycle,
             "next_action": "OPEN_EXHIBITS" if is_exhibit_redirect else None,
             "exhibits_handoff": {

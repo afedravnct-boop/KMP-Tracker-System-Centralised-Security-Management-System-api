@@ -77,17 +77,21 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   // Charge Office Shift & Independent Desk State (active when username starts with CO-, CO_, or CO )
   const isChargeOfficeInput = /^CO[\s_-]/i.test(fnum.trim());
   const [dutyOfficerFnum, setDutyOfficerFnum] = useState('');
+  const [dutyOfficerRank, setDutyOfficerRank] = useState('');
   const [dutyOfficerName, setDutyOfficerName] = useState('');
   const [dutyOfficerPhone, setDutyOfficerPhone] = useState('');
   const [dutyCadence, setDutyCadence] = useState('DAILY DAY');
   const [deskNumber, setDeskNumber] = useState('1');
   const [deskOfficerFnum, setDeskOfficerFnum] = useState('');
+  const [deskOfficerRank, setDeskOfficerRank] = useState('');
   const [deskOfficerName, setDeskOfficerName] = useState('');
   const [deskOfficerPhone, setDeskOfficerPhone] = useState('');
   const [sdConstableFnum, setSdConstableFnum] = useState('');
+  const [sdConstableRank, setSdConstableRank] = useState('');
   const [sdConstableName, setSdConstableName] = useState('');
   const [sdConstablePhone, setSdConstablePhone] = useState('');
   const [sdConstable2Fnum, setSdConstable2Fnum] = useState('');
+  const [sdConstable2Rank, setSdConstable2Rank] = useState('');
   const [sdConstable2Name, setSdConstable2Name] = useState('');
   const [sdConstable2Phone, setSdConstable2Phone] = useState('');
   const [additionalPersonnel, setAdditionalPersonnel] = useState([]);
@@ -95,9 +99,10 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   const handleAddShiftPersonnel = (presetRole = '') => {
     setAdditionalPersonnel((prev) => [
       ...prev,
-      { responsibility: presetRole, fnum: '', name: '', phone: '' }
+      { responsibility: presetRole, fnum: '', rank: '', name: '', phone: '' }
     ]);
   };
+
 
   const handleUpdateShiftPersonnel = (index, field, value) => {
     setAdditionalPersonnel((prev) =>
@@ -405,18 +410,21 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
           .map((p) => ({
             responsibility: (p.responsibility || '').trim().toUpperCase(),
             fnum: (p.fnum || '').trim().toUpperCase(),
+            rank: (p.rank || '').trim().toUpperCase(),
             name: (p.name || '').trim().toUpperCase(),
             phone: (p.phone || '').trim(),
           }))
           .filter((p) => p.responsibility && (p.name || p.fnum));
 
         const sd2Fnum = sdConstable2Fnum.trim().toUpperCase();
+        const sd2Rank = sdConstable2Rank.trim().toUpperCase();
         const sd2Name = sdConstable2Name.trim().toUpperCase();
         const sd2Phone = sdConstable2Phone.trim();
         if (sd2Fnum || sd2Name) {
           cleanedAdditionalPersonnel.unshift({
             responsibility: 'SD CONSTABLE',
             fnum: sd2Fnum,
+            rank: sd2Rank,
             name: sd2Name,
             phone: sd2Phone,
           });
@@ -428,18 +436,22 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
           ...(isChargeOfficeInput && {
             desk_number: Number(deskNumber),
             desk_officer_fnum: deskOfficerFnum.trim().toUpperCase() || undefined,
+            desk_officer_rank: deskOfficerRank.trim().toUpperCase() || undefined,
             desk_officer_name: deskOfficerName.trim().toUpperCase() || undefined,
             desk_officer_phone: deskOfficerPhone.trim() || undefined,
             duty_officer_fnum: dutyOfficerFnum.trim().toUpperCase() || undefined,
+            duty_officer_rank: dutyOfficerRank.trim().toUpperCase() || undefined,
             duty_officer_name: dutyOfficerName.trim().toUpperCase() || undefined,
             duty_officer_phone: dutyOfficerPhone.trim() || undefined,
             duty_cadence: dutyCadence,
             sd_constable_fnum: sdConstableFnum.trim().toUpperCase() || undefined,
+            sd_constable_rank: sdConstableRank.trim().toUpperCase() || undefined,
             sd_constable_name: sdConstableName.trim().toUpperCase() || undefined,
             sd_constable_phone: sdConstablePhone.trim() || undefined,
             additional_personnel: cleanedAdditionalPersonnel.length > 0 ? cleanedAdditionalPersonnel : undefined,
           }),
         };
+
 
         const response = await fetch(loginEndpoint, { 
           method: 'POST', 
@@ -865,30 +877,142 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                         <div className="text-[10px] font-extrabold text-amber-900 uppercase">
                           1. Duty Officer (Supervisor)
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                           <input
                             type="text"
                             value={dutyOfficerFnum}
                             onChange={(e) => setDutyOfficerFnum(e.target.value.toUpperCase())}
-                            placeholder="Duty Officer F/No"
-                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                            placeholder="F/No"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={dutyOfficerRank}
+                            onChange={(e) => setDutyOfficerRank(e.target.value.toUpperCase())}
+                            placeholder="Rank (e.g. AIP, IP)"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
                           />
                           <input
                             type="text"
                             value={dutyOfficerName}
                             onChange={(e) => setDutyOfficerName(e.target.value.toUpperCase())}
                             placeholder="Duty Officer Name"
-                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                            className="sm:col-span-5 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
                           />
                           <input
                             type="tel"
                             value={dutyOfficerPhone}
                             onChange={(e) => setDutyOfficerPhone(e.target.value)}
-                            placeholder="Duty Officer Phone"
-                            className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                            placeholder="Phone (07...)"
+                            className="sm:col-span-3 p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
                           />
                         </div>
                       </div>
+
+                      {/* 2. Orderly Sergeant (NCO / Digital Signature) */}
+                      <div className="bg-white/80 p-2.5 rounded border border-amber-300 space-y-1.5">
+                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
+                          2. Orderly Sergeant (NCO / Digital Signature) *
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          <input
+                            type="text"
+                            value={deskOfficerFnum}
+                            onChange={(e) => setDeskOfficerFnum(e.target.value.toUpperCase())}
+                            placeholder="F/No"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={deskOfficerRank}
+                            onChange={(e) => setDeskOfficerRank(e.target.value.toUpperCase())}
+                            placeholder="Rank (e.g. SGT)"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={deskOfficerName}
+                            onChange={(e) => setDeskOfficerName(e.target.value.toUpperCase())}
+                            placeholder="Orderly Sgt Name"
+                            className="sm:col-span-5 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={deskOfficerPhone}
+                            onChange={(e) => setDeskOfficerPhone(e.target.value)}
+                            placeholder="Phone (07...)"
+                            className="sm:col-span-3 p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
+                      </div>
+
+                      {/* 3. SD Constables (2 Dedicated Slots) */}
+                      <div className="space-y-2">
+                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
+                          3. SD Constables (2 Slots — 2 Required for Major Stations)
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          <input
+                            type="text"
+                            value={sdConstableFnum}
+                            onChange={(e) => setSdConstableFnum(e.target.value.toUpperCase())}
+                            placeholder="SD 1 F/No"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={sdConstableRank}
+                            onChange={(e) => setSdConstableRank(e.target.value.toUpperCase())}
+                            placeholder="Rank (e.g. PC)"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={sdConstableName}
+                            onChange={(e) => setSdConstableName(e.target.value.toUpperCase())}
+                            placeholder="SD Constable 1 Name"
+                            className="sm:col-span-5 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={sdConstablePhone}
+                            onChange={(e) => setSdConstablePhone(e.target.value)}
+                            placeholder="Phone (07...)"
+                            className="sm:col-span-3 p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          <input
+                            type="text"
+                            value={sdConstable2Fnum}
+                            onChange={(e) => setSdConstable2Fnum(e.target.value.toUpperCase())}
+                            placeholder="SD 2 F/No"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={sdConstable2Rank}
+                            onChange={(e) => setSdConstable2Rank(e.target.value.toUpperCase())}
+                            placeholder="Rank (e.g. PC)"
+                            className="sm:col-span-2 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={sdConstable2Name}
+                            onChange={(e) => setSdConstable2Name(e.target.value.toUpperCase())}
+                            placeholder="SD Constable 2 Name"
+                            className="sm:col-span-5 p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={sdConstable2Phone}
+                            onChange={(e) => setSdConstable2Phone(e.target.value)}
+                            placeholder="Phone (07...)"
+                            className="sm:col-span-3 p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
+                      </div>
+
 
                       {/* 2. Orderly Sergeant (NCO / Digital Signature) */}
                       <div className="bg-white/80 p-2.5 rounded border border-amber-300 space-y-1.5">
@@ -1019,7 +1143,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                                   list="shift-responsibility-suggestions"
                                   value={person.responsibility}
                                   onChange={(e) => handleUpdateShiftPersonnel(idx, 'responsibility', e.target.value)}
-                                  placeholder="Responsibility (e.g. CELLS GUARD)"
+                                  placeholder="Role (e.g. CELLS GUARD)"
                                   className="col-span-12 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-bold"
                                 />
                                 <input
@@ -1031,17 +1155,24 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                                 />
                                 <input
                                   type="text"
+                                  value={person.rank || ''}
+                                  onChange={(e) => handleUpdateShiftPersonnel(idx, 'rank', e.target.value)}
+                                  placeholder="Rank"
+                                  className="col-span-4 sm:col-span-1 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
+                                />
+                                <input
+                                  type="text"
                                   value={person.name}
                                   onChange={(e) => handleUpdateShiftPersonnel(idx, 'name', e.target.value)}
                                   placeholder="Personnel Name"
-                                  className="col-span-8 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
+                                  className="col-span-4 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white uppercase text-[11px] font-semibold"
                                 />
                                 <input
                                   type="tel"
                                   value={person.phone || ''}
                                   onChange={(e) => handleUpdateShiftPersonnel(idx, 'phone', e.target.value)}
                                   placeholder="Phone (07...)"
-                                  className="col-span-10 sm:col-span-3 p-1.5 border border-amber-300 rounded bg-white text-[11px] font-semibold"
+                                  className="col-span-10 sm:col-span-2 p-1.5 border border-amber-300 rounded bg-white text-[11px] font-semibold"
                                 />
                                 <button
                                   type="button"

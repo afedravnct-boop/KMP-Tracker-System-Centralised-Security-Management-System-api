@@ -1064,6 +1064,8 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             "masked_phone": mask_phone(desk_officer["phone"]),
         }
 
+        sd2 = sd_constables_list[1] if len(sd_constables_list) > 1 else {}
+
         db_session = models.ChargeOfficeDeskSession(
             jti=session_jti,
             account_fnum=normalize_co_fnum(user.fnum),
@@ -1075,6 +1077,19 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             desk_officer_rank=desk_officer.get("rank", ""),
             desk_officer_name=desk_officer.get("name", ""),
             desk_officer_phone=normalize_ug_phone(desk_officer.get("phone", "")),
+            oc_fnum=oc_info.get("fnum", ""),
+            oc_rank=oc_info.get("rank", ""),
+            oc_name=oc_info.get("name", ""),
+            duty_officer_fnum=duty_officer.get("fnum", ""),
+            duty_officer_rank=duty_officer.get("rank", ""),
+            duty_officer_name=duty_officer.get("name", ""),
+            duty_cadence=duty_officer.get("cadence", ""),
+            sd_constable_1_fnum=sd_constable.get("fnum", ""),
+            sd_constable_1_rank=sd_constable.get("rank", ""),
+            sd_constable_1_name=sd_constable.get("name", ""),
+            sd_constable_2_fnum=sd2.get("fnum", ""),
+            sd_constable_2_rank=sd2.get("rank", ""),
+            sd_constable_2_name=sd2.get("name", ""),
             oc_station_json=json.dumps(oc_info),
             duty_officer_json=json.dumps(duty_officer),
             sd_constable_json=json.dumps(sd_constable),
@@ -1089,7 +1104,6 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         )
         db.add(db_session)
 
-        sd2 = sd_constables_list[1] if len(sd_constables_list) > 1 else {}
         last_desks_map[str(desk_number)] = desk_officer
         shift_state.oc_fnum = oc_info.get("fnum", "")
         shift_state.oc_rank = oc_info.get("rank", "")
@@ -1112,7 +1126,6 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         shift_state.additional_personnel_json = json.dumps(additional_personnel)
         shift_state.desk_officers_json = json.dumps(last_desks_map)
         shift_state.updated_at = now_dt
-
 
         db.commit()
         db.refresh(db_session)
@@ -1332,6 +1345,20 @@ def apply_charge_office_handover(
             row.ended_at = now_dt
             row.ended_reason = str(payload.get("reason") or "SHIFT_HANDOVER")
 
+    next_sd2 = next_sd_constables[1] if len(next_sd_constables) > 1 else {}
+    shift_state.oc_fnum = oc_info.get("fnum", "")
+    shift_state.oc_rank = oc_info.get("rank", "")
+    shift_state.oc_name = oc_info.get("name", "")
+    shift_state.duty_officer_fnum = next_duty.get("fnum", "")
+    shift_state.duty_officer_rank = next_duty.get("rank", "")
+    shift_state.duty_officer_name = next_duty.get("name", "")
+    shift_state.duty_cadence = next_duty.get("cadence", "")
+    shift_state.sd_constable_1_fnum = next_constable.get("fnum", "")
+    shift_state.sd_constable_1_rank = next_constable.get("rank", "")
+    shift_state.sd_constable_1_name = next_constable.get("name", "")
+    shift_state.sd_constable_2_fnum = next_sd2.get("fnum", "")
+    shift_state.sd_constable_2_rank = next_sd2.get("rank", "")
+    shift_state.sd_constable_2_name = next_sd2.get("name", "")
     shift_state.duty_officer_json = json.dumps(next_duty)
     shift_state.sd_constable_json = json.dumps(next_constable)
     shift_state.additional_personnel_json = json.dumps(next_additional)
