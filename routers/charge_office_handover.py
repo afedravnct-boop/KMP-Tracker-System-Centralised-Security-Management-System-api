@@ -42,6 +42,43 @@ DESK_OTP_RESEND_COOLDOWN_SECONDS = 60
 DESK_OTP_MAX_ATTEMPTS = 5
 _OTP_FAILED_ATTEMPTS: Dict[str, int] = {}
 
+REGIONAL_HIERARCHY: Dict[str, List[str]] = {
+    "KMP NORTH": [
+        "KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI",
+        "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA",
+    ],
+    "KMP EAST": [
+        "KMP EAST HEADQUARTERS", "JINJA ROAD", "KIRA", "KIRA DIV",
+        "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA",
+    ],
+    "KMP SOUTH": [
+        "KMP SOUTH HEADQUARTERS", "NATEETE", "CPS KAMPALA", "PARLIAMENT",
+        "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI",
+    ],
+    "KMP HEADQUARTERS": [
+        "KMP HEADQUARTERS", "KMP CID", "KMP TRAFFIC", "KMP ICT",
+        "KMP FLYING SQUAD", "KMP CRIME INTELLIGENCE",
+    ],
+    "POLICE HEADQUARTERS": [
+        "NAGURU", "OPERATIONS", "CRIME INTELLIGENCE", "CID",
+        "LOGISTICS & ENGINEERING", "ICT", "CT", "FIRE & RESCUE",
+    ],
+}
+
+ALL_SD_ACTIONS: List[str] = [
+    "DUTY HANDOVER",
+    "DUTY TAKEOVER",
+    "EXHIBIT HANDOVER",
+    "GENERAL SD ENTRY",
+    "CLOSE SD",
+    "OPEN SD",
+]
+
+
+def _is_red_ink_shift_label(shift_label: Optional[str]) -> bool:
+    lbl = str(shift_label or "").strip().upper()
+    return ("DUTY HANDOVER" in lbl) or ("EXHIBIT" in lbl)
+
 
 def _current_user_dep(
     request: Request,
@@ -328,7 +365,7 @@ def verify_desk_personal_code(
 
 
 # ====================================================================
-# STATION DIARY HANDOVER LEDGER ENDPOINTS
+# STATION DIARY ENTRIES & SD LIFECYCLE ENDPOINTS
 # ====================================================================
 class ChargeOfficeHandoverCreate(BaseModel):
     sd_ref: Optional[str] = None
@@ -340,6 +377,7 @@ class ChargeOfficeHandoverCreate(BaseModel):
     shift_label: Optional[str] = "DUTY HANDOVER"
     handover_narrative: str
     created_by_account: Optional[str] = None
+    open_exhibits_after_save: Optional[bool] = False
 
 
 def _is_god_mode_user(user: models.Users) -> bool:
@@ -408,7 +446,7 @@ def _require_handover_access(user: models.Users) -> None:
 
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
-        detail="Clearance Denied: Charge Office Handover is restricted to station personnel, OCs, Division/Regional Commanders, and Super Admins.",
+        detail="Clearance Denied: Charge Office entries are restricted to station personnel, OCs, Division/Regional Commanders, and Super Admins.",
     )
 
 
@@ -428,6 +466,13 @@ def _get_handover_model():
 
 def _get_crime_model():
     for name in ("Crime_Reports", "CrimeReports", "crime_reports", "Reports", "reports"):
+        if hasattr(models, name):
+            return getattr(models, name)
+    return None
+
+
+def _get_lockup_model():
+    for name in ("Lockup_Matrix", "LockupMatrix", "lockup_matrix"):
         if hasattr(models, name):
             return getattr(models, name)
     return None
@@ -489,6 +534,83 @@ def _parse_sd_date(date_str: Optional[str]):
     return None
 
 
+def _compute_sd_lifecycle_state(db: Session, HandoverModel, station: str, target_date_str: Optional[str] = None) -> Dict[str, Any]:
+    now_eat = get_eat_now_naive()
+    today_eat = now_eat.date()
+    today_dmy = today_eat.strftime("%d/%m/%Y")
+    effective_dmy = target_date_str if (target_date_str and re.match(r"^\d{2}/\d{2}/\d{4}$", target_date_str.strip())) else today_dmy
+
+    variants = _station_variants(station)
+    station_rows = []
+    if HandoverModel and variants:
+        station_rows = (
+            db.query(HandoverModel)
+            .filter(func.upper(HandoverModel.station).in_(variants))
+            .order_by(HandoverModel.id.desc())
+            .limit(200)
+            .all()
+        )
+
+    has_any_history = len(station_rows) > 0
+    closed_today = False
+    opened_today = False
+    latest_event_label = None
+
+    for r in station_rows:
+        lbl = str(getattr(r, "shift_label", "") or "").strip().upper()
+        r_date = _parse_sd_date(getattr(r, "date_recorded", ""))
+        if latest_event_label is None and lbl in ("CLOSE SD", "OPEN SD"):
+            latest_event_label = lbl
+        if r_date == today_eat:
+            if lbl == "CLOSE SD":
+                closed_today = True
+            elif lbl == "OPEN SD":
+                opened_today = True
+
+    is_2359_warning = (now_eat.hour == 23 and now_eat.minute >= 59)
+    is_post_midnight = (now_eat.hour == 0 and now_eat.minute < 30) or (now_eat.hour >= 0)
+
+    # Enforce CLOSE SD -> OPEN SD sequence once a station has active SD usage
+    # If CLOSE SD was logged today and OPEN SD has not yet been logged today, lock to OPEN SD.
+    # If a previous day exists and today's SD hasn't been opened yet, require OPEN SD before normal entries.
+    needs_close_sd = bool(is_2359_warning and not closed_today)
+    needs_open_sd = bool(
+        (closed_today and not opened_today)
+        or (has_any_history and not opened_today and effective_dmy == today_dmy and latest_event_label == "CLOSE SD")
+    )
+
+    if closed_today and not opened_today:
+        allowed_actions = ["OPEN SD"]
+    elif needs_close_sd:
+        allowed_actions = ["CLOSE SD"]
+    else:
+        allowed_actions = list(ALL_SD_ACTIONS)
+
+    warning_message = None
+    if needs_close_sd:
+        warning_message = (
+            "23:59 HRS NOTICE: Please record CLOSE SD for the day, then record OPEN SD at 00:00 HRS."
+        )
+    elif needs_open_sd:
+        warning_message = (
+            "SD REOPEN REQUIRED: CLOSE SD has been recorded. Record OPEN SD before entering new SD reports."
+        )
+
+    return {
+        "station": str(station or "HQ").strip().upper(),
+        "date_recorded": effective_dmy,
+        "server_time_eat": now_eat.strftime("%Y-%m-%d %H:%M:%S"),
+        "is_2359_warning_window": is_2359_warning,
+        "closed_today": closed_today,
+        "opened_today": opened_today,
+        "needs_close_sd": needs_close_sd,
+        "needs_open_sd": needs_open_sd,
+        "is_sd_ready": not needs_open_sd,
+        "allowed_actions": allowed_actions,
+        "warning_message": warning_message,
+    }
+
+
 @router.get("/next-sd-ref")
 def get_next_charge_office_sd_ref(
     date_recorded: Optional[str] = Query(default=None),
@@ -505,7 +627,13 @@ def get_next_charge_office_sd_ref(
     )
     target_date = (date_recorded or get_eat_now_naive().strftime("%d/%m/%Y")).strip()
     next_ref = derive_next_sd_ref(db, HandoverModel, target_stn, target_date)
-    return {"sd_ref": next_ref, "station": target_stn, "date_recorded": target_date}
+    lifecycle = _compute_sd_lifecycle_state(db, HandoverModel, target_stn, target_date)
+    return {
+        "sd_ref": next_ref,
+        "station": target_stn,
+        "date_recorded": target_date,
+        "sd_lifecycle": lifecycle,
+    }
 
 
 @router.get("/handovers")
@@ -611,8 +739,13 @@ def list_charge_office_handovers(
             "division": r.division,
             "date_recorded": r.date_recorded,
             "time_recorded": r.time_recorded,
-            "shift_label": r.shift_label,
-            "handover_narrative": r.handover_narrative,
+            "shift_label": str(r.shift_label or "").strip().upper(),
+            "is_red_ink": _is_red_ink_shift_label(r.shift_label),
+            "handover_narrative": (
+                str(r.handover_narrative or "").upper()
+                if "DUTY HANDOVER" in str(r.shift_label or "").upper()
+                else r.handover_narrative
+            ),
             "created_by_account": r.created_by_account,
             "created_at": r.created_at.isoformat() if r.created_at else None,
         }
@@ -632,7 +765,7 @@ def create_charge_office_handover(
 
     clean_narrative = str(payload.handover_narrative or "").strip()
     if not clean_narrative:
-        raise HTTPException(status_code=400, detail="Handover narrative is mandatory.")
+        raise HTTPException(status_code=400, detail="Detailed Charge Office facts are mandatory.")
 
     if _is_god_mode_user(current_user):
         final_station = str(payload.station or current_user.station or "HQ").strip().upper()
@@ -643,7 +776,20 @@ def create_charge_office_handover(
         final_region = str(current_user.region or "KMP HEADQUARTERS").strip().upper()
         final_division = str(current_user.division or final_station).strip().upper()
 
+    entry_type = str(payload.shift_label or "DUTY HANDOVER").strip().upper()
     clean_date = str(payload.date_recorded or get_eat_now_naive().strftime("%d/%m/%Y")).strip()
+
+    # Enforce CLOSE SD -> OPEN SD lifecycle lock
+    lifecycle = _compute_sd_lifecycle_state(db, HandoverModel, final_station, clean_date)
+    if lifecycle.get("needs_open_sd") and entry_type != "OPEN SD":
+        raise HTTPException(
+            status_code=409,
+            detail="SD LOCKED: CLOSE SD has been recorded. You must record OPEN SD before entering new SD entries.",
+        )
+
+    if "DUTY HANDOVER" in entry_type:
+        clean_narrative = clean_narrative.upper()
+
     clean_sd_ref = (
         str(payload.sd_ref or "").strip().upper()
         or derive_next_sd_ref(db, HandoverModel, final_station, clean_date)
@@ -664,7 +810,6 @@ def create_charge_office_handover(
             detail=f"Duplicate Rejection: SD Ref '{clean_sd_ref}' already exists for {final_station} on {clean_date}.",
         )
 
-    entry_type = str(payload.shift_label or "DUTY HANDOVER").strip().upper()
     current_sess = getattr(current_user, "_charge_office_session", None)
     if current_sess and current_sess.get("officer_signature"):
         created_account = str(current_sess["officer_signature"]).strip()[:160]
@@ -699,6 +844,9 @@ def create_charge_office_handover(
             ),
         )
 
+        is_exhibit_redirect = bool(payload.open_exhibits_after_save or "EXHIBIT" in entry_type)
+        updated_lifecycle = _compute_sd_lifecycle_state(db, HandoverModel, final_station, clean_date)
+
         return {
             "status": "success",
             "message": f"Charge Office entry ({entry_type}) recorded under SD Ref {clean_sd_ref}.",
@@ -710,8 +858,19 @@ def create_charge_office_handover(
             "date_recorded": new_entry.date_recorded,
             "time_recorded": new_entry.time_recorded,
             "shift_label": new_entry.shift_label,
+            "is_red_ink": _is_red_ink_shift_label(new_entry.shift_label),
             "handover_narrative": new_entry.handover_narrative,
             "created_by_account": new_entry.created_by_account,
+            "sd_lifecycle": updated_lifecycle,
+            "next_action": "OPEN_EXHIBITS" if is_exhibit_redirect else None,
+            "exhibits_handoff": {
+                "sd_ref": new_entry.sd_ref,
+                "station": new_entry.station,
+                "region": new_entry.region,
+                "desk_officer": created_account,
+                "charge_office_entry_id": new_entry.id,
+                "handover_facts": new_entry.handover_narrative,
+            } if is_exhibit_redirect else None,
         }
     except Exception as exc:
         db.rollback()
@@ -719,6 +878,109 @@ def create_charge_office_handover(
             status_code=500,
             detail=f"Failed to save Charge Office handover record: {str(exc)}",
         )
+
+
+@router.get("/lockup-metrics")
+def get_charge_office_lockup_metrics(
+    station: Optional[str] = Query(default=None),
+    region: Optional[str] = Query(default=None),
+    target_date: Optional[str] = Query(default=None),
+    db: Session = Depends(database.get_db),
+    current_user: models.Users = Depends(_current_user_dep),
+):
+    """
+    Returns Station Lockup and Region Lockup totals using the same regional
+    hierarchy and lockup metrics used in the Crime Incident Registry.
+    """
+    _require_handover_access(current_user)
+    LockupModel = _get_lockup_model()
+    if not LockupModel:
+        return {
+            "date": target_date or get_eat_now_naive().date().isoformat(),
+            "station": station or current_user.station or "HQ",
+            "region": region or current_user.region or "KMP HEADQUARTERS",
+            "station_lockup": 0,
+            "region_lockup": 0,
+        }
+
+    date_iso = (target_date or get_eat_now_naive().date().isoformat()).strip()
+    stn_name = str(station or current_user.station or "HQ").strip().upper()
+    reg_name = str(region or current_user.region or "").strip().upper()
+
+    if not reg_name:
+        for r_key, r_stns in REGIONAL_HIERARCHY.items():
+            if any(s.upper() == stn_name or s.upper() in stn_name for s in r_stns):
+                reg_name = r_key
+                break
+    reg_name = reg_name or "KMP HEADQUARTERS"
+
+    stn_vars = _station_variants(stn_name)
+    station_rows = (
+        db.query(LockupModel)
+        .filter(
+            func.date(LockupModel.date) == date_iso,
+            func.upper(LockupModel.station).in_(stn_vars),
+            ~func.upper(LockupModel.station).in_(["HEADQUARTERS GENERAL TOTAL", "KMP HEADQUARTERS"]),
+        )
+        .all()
+    )
+
+    station_lockup = sum(int(getattr(r, "suspects", 0) or 0) for r in station_rows)
+    station_male = sum(int(getattr(r, "male_count", 0) or 0) for r in station_rows)
+    station_female = sum(int(getattr(r, "female_count", 0) or 0) for r in station_rows)
+    station_juveniles = sum(
+        int(getattr(r, "male_juvenile_count", 0) or 0) + int(getattr(r, "female_juvenile_count", 0) or 0)
+        for r in station_rows
+    )
+    station_overstay_3d = sum(int(getattr(r, "detention_3days_over", 0) or 0) for r in station_rows)
+
+    reg_stations = REGIONAL_HIERARCHY.get(reg_name, [stn_name])
+    reg_variants: List[str] = []
+    for rs in reg_stations:
+        reg_variants.extend(_station_variants(rs))
+    reg_variants = list(set(reg_variants))
+
+    region_rows = (
+        db.query(LockupModel)
+        .filter(
+            func.date(LockupModel.date) == date_iso,
+            ~func.upper(LockupModel.station).in_(["HEADQUARTERS GENERAL TOTAL", "KMP HEADQUARTERS"]),
+            or_(
+                func.upper(LockupModel.region) == reg_name,
+                func.upper(LockupModel.station).in_(reg_variants) if reg_variants else False,
+            ),
+        )
+        .all()
+    )
+
+    region_lockup = sum(int(getattr(r, "suspects", 0) or 0) for r in region_rows)
+    region_male = sum(int(getattr(r, "male_count", 0) or 0) for r in region_rows)
+    region_female = sum(int(getattr(r, "female_count", 0) or 0) for r in region_rows)
+    region_juveniles = sum(
+        int(getattr(r, "male_juvenile_count", 0) or 0) + int(getattr(r, "female_juvenile_count", 0) or 0)
+        for r in region_rows
+    )
+    region_overstay_3d = sum(int(getattr(r, "detention_3days_over", 0) or 0) for r in region_rows)
+
+    return {
+        "date": date_iso,
+        "station": stn_name,
+        "region": reg_name,
+        "station_lockup": station_lockup,
+        "station_breakdown": {
+            "male": station_male,
+            "female": station_female,
+            "juveniles": station_juveniles,
+            "detention_3days_over": station_overstay_3d,
+        },
+        "region_lockup": region_lockup,
+        "region_breakdown": {
+            "male": region_male,
+            "female": region_female,
+            "juveniles": region_juveniles,
+            "detention_3days_over": region_overstay_3d,
+        },
+    }
 
 
 @router.get("/active-stations")
@@ -735,13 +997,11 @@ def get_active_charge_office_stations_god_mode(
 
     if not _is_god_mode_user(current_user):
         if _is_regional_command_user(current_user):
-            # Regional users ONLY see stations in their own region
             stations = [
                 s for s in stations
                 if str(s.get("region") or "").strip().upper() == user_region
             ]
         elif _is_division_or_oc_user(current_user):
-            # Division / OC users ONLY see their own station/division within their region
             allowed_variants = set(_station_variants(user_station)) | set(_station_variants(user_division))
             stations = [
                 s for s in stations
@@ -752,7 +1012,6 @@ def get_active_charge_office_stations_god_mode(
                 )
             ]
         else:
-            # Station-level users ONLY see their own station
             allowed_variants = set(_station_variants(user_station))
             stations = [
                 s for s in stations

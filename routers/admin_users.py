@@ -12,7 +12,6 @@ from datetime import datetime, timedelta
 import pytz
 import json
 
-from fastapi_mail import ConnectionConfig, FastMail, MessageSchema
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -23,33 +22,104 @@ from routers.activity_logger import record_neon_activity
 
 router = APIRouter(prefix="/api/v1/admin", tags=["Admin Users"])
 
-# Configure Mail (pulling from environment variables)
-conf = ConnectionConfig(
-    MAIL_USERNAME=os.getenv("MAIL_USERNAME"),
-    MAIL_PASSWORD=os.getenv("MAIL_PASSWORD"),
-    MAIL_FROM=os.getenv("MAIL_FROM"),
-    MAIL_PORT=465,                # 🟢 Port 465
-    MAIL_SERVER="smtp.gmail.com",
-    MAIL_STARTTLS=False,          # 🟢 Must be False for Port 465
-    MAIL_SSL_TLS=True             # 🟢 Must be True for Port 465
-)
+from services.hybrid_mailer import build_smtp_config, send_email_async, send_email_background
 
-# 🟢 BULLETPROOF ASYNC ADMIN EMAIL DISPATCHER
-async def send_email_notification(email_to: List[str], subject: str, html_body: str):
-    if not email_to or not conf.MAIL_USERNAME or not conf.MAIL_PASSWORD:
-        return
-    message = MessageSchema(
-        subject=subject,
-        recipients=email_to,
-        body=html_body,
-        subtype="html"
+conf = build_smtp_config()
+
+async def _try_resend_admin_email(
+    client: httpx.AsyncClient,
+    recipient: str,
+    subject: str,
+    html_body: str,
+    plain_text: str,
+    force_attempt: bool = False,
+) -> Optional[str]:
+    api_key = _first_env("RESEND_API_KEY")
+    if not api_key:
+        return None
+
+    configured_from = _first_env("RESEND_FROM_EMAIL", "OFFICIAL_FROM_EMAIL", "MAIL_FROM")
+    resend_from = (
+        "onboarding@resend.dev"
+        if (not configured_from or configured_from.lower().endswith("@gmail.com"))
+        else configured_from
     )
-    fm = FastMail(conf)
-    try:
-        await fm.send_message(message)
-        print(f"✅ Secure admin email successfully dispatched via SMTP to: {', '.join(email_to)}")
-    except Exception as e:
-        print(f"❌ Failed to dispatch email notification via SMTP: {e}")
+    resend_owner = _first_env("RESEND_OWNER_EMAIL").lower()
+    is_sandbox = resend_from.lower().endswith("@resend.dev")
+
+    if not force_attempt and is_sandbox and resend_owner and recipient.strip().lower() != resend_owner:
+        return None
+
+    resp = await client.post(
+        "https://api.resend.com/emails",
+        json={
+            "from": resend_from,
+            "to": [recipient],
+            "subject": subject,
+            "html": html_body,
+            "text": plain_text,
+        },
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    resp.raise_for_status()
+    return "RESEND_API"
+
+
+def _send_admin_smtp_sync(recipient: str, subject: str, html_body: str, plain_text: str) -> Optional[str]:
+    smtp_user = _first_env("MAIL_USERNAME", "SMTP_USER", "SMTP_USERNAME", "GMAIL_USER", "GMAIL_USERNAME")
+    smtp_pass = _first_env("MAIL_PASSWORD", "SMTP_PASSWORD", "SMTP_PASS", "GMAIL_PASSWORD", "GMAIL_APP_PASSWORD")
+    smtp_host = _first_env(
+        "MAIL_SERVER",
+        "SMTP_HOST",
+        "SMTP_SERVER",
+        default="smtp.gmail.com" if (smtp_user and smtp_pass) else "",
+    )
+    if not smtp_host or not smtp_user or not smtp_pass:
+        return None
+
+    raw_from = _first_env("MAIL_FROM", "SMTP_FROM_EMAIL", "OFFICIAL_FROM_EMAIL")
+    smtp_from = smtp_user if (not raw_from or raw_from.lower().endswith("@resend.dev")) else raw_from
+    preferred_port = int(_first_env("MAIL_PORT", "SMTP_PORT", default="465"))
+    ports_to_try = [preferred_port, 587 if preferred_port == 465 else 465]
+
+    last_err = None
+    for port in ports_to_try:
+        try:
+            msg = EmailMessage()
+            msg["From"] = smtp_from
+            msg["To"] = recipient
+            msg["Subject"] = subject
+            msg.set_content(plain_text)
+            msg.add_alternative(html_body, subtype="html")
+
+            if port == 465:
+                with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as server:
+                    server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(smtp_host, port, timeout=15) as server:
+                    server.ehlo()
+                    server.starttls()
+                    server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+            return f"GMAIL_SMTP:{port}" if "gmail.com" in smtp_host.lower() else f"SMTP:{port}"
+        except Exception as exc:
+            last_err = exc
+    if last_err:
+        raise last_err
+    return None
+
+
+from services.hybrid_mailer import build_smtp_config, send_email_async
+
+conf = build_smtp_config()
+
+async def send_email_notification(email_to: List[str], subject: str, html_body: str):
+    await send_email_async(email_to, subject, html_body)
+
 
 async def notify_admins_of_signup(user_data, db: Session):
     admins = db.query(models.Users.email).filter(

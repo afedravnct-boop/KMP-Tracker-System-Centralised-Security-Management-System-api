@@ -2,10 +2,13 @@
 import os
 import io
 import re
+import smtplib
 import traceback
 import asyncio
 import json
+from email.message import EmailMessage
 import boto3
+import httpx
 import pytz
 import threading
 from typing import Optional, List, Dict, Any
@@ -61,33 +64,14 @@ s3_client = boto3.client(
 )
 BUCKET_NAME = os.getenv("AWS_BUCKET_NAME")
 
-# Configure Mail (pulling from environment variables)
-conf = ConnectionConfig(
-    MAIL_USERNAME=os.getenv("MAIL_USERNAME", ""),
-    MAIL_PASSWORD=os.getenv("MAIL_PASSWORD", ""),
-    MAIL_FROM=os.getenv("MAIL_FROM", os.getenv("MAIL_USERNAME", "no-reply@upf.go.ug")),
-    MAIL_PORT=int(os.getenv("MAIL_PORT", 465)),
-    MAIL_SERVER=os.getenv("MAIL_SERVER", "smtp.gmail.com"),
-    MAIL_STARTTLS=False,
-    MAIL_SSL_TLS=True
-)
 
-# 🟢 BULLETPROOF ASYNC AUTH EMAIL DISPATCHER
+from services.hybrid_mailer import build_smtp_config, send_email_async
+
+conf = build_smtp_config()
+
 async def send_auth_notification(email_to: List[str], subject: str, html_body: str):
-    if not email_to or not conf.MAIL_USERNAME or not conf.MAIL_PASSWORD:
-        return
-    message = MessageSchema(
-        subject=subject,
-        recipients=email_to,
-        body=html_body,
-        subtype="html"
-    )
-    fm = FastMail(conf)
-    try:
-        await fm.send_message(message)
-        print(f"✅ Secure auth email successfully dispatched via SMTP to: {', '.join(email_to)}")
-    except Exception as e:
-        print(f"❌ Failed to dispatch auth notification email via SMTP: {e}")
+    await send_email_async(email_to, subject, html_body)
+
 
 # ====================================================================
 # HELPERS & VALIDATORS

@@ -131,15 +131,10 @@ async def global_exception_handler(request: Request, exc: Exception):
         }
     )
 
-conf = ConnectionConfig(
-    MAIL_USERNAME=os.getenv("MAIL_USERNAME"),
-    MAIL_PASSWORD=os.getenv("MAIL_PASSWORD"),
-    MAIL_FROM=os.getenv("MAIL_FROM"),
-    MAIL_PORT=465,                
-    MAIL_SERVER="smtp.gmail.com",
-    MAIL_STARTTLS=False,          
-    MAIL_SSL_TLS=True            
-)
+from services.hybrid_mailer import build_smtp_config
+
+conf = build_smtp_config()
+
 
 s3_client = boto3.client(
     "s3",

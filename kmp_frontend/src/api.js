@@ -4,15 +4,16 @@ const BASE_URL = import.meta.env.VITE_API_URL || 'https://kmp-ops-data.onrender.
 let inMemoryToken = typeof window !== 'undefined' ? sessionStorage.getItem('kmp_authToken') : null;
 let inMemoryUserFNum = typeof window !== 'undefined' ? sessionStorage.getItem('kmp_currentUser_fnum') : null;
 
-// 🟢 Global Session AbortController to cancel all pending fetches on logout
+// Global Session AbortController to cancel all pending fetches on logout
 let activeSessionController = new AbortController();
 
-// 🟢 Global Telemetry Buffer Store for Live Error Interception
+// Global Telemetry Buffer Store for Live Error Interception
 window.__kmp_global_telemetry = window.__kmp_global_telemetry || { console: [], network: [] };
 
 const crashReportGuard = { lastSent: 0, count: 0, inFlight: false };
 
-function shouldSendCrashReport() {
+function shouldSendCrashReport(statusCode) {
+  if (statusCode === 429 || statusCode === 502 || statusCode === 503) return false;
   const now = Date.now();
   if (crashReportGuard.inFlight) return false;
   if (crashReportGuard.count >= 5) return false;
@@ -20,7 +21,7 @@ function shouldSendCrashReport() {
   return true;
 }
 
-// 🟢 CONCURRENT REQUEST MANAGEMENT & ATOMIC REVOCATION GUARD
+// Concurrent request management & atomic revocation guard
 let isRefreshing = false;
 let failedQueue = [];
 
@@ -63,7 +64,10 @@ export const clearAuthSession = () => {
   abortAllActiveRequests();
   inMemoryToken = null;
   inMemoryUserFNum = null;
-  sessionStorage.clear();
+  sessionStorage.removeItem('kmp_authToken');
+  sessionStorage.removeItem('kmp_currentUser_fnum');
+  sessionStorage.removeItem('kmp_currentUser');
+  sessionStorage.removeItem('kmp_currentPage');
   localStorage.removeItem('kmp_authToken');
   localStorage.removeItem('kmp_currentUser');
 };
@@ -78,6 +82,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     : `${BASE_URL}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
 
   const isLogoutReq = url.includes('/log-logout');
+  const isHeartbeatReq = url.includes('/heartbeat');
   const currentFNum = getAuthUserFNum();
   const currentToken = getAuthToken();
 
@@ -112,7 +117,6 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     headers['Authorization'] = `Bearer ${currentToken}`;
   }
 
-  // Abort all queued dashboard fetches immediately if this is a logout call
   if (isLogoutReq) {
     abortAllActiveRequests();
   }
@@ -126,7 +130,6 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
       ...(isLogoutReq ? { keepalive: true } : { signal: options.signal || activeSessionController.signal })
     });
 
-    // 🟢 Automatically capture non-2xx API failures globally into telemetry buffer (rate-limited)
     if (response && !response.ok) {
       const errorMsg = `[HTTP_${response.status}] Failed request to ${url}`;
       window.__kmp_global_telemetry.network.push(errorMsg);
@@ -134,8 +137,12 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
         window.__kmp_global_telemetry.network.shift();
       }
 
-      // Rate-limited crash telemetry: skip on /report-crash, 401, or when cooling down
-      if (!url.includes('/report-crash') && response.status !== 401 && shouldSendCrashReport()) {
+      if (
+        !url.includes('/report-crash') &&
+        !isHeartbeatReq &&
+        response.status !== 401 &&
+        shouldSendCrashReport(response.status)
+      ) {
         crashReportGuard.inFlight = true;
         crashReportGuard.lastSent = Date.now();
         crashReportGuard.count += 1;
@@ -170,14 +177,13 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     window.__kmp_global_telemetry.network.push(dropMsg);
 
     console.warn("Network congestion or temporary blip intercepted. Holding execution:", networkError);
-    if (retries > 0 && !isLogoutReq) {
+    if (retries > 0 && !isLogoutReq && !isHeartbeatReq) {
       await new Promise(resolve => setTimeout(resolve, 1500));
       return authFetch(endpoint, options, retries - 1);
     }
     return new Response(JSON.stringify({ detail: "Network connectivity interrupted" }), { status: 503 });
   }
 
-  // 🛡️ BULLETPROOF GLOBAL STREAM GUARD: Overrides clone & json to completely stop body stream errors
   if (response && typeof response.clone === 'function') {
     const originalClone = response.clone.bind(response);
     response.clone = () => {
@@ -204,8 +210,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     };
   }
 
-  // 🛡️ BULLETPROOF 401 INTERCEPTOR WITH HARD REVOCATION CHECK
-  if (response.status === 401 && !url.includes('/api/auth/login') && !url.includes('/heartbeat') && !isLogoutReq) {
+  if (response.status === 401 && !url.includes('/api/auth/login') && !isHeartbeatReq && !isLogoutReq) {
     if (isRefreshing) {
       return new Promise((resolve, reject) => {
         failedQueue.push({ resolve, reject });
@@ -217,66 +222,57 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
       });
     }
 
-    if (retries > 0) {
+    if (retries > 0 && currentToken) {
       isRefreshing = true;
       try {
-        const hbCheck = await fetch(`${BASE_URL}/api/v1/admin/users/heartbeat`, {
+        const hbCheck = await fetch(`${BASE_URL}/api/v1/users/heartbeat`, {
           method: 'POST',
           headers: { 'Authorization': `Bearer ${currentToken}` },
           credentials: 'include',
           signal: activeSessionController.signal
         });
 
-
-
         if (hbCheck.status === 401 || hbCheck.status === 403) {
           isRefreshing = false;
           processQueue(new Error("Revoked"));
-          console.warn("🔒 Hard Revocation Detected: User access has been terminated by command.");
+          console.warn("Hard Revocation Detected: User access has been terminated by command.");
           clearAuthSession();
           window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url } }));
           return response;
         }
 
         if (hbCheck.ok) {
-          isRefreshing = false;
-          processQueue(null, currentToken);
-          return fetch(url, { ...options, headers, credentials: 'include', signal: options.signal || activeSessionController.signal });
-        }
-      } catch (e) {
-        // Network failure during heartbeat
-      }
-      isRefreshing = false;
-    }
-
-        if (hbCheck.ok) {
           const hbData = await hbCheck.json().catch(() => ({}));
-          const activeToken = hbData.access_token || currentToken;
-          if (hbData.access_token) {
-            setAuthSession(hbData.access_token, currentFNum);
+          const activeToken = hbData.new_token || hbData.access_token || currentToken;
+          if (hbData.new_token || hbData.access_token) {
+            setAuthSession(activeToken, currentFNum);
           }
           isRefreshing = false;
           processQueue(null, activeToken);
           headers['Authorization'] = `Bearer ${activeToken}`;
           return fetch(url, { ...options, headers, credentials: 'include', signal: options.signal || activeSessionController.signal });
         }
+      } catch (e) {
+        // Network failure during heartbeat check
+      }
+      isRefreshing = false;
+      processQueue(new Error("Session refresh failed"));
+    }
 
-
-    console.warn("🔒 Verified Session Expiration. Routing to secure lock.");
+    console.warn("Verified Session Expiration. Routing to secure lock.");
     clearAuthSession();
     window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url } }));
     return response;
   }
 
-  // 🟢 GLOBAL LOCKDOWN INTERCEPTOR WITH GRACE PERIOD & POLICE CORRESPONDENCE
   if (response.status === 403) {
     try {
       const errData = await response.json();
       const detailStr = (errData.detail || "").toUpperCase();
-      
+
       if (detailStr.includes("LOCKDOWN")) {
-        console.error("🔒 LOCKDOWN TRIGGERED. Initiating grace period for active sessions...");
-        
+        console.error("LOCKDOWN TRIGGERED. Initiating grace period for active sessions...");
+
         const officerFNum = getAuthUserFNum() || "CLASSIFIED";
         clearAuthSession();
 
@@ -298,7 +294,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
                 <p style="font-size: 11px; color: #94a3b8; font-weight: bold;">OFFICER REF: ${officerFNum}</p>
               </div>
             </div>
-            
+
             <div style="font-size: 12px; line-height: 1.6; color: #cbd5e1; margin-bottom: 20px;">
               <p style="font-weight: bold; color: #f1f5f9; margin-bottom: 8px;">${errData.detail}</p>
               <p>Command has initiated a maintenance or regional security lockdown. <strong>You have been granted a 60-second grace period</strong> to conclude your current typing, save active records, and exit safely.</p>
@@ -340,7 +336,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
           }
         }, 1000);
 
-        return new Promise(() => {}); 
+        return new Promise(() => {});
       }
     } catch (e) {
       // Fallback if parsing fails

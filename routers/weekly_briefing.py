@@ -2,13 +2,29 @@
 import os
 import asyncio
 import re
+import smtplib
+import threading
 from datetime import datetime, timedelta
+from email.message import EmailMessage
+from typing import Optional
+
+import httpx
 import pytz
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import func, or_
 from app.database import engine
 from app import models
+
+
+def _first_env(*keys: str, default: str = "") -> str:
+    """Returns the first non-empty environment variable value among candidate keys."""
+    for key in keys:
+        val = (os.getenv(key) or "").strip()
+        if val:
+            return val
+    return default
+
 
 # 🟢 FIX: Moved Number() helper to the top so it is available globally throughout the module
 def Number(val):
@@ -17,12 +33,14 @@ def Number(val):
     except Exception:
         return 0
 
+
 def get_model_safe(*names):
     """Safely fetch a model regardless of slight naming variations."""
     for name in names:
         if hasattr(models, name):
             return getattr(models, name)
     return None
+
 
 def strip_html_tags(text_str: str) -> str:
     if not text_str:
@@ -34,17 +52,137 @@ def strip_html_tags(text_str: str) -> str:
     clean_text = re.sub(r'(?i)&#39;', "'", clean_text)
     return re.sub(r'\s+', ' ', clean_text).strip()
 
-def run_weekly_tactical_briefing_job(conf: ConnectionConfig, manual_dispatcher: dict = None, brief_type: str = "ALL"):
+
+def _build_default_mail_conf() -> Optional[ConnectionConfig]:
+    """Builds a fallback FastMail ConnectionConfig from existing .env credentials."""
+    smtp_user = _first_env("MAIL_USERNAME", "SMTP_USER", "SMTP_USERNAME", "GMAIL_USER", "GMAIL_USERNAME")
+    smtp_pass = _first_env("MAIL_PASSWORD", "SMTP_PASSWORD", "SMTP_PASS", "GMAIL_PASSWORD", "GMAIL_APP_PASSWORD")
+    smtp_host = _first_env(
+        "MAIL_SERVER",
+        "SMTP_HOST",
+        "SMTP_SERVER",
+        default="smtp.gmail.com" if (smtp_user and smtp_pass) else "",
+    )
+    if not smtp_host or not smtp_user or not smtp_pass:
+        return None
+
+    smtp_port = int(_first_env("MAIL_PORT", "SMTP_PORT", default="587"))
+    raw_from = _first_env("MAIL_FROM", "SMTP_FROM_EMAIL", "OFFICIAL_FROM_EMAIL")
+    # Prevent onboarding@resend.dev from being used as the SMTP From header
+    smtp_from = smtp_user if (not raw_from or raw_from.lower().endswith("@resend.dev")) else raw_from
+
+    use_ssl = smtp_port == 465
+    return ConnectionConfig(
+        MAIL_USERNAME=smtp_user,
+        MAIL_PASSWORD=smtp_pass,
+        MAIL_FROM=smtp_from,
+        MAIL_PORT=smtp_port,
+        MAIL_SERVER=smtp_host,
+        MAIL_STARTTLS=not use_ssl,
+        MAIL_SSL_TLS=use_ssl,
+        USE_CREDENTIALS=True,
+        VALIDATE_CERTS=True,
+    )
+
+
+async def _try_resend_html(
+    client: httpx.AsyncClient,
+    to_email: str,
+    subject: str,
+    html_body: str,
+    plain_text: str,
+    force_attempt: bool = False,
+) -> Optional[str]:
+    api_key = _first_env("RESEND_API_KEY")
+    if not api_key:
+        return None
+
+    configured_from = _first_env("RESEND_FROM_EMAIL", "OFFICIAL_FROM_EMAIL", "MAIL_FROM")
+    if not configured_from or configured_from.lower().endswith("@gmail.com"):
+        resend_from = "onboarding@resend.dev"
+    else:
+        resend_from = configured_from
+
+    resend_owner = _first_env("RESEND_OWNER_EMAIL").lower()
+    is_sandbox = resend_from.lower().endswith("@resend.dev")
+
+    if not force_attempt and is_sandbox and resend_owner and to_email.strip().lower() != resend_owner:
+        return None
+
+    resp = await client.post(
+        "https://api.resend.com/emails",
+        json={
+            "from": resend_from,
+            "to": [to_email],
+            "subject": subject,
+            "html": html_body,
+            "text": plain_text,
+        },
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
+    resp.raise_for_status()
+    return "RESEND_API"
+
+
+def _send_html_smtp_sync(to_email: str, subject: str, html_body: str, plain_text: str) -> Optional[str]:
+    smtp_user = _first_env("SMTP_USER", "SMTP_USERNAME", "MAIL_USERNAME", "GMAIL_USER", "GMAIL_USERNAME")
+    smtp_pass = _first_env("SMTP_PASSWORD", "SMTP_PASS", "MAIL_PASSWORD", "GMAIL_PASSWORD", "GMAIL_APP_PASSWORD")
+    smtp_host = _first_env(
+        "SMTP_HOST",
+        "SMTP_SERVER",
+        "MAIL_SERVER",
+        default="smtp.gmail.com" if (smtp_user and smtp_pass) else "",
+    )
+    if not smtp_host:
+        return None
+
+    smtp_port = int(_first_env("SMTP_PORT", "MAIL_PORT", default="587"))
+    raw_from = _first_env("SMTP_FROM_EMAIL", "MAIL_FROM", "OFFICIAL_FROM_EMAIL")
+    smtp_from = smtp_user if (not raw_from or raw_from.lower().endswith("@resend.dev")) else raw_from
+    if not smtp_from:
+        return None
+
+    msg = EmailMessage()
+    msg["From"] = smtp_from
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    msg.set_content(plain_text)
+    msg.add_alternative(html_body, subtype="html")
+
+    if smtp_port == 465:
+        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
+            if smtp_user and smtp_pass:
+                server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+    else:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            if smtp_user and smtp_pass:
+                server.login(smtp_user, smtp_pass)
+            server.send_message(msg)
+
+    return "GMAIL_SMTP" if "gmail.com" in smtp_host.lower() else "SMTP_DIRECT"
+
+
+def run_weekly_tactical_briefing_job(
+    conf: Optional[ConnectionConfig] = None,
+    manual_dispatcher: dict = None,
+    brief_type: str = "ALL",
+):
     eat_tz = pytz.timezone('Africa/Nairobi')
     now_eat = datetime.now(eat_tz).replace(tzinfo=None)
     one_week_ago = now_eat - timedelta(days=7)
     one_week_ago_str = one_week_ago.strftime("%Y-%m-%d")
-    
+
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     db = SessionLocal()
-    
+
     email_payloads = []
-    
+
     try:
         active_users = db.query(models.Users).filter(
             models.Users.is_approved == True,
@@ -63,13 +201,13 @@ def run_weekly_tactical_briefing_job(conf: ConnectionConfig, manual_dispatcher: 
             station = str(user.station or "").strip().upper()
             region = str(user.region or "").strip().upper()
             is_global = user.role in ['SUPER_ADMIN', 'ADMIN', 'RPC'] or region in ['KMP HEADQUARTERS', 'POLICE HEADQUARTERS']
-            
+
             total_criminal_cases = 0
             total_agric_cases = 0
             total_success_stories = 0
             agric_success_stories = 0
             total_arrests = 0
-            
+
             # Fire Incident Metrics
             fire_incidents_count = 0
             fire_casualties = 0
@@ -90,18 +228,18 @@ def run_weekly_tactical_briefing_job(conf: ConnectionConfig, manual_dispatcher: 
                 cq = db.query(CrimeModel).filter(CrimeModel.date >= one_week_ago_str)
                 if not is_global:
                     cq = cq.filter(func.upper(CrimeModel.station) == station)
-                
+
                 if brief_type == "ROBBERIES":
                     cq = cq.filter(CrimeModel.offence.ilike('%ROBBERY%'))
                 elif brief_type == "AGRIC_CRIMES":
                     cq = cq.filter(func.upper(CrimeModel.category) == 'AGRIC_CRIME')
                 elif brief_type == "SUDDEN_DEATHS":
                     cq = cq.filter(or_(CrimeModel.offence.ilike('%DEATH%'), CrimeModel.offence.ilike('%HOMICIDE%'), CrimeModel.offence.ilike('%MURDER%')))
-                
+
                 if brief_type != "ARRESTS":
                     crime_list = cq.all()
                     total_criminal_cases = len(crime_list)
-                    
+
                     # Intelligent Fire Incident Parser
                     fire_keywords = ["fire", "arson", "burnt", "flames", "inferno", "scorch"]
                     for cr in crime_list:
@@ -170,10 +308,10 @@ def run_weekly_tactical_briefing_job(conf: ConnectionConfig, manual_dispatcher: 
 
             dispatch_type_label = "AUTOMATED MONDAY DISPATCH"
             email_subject = f"Weekly Command Briefing & Situation Report: {station}"
-            
+
             if manual_dispatcher:
                 dispatch_type_label = f"MANUALLY DISPATCHED BY COMMANDER: {manual_dispatcher.get('rank', '')} {manual_dispatcher.get('name', '')} ({manual_dispatcher.get('fnum', '')})"
-            
+
             if brief_type == "ROBBERIES":
                 email_subject = f"TACTICAL ALERT: Robberies & Aggravated Offences Report - {station}"
             elif brief_type == "AGRIC_CRIMES":
@@ -229,7 +367,7 @@ def run_weekly_tactical_briefing_job(conf: ConnectionConfig, manual_dispatcher: 
                 </p>
             </div>
             """
-            
+
             email_payloads.append({
                 "email": user.email,
                 "subject": email_subject,
@@ -242,34 +380,9 @@ def run_weekly_tactical_briefing_job(conf: ConnectionConfig, manual_dispatcher: 
         db.close()
 
     async def send_all_emails():
-        # Using the globally defined ConnectionConfig
-        fm = FastMail(conf)
+        from services.hybrid_mailer import send_email_async
         for payload in email_payloads:
-            message = MessageSchema(
-                subject=payload["subject"],
-                recipients=[payload["email"]],
-                body=payload["body"],
-                subtype="html"
-            )
-            try:
-                await fm.send_message(message)
-                print(f"✅ Dispatched sitrep to {payload['email']}")
-            except Exception as mail_err:
-                print(f"❌ Failed to dispatch brief to {payload['email']}: {mail_err}")
-
-    # 🟢 ISOLATED DAEMON THREAD FOR CRON OR MANUAL DISPATCHES
-    import threading
-    
-    def briefing_thread_runner():
-        try:
-            import asyncio
-            asyncio.run(send_all_emails())
-        except Exception as run_err:
-            print(f"❌ Failed to execute briefing email batch loop: {run_err}")
-
-    # Launch the emails in the background instantly
-    threading.Thread(target=briefing_thread_runner, daemon=True).start()
-
+            await send_email_async(payload["email"], payload["subject"], payload["body"])
 
 # ==========================================================
 # 🟢 AUTONOMOUS CRON SCHEDULER IMPLEMENTATION
@@ -279,23 +392,28 @@ def automated_monday_trigger():
     try:
         print("🕒 Executing Autonomous Weekly Tactical Briefing...")
         # Since this is automated, manual_dispatcher is None, which triggers the 'AUTOMATED' tag
-        run_weekly_tactical_briefing_job(conf=conf, manual_dispatcher=None, brief_type="ALL")
+        run_weekly_tactical_briefing_job(
+            conf=_build_default_mail_conf(),
+            manual_dispatcher=None,
+            brief_type="ALL",
+        )
         print("✅ Automated Tactical Briefing dispatched to daemon thread.")
     except Exception as e:
         print(f"❌ Automated Tactical Briefing Failed: {e}")
 
+
 try:
     from apscheduler.schedulers.background import BackgroundScheduler
     from apscheduler.triggers.cron import CronTrigger
-    
+
     # Initialize only if it doesn't exist to prevent double-firing in reload cycles
     if 'scheduler' not in globals():
         scheduler = BackgroundScheduler()
         scheduler.start()
-        
+
     # Schedule the duty for every Monday at exactly 06:00 AM EAT
     scheduler.add_job(
-        automated_monday_trigger, 
+        automated_monday_trigger,
         CronTrigger(day_of_week='mon', hour=6, minute=0, timezone='Africa/Nairobi')
     )
     print("✅ Autonomous Weekly Tactical Briefing Duty initialized and active.")

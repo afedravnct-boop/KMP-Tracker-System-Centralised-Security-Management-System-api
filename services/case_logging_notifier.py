@@ -260,6 +260,89 @@ async def _send_africas_talking_sms(to_phone: str, message: str) -> str:
     return f"SENT ({resp.status_code})"
 
 
+def _send_smtp_with_attachment_sync(
+    to_email: str,
+    subject: str,
+    body_text: str,
+    pdf_bytes: bytes | None = None,
+    pdf_filename: str = "statement_receipt.pdf",
+) -> str | None:
+    smtp_user = (
+        os.getenv("SMTP_USER")
+        or os.getenv("SMTP_USERNAME")
+        or os.getenv("MAIL_USERNAME")
+        or os.getenv("GMAIL_USER")
+        or ""
+    ).strip()
+    smtp_pass = (
+        os.getenv("SMTP_PASSWORD")
+        or os.getenv("SMTP_PASS")
+        or os.getenv("MAIL_PASSWORD")
+        or os.getenv("GMAIL_APP_PASSWORD")
+        or ""
+    ).strip()
+    smtp_host = (
+        os.getenv("SMTP_HOST")
+        or os.getenv("SMTP_SERVER")
+        or os.getenv("MAIL_SERVER")
+        or ("smtp.gmail.com" if (smtp_user and smtp_pass) else "")
+    ).strip()
+    if not smtp_host:
+        return None
+
+    raw_from = (
+        os.getenv("SMTP_FROM_EMAIL")
+        or os.getenv("MAIL_FROM")
+        or os.getenv("OFFICIAL_FROM_EMAIL")
+        or ""
+    ).strip()
+    smtp_from = smtp_user if (not raw_from or raw_from.lower().endswith("@resend.dev")) else raw_from
+    if not smtp_from:
+        return None
+
+    preferred_port = int((os.getenv("SMTP_PORT") or os.getenv("MAIL_PORT") or "587").strip())
+    ports_to_try = [preferred_port, 465 if preferred_port == 587 else 587]
+
+    last_err = None
+    for port in ports_to_try:
+        try:
+            msg = EmailMessage()
+            msg["From"] = smtp_from
+            msg["To"] = to_email
+            msg["Subject"] = subject
+            msg.set_content(body_text)
+
+            if pdf_bytes:
+                msg.add_attachment(
+                    pdf_bytes,
+                    maintype="application",
+                    subtype="pdf",
+                    filename=pdf_filename,
+                )
+
+            if port == 465:
+                with smtplib.SMTP_SSL(smtp_host, port, timeout=20) as server:
+                    if smtp_user and smtp_pass:
+                        server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+            else:
+                with smtplib.SMTP(smtp_host, port, timeout=20) as server:
+                    server.ehlo()
+                    server.starttls()
+                    if smtp_user and smtp_pass:
+                        server.login(smtp_user, smtp_pass)
+                    server.send_message(msg)
+
+            label = "GMAIL_SMTP" if "gmail.com" in smtp_host.lower() else "SMTP"
+            return f"SENT ({label}:{port})"
+        except Exception as exc:
+            last_err = exc
+
+    if last_err:
+        raise last_err
+    return None
+
+
 async def _send_email_notification(
     to_email: str,
     subject: str,
@@ -267,16 +350,30 @@ async def _send_email_notification(
     pdf_bytes: bytes | None = None,
     pdf_filename: str = "statement_receipt.pdf",
 ) -> str:
-    provider = (os.getenv("EMAIL_PROVIDER") or "resend").strip().lower()
-    from_email = (os.getenv("OFFICIAL_FROM_EMAIL") or "onboarding@resend.dev").strip()
+    provider = (os.getenv("EMAIL_PROVIDER") or "hybrid").strip().lower()
+    api_key = (os.getenv("RESEND_API_KEY") or "").strip()
+    configured_from = (
+        os.getenv("RESEND_FROM_EMAIL")
+        or os.getenv("OFFICIAL_FROM_EMAIL")
+        or os.getenv("MAIL_FROM")
+        or "onboarding@resend.dev"
+    ).strip()
+    resend_from = (
+        "onboarding@resend.dev"
+        if (not configured_from or configured_from.lower().endswith("@gmail.com"))
+        else configured_from
+    )
+    resend_owner = (os.getenv("RESEND_OWNER_EMAIL") or "").strip().lower()
+    is_sandbox = resend_from.lower().endswith("@resend.dev")
 
-    if provider == "resend":
-        api_key = (os.getenv("RESEND_API_KEY") or "").strip()
-        if not api_key:
-            return "SKIPPED (missing RESEND_API_KEY)"
+    resend_err: Exception | None = None
+    can_try_resend = bool(api_key) and provider != "smtp" and not (
+        is_sandbox and resend_owner and to_email.strip().lower() != resend_owner
+    )
 
+    if can_try_resend:
         payload: dict = {
-            "from": from_email,
+            "from": resend_from,
             "to": [to_email],
             "subject": subject,
             "text": body_text,
@@ -293,37 +390,32 @@ async def _send_email_notification(
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post("https://api.resend.com/emails", json=payload, headers=headers)
-            resp.raise_for_status()
-            data = resp.json()
-        msg_id = data.get("id", "")
-        return f"SENT ({resp.status_code}{f' id={msg_id}' if msg_id else ''})"
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post("https://api.resend.com/emails", json=payload, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+            msg_id = data.get("id", "")
+            return f"SENT ({resp.status_code}{f' id={msg_id}' if msg_id else ''})"
+        except Exception as exc:
+            resend_err = exc
 
-    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
-    if not smtp_host:
-        return f"SKIPPED (unsupported EMAIL_PROVIDER '{provider}' and no SMTP_HOST)"
+    smtp_result = _send_smtp_with_attachment_sync(
+        to_email=to_email,
+        subject=subject,
+        body_text=body_text,
+        pdf_bytes=pdf_bytes,
+        pdf_filename=pdf_filename,
+    )
+    if smtp_result:
+        return smtp_result
 
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = (os.getenv("SMTP_USER") or "").strip()
-    smtp_pass = (os.getenv("SMTP_PASSWORD") or "").strip()
+    if resend_err:
+        raise resend_err
 
-    msg = EmailMessage()
-    msg["From"] = from_email
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    msg.set_content(body_text)
-
-    if pdf_bytes:
-        msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename=pdf_filename)
-
-    with smtplib.SMTP(smtp_host, smtp_port, timeout=20) as server:
-        server.starttls()
-        if smtp_user and smtp_pass:
-            server.login(smtp_user, smtp_pass)
-        server.send_message(msg)
-
-    return "SENT (SMTP)"
+    if not api_key:
+        return "SKIPPED (missing RESEND_API_KEY and no SMTP configured)"
+    return "SKIPPED (sandbox recipient not matching RESEND_OWNER_EMAIL and no SMTP configured)"
 
 
 async def send_case_logging_notification(

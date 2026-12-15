@@ -3,14 +3,21 @@ import asyncio
 import base64
 import os
 import re
-import smtplib
 import urllib.error
 import urllib.parse
 import urllib.request
-from email.message import EmailMessage
 from typing import Any, Dict, Optional
 
-import httpx
+from services.hybrid_mailer import send_email_sync as _hybrid_send_email_sync
+
+
+def _first_env(*keys: str, default: str = "") -> str:
+    """Returns the first non-empty environment variable value among candidate keys."""
+    for key in keys:
+        val = (os.getenv(key) or "").strip()
+        if val:
+            return val
+    return default
 
 
 def normalize_otp_phone(phone_str: Optional[str], default_cc: str = "256") -> Optional[str]:
@@ -67,9 +74,9 @@ def _is_valid_email(email_str: Optional[str]) -> bool:
 
 
 def _send_at_sms_sync(to_phone: str, message: str) -> Optional[str]:
-    at_user = (os.getenv("AT_USERNAME") or os.getenv("AFRICASTALKING_USERNAME") or "").strip()
-    at_key = (os.getenv("AT_API_KEY") or os.getenv("AFRICASTALKING_API_KEY") or "").strip()
-    sender_id = (os.getenv("AT_SENDER_ID") or os.getenv("AFRICASTALKING_SENDER_ID") or "").strip()
+    at_user = _first_env("AT_USERNAME", "AFRICASTALKING_USERNAME")
+    at_key = _first_env("AT_API_KEY", "AFRICASTALKING_API_KEY")
+    sender_id = _first_env("AT_SENDER_ID", "AFRICASTALKING_SENDER_ID")
 
     if not at_key or not at_user:
         return None
@@ -108,9 +115,9 @@ def _send_at_sms_sync(to_phone: str, message: str) -> Optional[str]:
 
 
 def _send_twilio_sms_sync(to_phone: str, message: str) -> Optional[str]:
-    tw_sid = (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
-    tw_token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
-    tw_from = (os.getenv("TWILIO_FROM_NUMBER") or "").strip()
+    tw_sid = _first_env("TWILIO_ACCOUNT_SID")
+    tw_token = _first_env("TWILIO_AUTH_TOKEN")
+    tw_from = _first_env("TWILIO_FROM_NUMBER")
 
     if not (tw_sid and tw_token and tw_from):
         return None
@@ -137,51 +144,7 @@ def _send_twilio_sms_sync(to_phone: str, message: str) -> Optional[str]:
 
 
 def _send_email_sync(to_email: str, subject: str, body_text: str) -> Optional[str]:
-    provider = (os.getenv("EMAIL_PROVIDER") or "resend").strip().lower()
-    from_email = (os.getenv("OFFICIAL_FROM_EMAIL") or "onboarding@resend.dev").strip()
-
-    if provider == "resend":
-        api_key = (os.getenv("RESEND_API_KEY") or "").strip()
-        if not api_key:
-            return None
-        with httpx.Client(timeout=15.0) as client:
-            resp = client.post(
-                "https://api.resend.com/emails",
-                json={
-                    "from": from_email,
-                    "to": [to_email],
-                    "subject": subject,
-                    "text": body_text,
-                },
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-            )
-            resp.raise_for_status()
-        return "RESEND_EMAIL"
-
-    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
-    if not smtp_host:
-        return None
-
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = (os.getenv("SMTP_USER") or "").strip()
-    smtp_pass = (os.getenv("SMTP_PASSWORD") or "").strip()
-
-    msg = EmailMessage()
-    msg["From"] = from_email
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    msg.set_content(body_text)
-
-    with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
-        server.starttls()
-        if smtp_user and smtp_pass:
-            server.login(smtp_user, smtp_pass)
-        server.send_message(msg)
-
-    return "SMTP_EMAIL"
+    return _hybrid_send_email_sync(to_email=to_email, subject=subject, text_body=body_text)
 
 
 def send_charge_office_desk_otp(
@@ -205,13 +168,13 @@ def send_charge_office_desk_otp(
     has_valid_email = _is_valid_email(clean_email)
 
     at_configured = bool(
-        (os.getenv("AT_USERNAME") or os.getenv("AFRICASTALKING_USERNAME") or "").strip()
-        and (os.getenv("AT_API_KEY") or os.getenv("AFRICASTALKING_API_KEY") or "").strip()
+        _first_env("AT_USERNAME", "AFRICASTALKING_USERNAME")
+        and _first_env("AT_API_KEY", "AFRICASTALKING_API_KEY")
     )
     twilio_configured = bool(
-        (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
-        and (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
-        and (os.getenv("TWILIO_FROM_NUMBER") or "").strip()
+        _first_env("TWILIO_ACCOUNT_SID")
+        and _first_env("TWILIO_AUTH_TOKEN")
+        and _first_env("TWILIO_FROM_NUMBER")
     )
     print(
         f"🔎 Desk OTP check [{clean_station} {clean_desk}]: "

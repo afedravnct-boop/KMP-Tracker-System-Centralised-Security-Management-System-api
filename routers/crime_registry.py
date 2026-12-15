@@ -319,6 +319,30 @@ def parse_crime_incident_backend(offence_str: str, narrative_str: str):
         "parsedRecoveries": ", ".join(recoveries_list) if recoveries_list else "None recorded"
     }
 
+def _sd_ref_variants(ref_val: Optional[str]) -> List[str]:
+    raw = str(ref_val or "").strip().upper()
+    if not raw:
+        return []
+    stripped = re.sub(r"^SD\s*REF\s*:\s*", "", raw).strip()
+    variants = {raw}
+    if stripped:
+        variants.add(stripped)
+        variants.add(f"SD REF: {stripped}")
+        variants.add(f"SD REF:{stripped}")
+    return list(variants)
+
+
+def _station_match_variants(station_val: Optional[str]) -> List[str]:
+    clean = str(station_val or "").strip().upper()
+    if not clean:
+        return []
+    base = re.sub(r"(\s+HEADQUARTERS|\s+HQ)$", "", clean).strip()
+    variants = {clean}
+    if base:
+        variants.update({base, f"{base} HEADQUARTERS", f"{base} HQ"})
+    return list(variants)
+
+
 def is_station_equivalent(stat_a: Optional[str], stat_b: Optional[str]) -> bool:
     a = (stat_a or "").strip().upper()
     b = (stat_b or "").strip().upper()
@@ -655,7 +679,7 @@ def get_reports(
             c_dict['caseHistory'] = history_by_report.get(r_id, [])
         else:
             c_dict['caseHistory'] = []
-            c_dict['appRecords'] = apps_by_report.get(r_id, []) if r_id is not None else []
+        c_dict['appRecords'] = apps_by_report.get(r_id, []) if r_id is not None else []
             
         c_dict['sn'] = getattr(r, 'sn', getattr(r, 'id', 1))
         c_dict['sdRef'] = getattr(r, 'sd_ref', getattr(r, 'sdRef', ''))
@@ -1117,23 +1141,24 @@ def preview_next_reference(
         "station": target_station,
     }
 
+
 @router.post("/reports")
 def create_report(
     data: dict,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db), 
+    db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
+    current_user: models.Users = Depends(get_current_user),
 ):
     CrimeModel = get_model_safe('Crime_Reports', 'CrimeReports', 'crime_reports', 'Reports', 'reports')
     SuspectModel = get_model_safe('Suspect_Lockup', 'SuspectLockup', 'suspect_lockup')
-    
+
     if not CrimeModel:
         raise HTTPException(status_code=500, detail="Crime Reports database model not configured.")
 
     try:
-        data.pop('sn', None) 
-        
+        data.pop('sn', None)
+
         user_station = (current_user.station or "").strip().upper()
         user_region = (current_user.region or "").strip().upper()
         user_role = (current_user.role or "").strip().upper()
@@ -1141,22 +1166,24 @@ def create_report(
 
         perms = current_user.permissions or {}
         if isinstance(perms, str):
-            try: perms = json.loads(perms)
-            except Exception: perms = {}
+            try:
+                perms = json.loads(perms)
+            except Exception:
+                perms = {}
 
         is_global_command = (
-            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"] or
-            "KMP COMMANDER" in user_pos or
-            "DEPUTY KMP COMMANDER" in user_pos or
-            user_region in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"] or
-            perms.get("view_global_roster") is True or
-            perms.get("global_observer") is True
+            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"]
+            or "KMP COMMANDER" in user_pos
+            or "DEPUTY KMP COMMANDER" in user_pos
+            or user_region in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"]
+            or perms.get("view_global_roster") is True
+            or perms.get("global_observer") is True
         )
 
         is_regional_commander = (
-            user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"] or
-            "RPC" in user_pos or
-            "DEPUTY COMMANDER" in user_pos
+            user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"]
+            or "RPC" in user_pos
+            or "DEPUTY COMMANDER" in user_pos
         )
 
         target_station = (data.get("station") or "").strip().upper()
@@ -1164,8 +1191,8 @@ def create_report(
 
         stations_in_region = [s.upper() for s in REGIONAL_HIERARCHY.get(user_region, [])]
         station_belongs_to_regional_commander = is_regional_commander and (
-            target_station in stations_in_region or
-            any(is_station_equivalent(target_station, s) for s in stations_in_region)
+            target_station in stations_in_region
+            or any(is_station_equivalent(target_station, s) for s in stations_in_region)
         )
 
         can_override_station = is_global_command or station_belongs_to_regional_commander
@@ -1186,9 +1213,27 @@ def create_report(
         ref_mode = str(data.pop("ref_mode", "AUTO") or "AUTO").strip().upper()
         req_ref_type = str(data.pop("ref_type", "SD Ref:") or "SD Ref:").strip()
 
-        # Charge Office desk users are locked to AUTO sequential numbering
+        # Charge Office desk users stay on AUTO except when transferring a manual SD with unlinked detainees in custody
         if _is_charge_office_desk_user(current_user):
-            ref_mode = "AUTO"
+            manual_variants = _sd_ref_variants(data.get("sd_ref"))
+            co_stn_variants = _station_match_variants(data.get("station", current_user.station))
+            has_unlinked_detainee = False
+            if (
+                ref_mode == "MANUAL"
+                and manual_variants
+                and SuspectModel
+                and hasattr(SuspectModel, "sd_ref")
+                and hasattr(SuspectModel, "report_id")
+            ):
+                chk_q = db.query(SuspectModel).filter(
+                    SuspectModel.report_id.is_(None),
+                    func.upper(func.trim(SuspectModel.sd_ref)).in_(manual_variants),
+                )
+                if co_stn_variants and hasattr(SuspectModel, "station"):
+                    chk_q = chk_q.filter(func.upper(func.trim(SuspectModel.station)).in_(co_stn_variants))
+                has_unlinked_detainee = chk_q.first() is not None
+            if not has_unlinked_detainee:
+                ref_mode = "AUTO"
 
         if ref_mode == "AUTO":
             # Infer prefix from sd_ref if ref_type wasn't explicitly passed
@@ -1212,13 +1257,18 @@ def create_report(
         if incoming_sd_ref and hasattr(CrimeModel, 'station') and hasattr(CrimeModel, 'sd_ref'):
             existing_ref = db.query(CrimeModel).filter(
                 func.lower(CrimeModel.station) == incoming_station,
-                func.lower(CrimeModel.sd_ref) == incoming_sd_ref
+                func.lower(CrimeModel.sd_ref) == incoming_sd_ref,
             ).first()
             if existing_ref:
-                raise HTTPException(status_code=400, detail=f"Duplicate Rejection: Reference '{data.get('sd_ref')}' already exists for this station.")
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Duplicate Rejection: Reference '{data.get('sd_ref')}' already exists for this station.",
+                )
 
         client_phone_raw = data.get("client_phone") or data.get("complainant_phone")
-        normalized_client_phone = normalize_international_phone(client_phone_raw) or (str(client_phone_raw).strip() if client_phone_raw else None)
+        normalized_client_phone = normalize_international_phone(client_phone_raw) or (
+            str(client_phone_raw).strip() if client_phone_raw else None
+        )
         client_email_clean = (data.get("client_email") or data.get("complainant_email") or "").strip() or None
         client_name_clean = (data.get("complainant_name") or data.get("client_name") or "").strip().upper() or None
         send_receipt = bool(data.get("send_client_receipt", True))
@@ -1253,52 +1303,115 @@ def create_report(
         new_record = CrimeModel(**safe_data)
         if hasattr(new_record, 'last_updated_by'):
             new_record.last_updated_by = get_officer_signature(current_user)
-        
+
         db.add(new_record)
-        db.flush() 
-        
+        db.flush()
+
         if hasattr(new_record, 'sn') and hasattr(new_record, 'id'):
-            new_record.sn = new_record.id 
-        
-        # Save Suspects (+ linked Prisoner Property APP if logged)
+            new_record.sn = new_record.id
+
+        # Save Suspects (+ auto-link detained suspects & APP records by station + sd_ref)
         AppModel = get_model_safe('PrisonerPropertyAPP', 'Prisoner_Property_APP')
         active_sig = _resolve_active_officer_sig(current_user)
+        linked_suspect_count = 0
+
+        clean_report_ref = str(getattr(new_record, 'sd_ref', '') or '').strip().upper()
+        clean_report_stn = str(getattr(new_record, 'station', '') or '').strip().upper()
+        ref_variants = _sd_ref_variants(clean_report_ref)
+        stn_variants = _station_match_variants(clean_report_stn)
+
+        linked_by_name = {}
+
+        if (
+            SuspectModel
+            and hasattr(new_record, 'id')
+            and ref_variants
+            and hasattr(SuspectModel, 'sd_ref')
+            and hasattr(SuspectModel, 'report_id')
+        ):
+            unlinked_q = db.query(SuspectModel).filter(
+                SuspectModel.report_id.is_(None),
+                func.upper(func.trim(SuspectModel.sd_ref)).in_(ref_variants),
+            )
+            if stn_variants and hasattr(SuspectModel, 'station'):
+                unlinked_q = unlinked_q.filter(
+                    func.upper(func.trim(SuspectModel.station)).in_(stn_variants)
+                )
+            for detained_s in unlinked_q.all():
+                detained_s.report_id = new_record.id
+                if hasattr(detained_s, 'sd_ref'):
+                    detained_s.sd_ref = clean_report_ref
+                linked_suspect_count += 1
+                detained_name = str(getattr(detained_s, 'name', '') or '').strip().upper()
+                if detained_name:
+                    linked_by_name[detained_name] = detained_s
+
+        if AppModel and hasattr(new_record, 'id') and ref_variants:
+            unlinked_apps_q = db.query(AppModel).filter(
+                AppModel.report_id.is_(None),
+                func.upper(func.trim(AppModel.sd_ref)).in_(ref_variants),
+            )
+            if stn_variants and hasattr(AppModel, 'station'):
+                unlinked_apps_q = unlinked_apps_q.filter(
+                    func.upper(func.trim(AppModel.station)).in_(stn_variants)
+                )
+            for app_rec in unlinked_apps_q.all():
+                app_rec.report_id = new_record.id
+                app_rec.sd_ref = clean_report_ref
+
+        newly_created_suspects = 0
         if SuspectModel and hasattr(new_record, 'id'):
+            valid_s_cols = [c.key for c in SuspectModel.__table__.columns]
             for s in suspects_data:
-                valid_s_cols = [c.key for c in SuspectModel.__table__.columns]
-                
                 raw_age = s.get('age')
                 parsed_age = None
                 if raw_age is not None and str(raw_age).strip() != "":
                     digits_only = re.sub(r'\D', '', str(raw_age))
                     parsed_age = int(digits_only) if digits_only else None
 
+                s_name_key = str(s.get('name') or '').strip().upper()
                 s_payload = {
-                    "report_id": new_record.id, 
-                    "name": s.get('name'), 
-                    "sex": s.get('sex'), 
+                    "report_id": new_record.id,
+                    "sd_ref": clean_report_ref,
+                    "station": clean_report_stn,
+                    "name": s.get('name'),
+                    "sex": s.get('sex'),
                     "age": parsed_age,
                     "tribe": s.get('tribe'),
                     "nationality": s.get('nationality'),
-                    "residence": s.get('residence'), 
+                    "residence": s.get('residence'),
                     "contact": s.get('contact'),
                     "mental_health_status": s.get('mental_health_status'),
-                    "photo_url": s.get('photo_url') 
+                    "photo_url": s.get('photo_url'),
                 }
                 safe_s_payload = {k: v for k, v in s_payload.items() if k in valid_s_cols}
-                suspect_obj = SuspectModel(**safe_s_payload)
-                db.add(suspect_obj)
-                db.flush()
+
+                if s_name_key and s_name_key in linked_by_name:
+                    # Merge form fields into the already-linked lockup detainee instead of duplicating
+                    suspect_obj = linked_by_name[s_name_key]
+                    for k, v in safe_s_payload.items():
+                        if v is not None and str(v).strip() != "":
+                            setattr(suspect_obj, k, v)
+                    db.flush()
+                else:
+                    suspect_obj = SuspectModel(**safe_s_payload)
+                    db.add(suspect_obj)
+                    db.flush()
+                    newly_created_suspects += 1
+
                 _save_suspect_app_if_present(
                     db,
-                    get_model_safe('PrisonerPropertyAPP', 'Prisoner_Property_APP'),
-                    existing_report,
+                    AppModel,
+                    new_record,
                     suspect_obj,
                     s,
-                    _resolve_active_officer_sig(current_user),
+                    active_sig,
                 )
 
-            
+        if linked_suspect_count > 0 and hasattr(new_record, 'suspects'):
+            total_now = linked_suspect_count + newly_created_suspects
+            new_record.suspects = max(int(new_record.suspects or 0), total_now)
+
         ExhibitModel = get_model_safe('Impounded_Exhibits', 'Exhibits', 'impounded_exhibits')
         if ExhibitModel and hasattr(new_record, 'id'):
             for ex in exhibits_data:
@@ -1317,7 +1430,7 @@ def create_report(
                     "region": new_record.region,
                     "station": new_record.station,
                     "date_impounded": new_record.date,
-                    "entered_by": new_record.last_updated_by
+                    "entered_by": new_record.last_updated_by,
                 }
                 safe_ex_payload = {k: v for k, v in ex_payload.items() if k in valid_ex_cols}
                 db.add(ExhibitModel(**safe_ex_payload))
@@ -1351,7 +1464,11 @@ def create_report(
             action_type="REGISTER",
             module="CRIME_REGISTRY",
             target_id=str(assigned_id),
-            changes_summary=f"New crime report registered with {len(suspects_data)} suspects and {len(exhibits_data)} exhibits. SD Ref: [{data.get('sd_ref', 'N/A')}]."
+            changes_summary=(
+                f"New crime report registered with {newly_created_suspects + linked_suspect_count} suspects "
+                f"({linked_suspect_count} auto-linked from lockup) and {len(exhibits_data)} exhibits. "
+                f"SD Ref: [{data.get('sd_ref', 'N/A')}]."
+            ),
         )
 
         return {
@@ -1359,6 +1476,7 @@ def create_report(
             "id": assigned_id,
             "sn": assigned_id,
             "sd_ref": getattr(new_record, "sd_ref", data.get("sd_ref")),
+            "auto_linked_suspects": linked_suspect_count,
         }
     except HTTPException as he:
         db.rollback()
@@ -1369,7 +1487,7 @@ def create_report(
         logs_db.rollback()
         raise HTTPException(
             status_code=400,
-            detail=f"Duplicate Rejection: Reference '{data.get('sd_ref')}' already exists for this station."
+            detail=f"Duplicate Rejection: Reference '{data.get('sd_ref')}' already exists for this station.",
         )
     except Exception as e:
         db.rollback()
@@ -1377,6 +1495,7 @@ def create_report(
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 def _run_case_status_notification_bg(
     report_id: int,
@@ -1413,8 +1532,9 @@ def _run_case_status_notification_bg(
 
     asyncio.run(_runner())
 
+
 # ====================================================================
-# 4. UPDATE CRIME REPORT 
+# 4. UPDATE CRIME REPORT
 # ====================================================================
 @router.put("/reports/{sn}")
 def update_report(
@@ -1423,7 +1543,7 @@ def update_report(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
+    current_user: models.Users = Depends(get_current_user),
 ):
     CrimeModel = get_model_safe('Crime_Reports', 'CrimeReports', 'crime_reports', 'Reports', 'reports')
     SuspectModel = get_model_safe('Suspect_Lockup', 'SuspectLockup', 'suspect_lockup')
@@ -1447,7 +1567,10 @@ def update_report(
             str(getattr(existing_report, 'station', '') or '').upper(),
             str(getattr(existing_report, 'region', '') or '').upper(),
         ):
-            raise HTTPException(status_code=403, detail="Jurisdiction Denied: You lack clearance to modify records at this station.")
+            raise HTTPException(
+                status_code=403,
+                detail="Jurisdiction Denied: You lack clearance to modify records at this station.",
+            )
 
         previous_status = str(getattr(existing_report, 'status', '') or '').strip().upper()
         incoming_status = str(data.get("status") or previous_status).strip().upper()
@@ -1461,7 +1584,7 @@ def update_report(
                 detail="Date of Court Hearing is required when marking a file as FILE SANCTIONED.",
             )
 
-        suspects_data = data.pop('suspectDetails', [])
+        suspects_data = data.pop('suspectDetails', None)
         data.pop('sn', None)
         data.pop('id', None)
 
@@ -1471,29 +1594,31 @@ def update_report(
 
         perms = current_user.permissions or {}
         if isinstance(perms, str):
-            try: perms = json.loads(perms)
-            except Exception: perms = {}
+            try:
+                perms = json.loads(perms)
+            except Exception:
+                perms = {}
 
         is_global_command = (
-            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"] or
-            "KMP COMMANDER" in user_pos or
-            "DEPUTY KMP COMMANDER" in user_pos or
-            user_region in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"] or
-            perms.get("view_global_roster") is True or
-            perms.get("global_observer") is True
+            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"]
+            or "KMP COMMANDER" in user_pos
+            or "DEPUTY KMP COMMANDER" in user_pos
+            or user_region in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"]
+            or perms.get("view_global_roster") is True
+            or perms.get("global_observer") is True
         )
 
         is_regional_commander = (
-            user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"] or
-            "RPC" in user_pos or
-            "DEPUTY COMMANDER" in user_pos
+            user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"]
+            or "RPC" in user_pos
+            or "DEPUTY COMMANDER" in user_pos
         )
 
         target_station = (data.get("station") or "").strip().upper()
         stations_in_region = [s.upper() for s in REGIONAL_HIERARCHY.get(user_region, [])]
         station_belongs_to_regional_commander = is_regional_commander and (
-            target_station in stations_in_region or
-            any(is_station_equivalent(target_station, s) for s in stations_in_region)
+            target_station in stations_in_region
+            or any(is_station_equivalent(target_station, s) for s in stations_in_region)
         )
 
         can_override_station = is_global_command or station_belongs_to_regional_commander
@@ -1536,7 +1661,13 @@ def update_report(
         if hasattr(existing_report, 'last_updated_by'):
             existing_report.last_updated_by = officer_sig
 
-        if SuspectModel and hasattr(existing_report, 'id'):
+        AppModel = get_model_safe('PrisonerPropertyAPP', 'Prisoner_Property_APP')
+        active_sig = _resolve_active_officer_sig(current_user)
+        clean_report_ref = str(getattr(existing_report, 'sd_ref', '') or '').strip().upper()
+        clean_report_stn = str(getattr(existing_report, 'station', '') or '').strip().upper()
+
+        if SuspectModel and hasattr(existing_report, 'id') and suspects_data is not None:
+
             report_pk = existing_report.id
             db.query(SuspectModel).filter(SuspectModel.report_id == report_pk).delete()
 
@@ -1551,6 +1682,8 @@ def update_report(
 
                 s_payload = {
                     "report_id": report_pk,
+                    "sd_ref": clean_report_ref,
+                    "station": clean_report_stn,
                     "name": s.get('name'),
                     "sex": s.get('sex'),
                     "age": parsed_age,
@@ -1559,10 +1692,20 @@ def update_report(
                     "residence": s.get('residence'),
                     "contact": s.get('contact'),
                     "mental_health_status": s.get('mental_health_status'),
-                    "photo_url": s.get('photo_url')
+                    "photo_url": s.get('photo_url'),
                 }
                 safe_s_payload = {k: v for k, v in s_payload.items() if k in valid_s_cols}
-                db.add(SuspectModel(**safe_s_payload))
+                suspect_obj = SuspectModel(**safe_s_payload)
+                db.add(suspect_obj)
+                db.flush()
+                _save_suspect_app_if_present(
+                    db,
+                    AppModel,
+                    existing_report,
+                    suspect_obj,
+                    s,
+                    active_sig,
+                )
 
         db.commit()
         db.refresh(existing_report)
@@ -1582,7 +1725,7 @@ def update_report(
             action_type="UPDATE",
             module="CRIME_REGISTRY",
             target_id=str(sn),
-            changes_summary=f"Crime report record modified. SD Ref: [{getattr(existing_report, 'sd_ref', 'N/A')}], Status: [{incoming_status}], Category: [{getattr(existing_report, 'category', 'GENERAL')}]."
+            changes_summary=f"Crime report record modified. SD Ref: [{getattr(existing_report, 'sd_ref', 'N/A')}], Status: [{incoming_status}], Category: [{getattr(existing_report, 'category', 'GENERAL')}].",
         )
 
         return {"status": "success"}

@@ -1021,7 +1021,6 @@ def validate_active_charge_office_session(
     db.commit()
     return _serialize_desk_session(row)
 
-
 def close_charge_office_session(user: Any, co_jti: Optional[str], reason: str = "LOGOUT") -> None:
     db_gen = database.get_db()
     db = next(db_gen)
@@ -1040,7 +1039,10 @@ def close_charge_office_session(user: Any, co_jti: Optional[str], reason: str = 
         db.commit()
     finally:
         db.close()
-
+        try:
+            db_gen.close()
+        except Exception:
+            pass
 
 def get_charge_office_context_payload(
     db: Session, user: Any, current_sess: Optional[Dict[str, Any]]

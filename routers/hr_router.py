@@ -1,7 +1,7 @@
 # routers/hr_router.py
 import io
 import json
-import base64
+import re
 from datetime import datetime
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -583,6 +583,13 @@ def export_hr_establishments_zip(
         user_reg = str(current_user.region).strip().upper() if current_user.region else ""
         user_stn = str(current_user.station).strip().upper() if current_user.station else ""
 
+        user_fnum_chk = str(getattr(current_user, "fnum", "") or "").strip().upper()
+        if user_role in ["CHARGE_OFFICE", "STATION_CHARGE_OFFICE", "CO_DESK"] or "CHARGE OFFICE" in user_pos or user_fnum_chk.startswith("CO-"):
+            raise HTTPException(
+                status_code=403,
+                detail="Clearance Denied: Charge Office terminals are restricted from accessing HR & Establishments ledgers."
+            )
+
         perms = current_user.permissions or {}
         if isinstance(perms, str):
             try:
@@ -988,7 +995,7 @@ def export_hr_establishments_zip(
 
         officer_fnum = (current_user.fnum or "UNKNOWN").strip().upper()
         zip_stream = io.BytesIO()
-        zip_password = str(current_user.fnum).strip().encode('utf-8')
+        zip_password = officer_fnum.encode('utf-8')
 
         with pyzipper.AESZipFile(zip_stream, 'w', compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
             zf.setpassword(zip_password)
@@ -1003,7 +1010,7 @@ def export_hr_establishments_zip(
         record_neon_activity(
             logs_db=logs_db,
             fnum=current_user.fnum,
-            action_type="UPDATE",
+                             action_type="EXPORT",
             module="HR_ESTABLISHMENTS_EXPORT",
             target_id="MASTER_HR_LEDGER",
             changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} securely downloaded password-encrypted Master HR & Establishments Ledger packages."

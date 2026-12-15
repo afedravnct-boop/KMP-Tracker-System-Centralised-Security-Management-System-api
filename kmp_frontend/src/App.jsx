@@ -1945,21 +1945,21 @@ const App = () => {
     return perms.global_observer === true && perms.global_open !== true && role !== 'SUPER_ADMIN';
   }, [currentUser]);
 
-  // 🟢 HARD ROUTE GUARD FOR CHARGE OFFICE DESK ACCOUNTS
+  // 🟢 ROUTE GUARD FOR CHARGE OFFICE DESK ACCOUNTS
   useEffect(() => {
     if (!currentUser || !isChargeOfficeAccount(currentUser)) return;
     const allowedMap = {
       charge_office_handover: canAccessChargeOfficeHandover(currentUser),
-      Admin_Communication: checkClearance(currentUser, 'acc_comms', false),
-      reports: checkClearance(currentUser, 'acc_crime', false),
-      'lockup-matrix': checkClearance(currentUser, 'acc_lockup', false),
+      Admin_Communication: checkClearance(currentUser, 'acc_comms', true),
+      reports: checkClearance(currentUser, 'acc_crime', true),
+      'lockup-matrix': checkClearance(currentUser, 'acc_lockup', true),
       statistics: checkClearance(currentUser, 'acc_ops', true),
-      exhibits: checkClearance(currentUser, 'acc_exhibits', false),
+      exhibits: checkClearance(currentUser, 'acc_exhibits', true),
     };
     if (!allowedMap[currentPage]) {
       setCurrentPage('charge_office_handover');
     }
-  }, [currentUser, currentPage]);
+  }, [currentUser, currentPage, setCurrentPage]);
 
 
   // 🟢 UNIVERSAL READ-ONLY GLOBAL OBSERVER LOCK (DOM + Event Level)
@@ -2667,14 +2667,18 @@ if (forceReload) {
           />
         ); 
 
-      case 'lockup-matrix': 
+      case 'lockup-matrix':
         return checkClearance(currentUser, 'acc_lockup', true) ? (
           <ErrorBoundary>
             <div className="p-4 md:p-6 max-w-[1600px] mx-auto">
-              <LockupMatrixLedger 
+              <LockupMatrixLedger
                 lockupEntries={reports}
                 allTimeLockupTotal={grandTotals.displayTotal}
-                onClose={() => handlePageChange('home')}
+                onClose={() =>
+                  handlePageChange(
+                    isChargeOfficeAccount(currentUser) ? 'charge_office_handover' : 'home'
+                  )
+                }
                 selectedRegion={currentUser?.region || 'ALL REGIONS'}
                 selectedStation={currentUser?.station || 'ALL STATIONS'}
                 currentUser={currentUser}
@@ -2685,6 +2689,7 @@ if (forceReload) {
         ) : (
           <HomeDashboard currentUser={currentUser} setCurrentPage={handlePageChange} />
         );
+
 
       case 'ai_console':
         return checkClearance(currentUser, 'acc_ai', false) ? (

@@ -1,5 +1,6 @@
 # routers/admin_communications.py
 import os
+import re
 import asyncio
 import json
 import traceback
@@ -9,9 +10,9 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Union
 from urllib.parse import unquote
 
+import httpx
 import pytz
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, status, Query
-from fastapi_mail import ConnectionConfig, FastMail, MessageSchema
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, and_, text
 from pydantic import BaseModel
@@ -52,15 +53,9 @@ DIVISION_SUB_STATIONS = {
     "NSANGI": ["NSANGI", "KYENGERA"]
 }
 
-conf = ConnectionConfig(
-    MAIL_USERNAME=os.getenv("MAIL_USERNAME"),
-    MAIL_PASSWORD=os.getenv("MAIL_PASSWORD"),
-    MAIL_FROM=os.getenv("MAIL_FROM"),
-    MAIL_PORT=465,                
-    MAIL_SERVER="smtp.gmail.com",
-    MAIL_STARTTLS=False,          
-    MAIL_SSL_TLS=True              
-)
+from services.hybrid_mailer import build_smtp_config, send_email_async, send_email_background
+
+conf = build_smtp_config()
 
 def get_comm_model():
     model = getattr(models, 'Admin_Communication', getattr(models, 'AdminCommunication', None))
@@ -409,30 +404,11 @@ def is_regional_admin_or_above(user):
     return role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY COMMANDER"] or "COMMANDER" in pos or "RPC" in pos
 
 async def send_command_briefing(email_to: List[str], subject: str, html_body: str):
-    if not email_to or not conf.MAIL_USERNAME or not conf.MAIL_PASSWORD:
-        return
-    message = MessageSchema(
-        subject=subject,
-        recipients=email_to,
-        body=html_body,
-        subtype="html"
-    )
-    fm = FastMail(conf)
-    try:
-        await fm.send_message(message)
-        print(f"✅ Secure email successfully dispatched via SMTP to: {', '.join(email_to)}")
-    except Exception as e:
-        print(f"❌ Failed to dispatch command email via SMTP: {e}")
+    await send_email_async(email_to, subject, html_body)
 
 def fire_and_forget_email(email_to: List[str], subject: str, html_body: str):
-    """Safely executes an async email task in a totally isolated background thread."""
-    def runner():
-        try:
-            import asyncio
-            asyncio.run(send_command_briefing(email_to, subject, html_body))
-        except Exception as e:
-            print(f"❌ Background Email Thread Failed: {e}")
-    threading.Thread(target=runner, daemon=True).start()
+    send_email_background(email_to, subject, html_body)
+
 
 
 class GlitchTelemetryPayload(BaseModel):
