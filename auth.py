@@ -1443,7 +1443,6 @@ def log_frontend_session_activity(
 def log_user_logout(
     request: Request,
     token: Optional[str] = Depends(oauth2_scheme),
-    db: Session = Depends(database.get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
@@ -1468,6 +1467,7 @@ def log_user_logout(
         details=f"Officer {current_user.fnum}{desk_sig} {current_user.rank or ''} {current_user.name or ''} securely logged out.".strip()
     )
     return {"status": "success", "message": "Logout recorded."}
+
 
 
 @router.post("/log-timeout")

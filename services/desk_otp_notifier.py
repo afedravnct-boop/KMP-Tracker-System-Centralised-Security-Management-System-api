@@ -4,6 +4,7 @@ import base64
 import os
 import re
 import smtplib
+import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
@@ -96,8 +97,13 @@ def _send_at_sms_sync(to_phone: str, message: str) -> Optional[str]:
             "Content-Type": "application/x-www-form-urlencoded",
         },
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            print(f"📲 Africa's Talking SMS response ({to_phone}): {body}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        raise RuntimeError(f"HTTP {exc.code} from Africa's Talking: {err_body}") from exc
     return "AFRICASTALKING_SMS"
 
 
@@ -120,8 +126,13 @@ def _send_twilio_sms_sync(to_phone: str, message: str) -> Optional[str]:
             "Content-Type": "application/x-www-form-urlencoded",
         },
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            print(f"📲 Twilio SMS response ({to_phone}): {body}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        raise RuntimeError(f"HTTP {exc.code} from Twilio: {err_body}") from exc
     return "TWILIO_SMS"
 
 
@@ -192,6 +203,22 @@ def send_charge_office_desk_otp(
     e164_phone = normalize_otp_phone(phone)
     clean_email = (email or "").strip()
     has_valid_email = _is_valid_email(clean_email)
+
+    at_configured = bool(
+        (os.getenv("AT_USERNAME") or os.getenv("AFRICASTALKING_USERNAME") or "").strip()
+        and (os.getenv("AT_API_KEY") or os.getenv("AFRICASTALKING_API_KEY") or "").strip()
+    )
+    twilio_configured = bool(
+        (os.getenv("TWILIO_ACCOUNT_SID") or "").strip()
+        and (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
+        and (os.getenv("TWILIO_FROM_NUMBER") or "").strip()
+    )
+    print(
+        f"🔎 Desk OTP check [{clean_station} {clean_desk}]: "
+        f"phone_raw={phone!r} -> e164={e164_phone!r}, "
+        f"email_valid={has_valid_email}, "
+        f"at_configured={at_configured}, twilio_configured={twilio_configured}"
+    )
 
     sms_text = (
         f"UPF {clean_station} {clean_desk}: {clean_officer}, your desk verification "

@@ -2,6 +2,8 @@
    MANDATORY TAILWIND DIRECTIVES (DO NOT REMOVE)
    ========================================================= */
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
 
 
 input[type="text"], textarea {

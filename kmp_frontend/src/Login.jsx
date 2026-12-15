@@ -1039,9 +1039,10 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                     <p className="text-xs text-gray-400 flex items-center justify-center">
                       <Lock className="w-3 h-3 mr-1"/> Protected by System Security Protocols
                     </p>
-                    <p className="text-[10px] text-slate-500 font-mono tracking-wider uppercase">
-                      © 2026 Kampala Metropolitan Police (CSDMS) - Uganda Police Force
-                    </p>
+<p className="text-[10px] text-slate-500 font-mono tracking-wider uppercase">
+  © {new Date().getFullYear()} Kampala Metropolitan Police (CSDMS) - Uganda Police Force
+</p>
+
                   </div>
                 </form>
               )}

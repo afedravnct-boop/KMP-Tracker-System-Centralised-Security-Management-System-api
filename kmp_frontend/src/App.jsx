@@ -2124,21 +2124,20 @@ const App = () => {
   }, []);
 
   useEffect(() => {
-    const applyThemeBasedOnTime = () => {
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
-      const hour = new Date().getHours();
-      const isNightShift = hour >= 19 || hour < 7;
-      if (isNightShift) {
-        document.documentElement.classList.add('dark');
-      } else {
-        document.documentElement.classList.remove('dark');
-      }
+    const applySystemTheme = (isDark) => {
+      document.documentElement.classList.toggle('dark', isDark);
     };
-    
-    applyThemeBasedOnTime();
-    const themeInterval = setInterval(applyThemeBasedOnTime, 60000);
-    return () => clearInterval(themeInterval);
+
+    applySystemTheme(mediaQuery.matches);
+
+    const handleChange = (e) => applySystemTheme(e.matches);
+    mediaQuery.addEventListener('change', handleChange);
+
+    return () => mediaQuery.removeEventListener('change', handleChange);
   }, []);
+
 
   useEffect(() => {
     const handleOnlineStatus = async () => {
