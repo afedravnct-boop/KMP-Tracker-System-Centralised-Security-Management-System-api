@@ -834,6 +834,28 @@ def create_charge_office_handover(
     else:
         created_account = normalize_co_fnum(current_user.fnum or payload.created_by_account or "CHARGE_OFFICE")
 
+    desk_officer = (current_sess or {}).get("desk_officer") or {}
+    entry_desk_label = str((current_sess or {}).get("desk_label") or "").strip().upper() or None
+    entry_officer_fnum = str(desk_officer.get("fnum") or current_user.fnum or "").strip().upper()
+    entry_officer_rank = str(desk_officer.get("rank") or getattr(current_user, "rank", "") or "").strip().upper()
+    entry_officer_name = str(desk_officer.get("name") or getattr(current_user, "name", "") or "").strip().upper()
+
+    new_entry = HandoverModel(
+        sd_ref=clean_sd_ref,
+        station=final_station,
+        region=final_region,
+        division=final_division,
+        date_recorded=clean_date,
+        time_recorded=str(payload.time_recorded or "").strip(),
+        shift_label=entry_type,
+        handover_narrative=clean_narrative,
+        created_by_account=created_account,
+        desk_label=entry_desk_label,
+        officer_fnum=entry_officer_fnum,
+        officer_rank=entry_officer_rank,
+        officer_name=entry_officer_name,
+    )
+
     new_entry = HandoverModel(
         sd_ref=clean_sd_ref,
         station=final_station,

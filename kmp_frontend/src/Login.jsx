@@ -76,14 +76,14 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
 
   // Charge Office Shift & Independent Desk State (active when username starts with CO-, CO_, or CO )
   const isChargeOfficeInput = /^CO[\s_-]/i.test(fnum.trim());
-  const [deskNumber, setDeskNumber] = useState('1');
-  const [deskOfficerFnum, setDeskOfficerFnum] = useState('');
-  const [deskOfficerName, setDeskOfficerName] = useState('');
-  const [deskOfficerPhone, setDeskOfficerPhone] = useState('');
   const [dutyOfficerFnum, setDutyOfficerFnum] = useState('');
   const [dutyOfficerName, setDutyOfficerName] = useState('');
   const [dutyOfficerPhone, setDutyOfficerPhone] = useState('');
   const [dutyCadence, setDutyCadence] = useState('DAILY DAY');
+  const [deskNumber, setDeskNumber] = useState('1');
+  const [deskOfficerFnum, setDeskOfficerFnum] = useState('');
+  const [deskOfficerName, setDeskOfficerName] = useState('');
+  const [deskOfficerPhone, setDeskOfficerPhone] = useState('');
   const [sdConstableFnum, setSdConstableFnum] = useState('');
   const [sdConstableName, setSdConstableName] = useState('');
   const [sdConstablePhone, setSdConstablePhone] = useState('');
@@ -819,7 +819,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                   {mode === 'login' && isChargeOfficeInput && (
                     <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-3 text-xs">
                       <div className="font-extrabold text-amber-900 uppercase tracking-wider text-[11px]">
-                        Charge Office Terminal & Shift Personnel (Phone Required for Desk Verification)
+                        Charge Office Terminal & Shift Personnel (Orderly Sergeant Phone Required for Desk Verification)
                       </div>
 
                       {/* Top Filters: Desk Terminal + Shift Cadence Side-by-Side */}
@@ -860,40 +860,10 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                         </div>
                       </div>
 
-                      {/* 1. Active Desk Officer (Digital Signature) */}
-                      <div className="bg-white/80 p-2.5 rounded border border-amber-300 space-y-1.5">
-                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
-                          1. Active Desk Officer (Digital Signature) *
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                          <input
-                            type="text"
-                            value={deskOfficerFnum}
-                            onChange={(e) => setDeskOfficerFnum(e.target.value.toUpperCase())}
-                            placeholder="Desk Officer F/No"
-                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
-                          />
-                          <input
-                            type="text"
-                            value={deskOfficerName}
-                            onChange={(e) => setDeskOfficerName(e.target.value.toUpperCase())}
-                            placeholder="Desk Officer Name"
-                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
-                          />
-                          <input
-                            type="tel"
-                            value={deskOfficerPhone}
-                            onChange={(e) => setDeskOfficerPhone(e.target.value)}
-                            placeholder="Personal Phone (07...)"
-                            className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
-                          />
-                        </div>
-                      </div>
-
-                      {/* 2. Duty Officer */}
+                      {/* 1. Duty Officer (Supervisor) */}
                       <div className="space-y-1.5">
                         <div className="text-[10px] font-extrabold text-amber-900 uppercase">
-                          2. Duty Officer
+                          1. Duty Officer (Supervisor)
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           <input
@@ -915,6 +885,36 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                             value={dutyOfficerPhone}
                             onChange={(e) => setDutyOfficerPhone(e.target.value)}
                             placeholder="Duty Officer Phone"
+                            className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
+                          />
+                        </div>
+                      </div>
+
+                      {/* 2. Orderly Sergeant (NCO / Digital Signature) */}
+                      <div className="bg-white/80 p-2.5 rounded border border-amber-300 space-y-1.5">
+                        <div className="text-[10px] font-extrabold text-amber-900 uppercase">
+                          2. Orderly Sergeant (NCO / Digital Signature) *
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={deskOfficerFnum}
+                            onChange={(e) => setDeskOfficerFnum(e.target.value.toUpperCase())}
+                            placeholder="Orderly Sgt F/No"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="text"
+                            value={deskOfficerName}
+                            onChange={(e) => setDeskOfficerName(e.target.value.toUpperCase())}
+                            placeholder="Orderly Sgt Name"
+                            className="p-2 border border-amber-300 rounded bg-white uppercase text-xs font-semibold"
+                          />
+                          <input
+                            type="tel"
+                            value={deskOfficerPhone}
+                            onChange={(e) => setDeskOfficerPhone(e.target.value)}
+                            placeholder="Personal Phone (07...)"
                             className="p-2 border border-amber-300 rounded bg-white text-xs font-semibold"
                           />
                         </div>

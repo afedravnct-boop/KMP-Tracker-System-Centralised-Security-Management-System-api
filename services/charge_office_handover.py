@@ -1089,12 +1089,30 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         )
         db.add(db_session)
 
+        sd2 = sd_constables_list[1] if len(sd_constables_list) > 1 else {}
         last_desks_map[str(desk_number)] = desk_officer
+        shift_state.oc_fnum = oc_info.get("fnum", "")
+        shift_state.oc_rank = oc_info.get("rank", "")
+        shift_state.oc_name = oc_info.get("name", "")
+        shift_state.duty_officer_fnum = duty_officer.get("fnum", "")
+        shift_state.duty_officer_rank = duty_officer.get("rank", "")
+        shift_state.duty_officer_name = duty_officer.get("name", "")
+        shift_state.duty_cadence = duty_officer.get("cadence", "")
+        shift_state.orderly_sgt_fnum = desk_officer.get("fnum", "")
+        shift_state.orderly_sgt_rank = desk_officer.get("rank", "")
+        shift_state.orderly_sgt_name = desk_officer.get("name", "")
+        shift_state.sd_constable_1_fnum = sd_constable.get("fnum", "")
+        shift_state.sd_constable_1_rank = sd_constable.get("rank", "")
+        shift_state.sd_constable_1_name = sd_constable.get("name", "")
+        shift_state.sd_constable_2_fnum = sd2.get("fnum", "")
+        shift_state.sd_constable_2_rank = sd2.get("rank", "")
+        shift_state.sd_constable_2_name = sd2.get("name", "")
         shift_state.duty_officer_json = json.dumps(duty_officer)
         shift_state.sd_constable_json = json.dumps(sd_constable)
         shift_state.additional_personnel_json = json.dumps(additional_personnel)
         shift_state.desk_officers_json = json.dumps(last_desks_map)
         shift_state.updated_at = now_dt
+
 
         db.commit()
         db.refresh(db_session)

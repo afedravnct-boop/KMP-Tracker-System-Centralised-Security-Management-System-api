@@ -244,9 +244,10 @@ def apply_opsec_scope(current_user, query, ModelClass):
     elif hasattr(ModelClass, 'station'):
         if perms.get("acc_documents") is True or perms.get("global_observer") is True:
             return query
-        return query.filter(func.upper(ModelClass.station) == user_stn)
-        
-    return query.filter(text("1=0"))
+        clean_stn = user_stn
+        base_stn = clean_stn.replace(" HEADQUARTERS", "").replace(" HQ", "").strip()
+        stn_variants = {v for v in (clean_stn, base_stn, f"{base_stn} HEADQUARTERS", f"{base_stn} HQ") if v}
+        return query.filter(func.upper(ModelClass.station).in_(list(stn_variants)))
 
 # ==========================================
 # UNIVERSAL EXPORT HELPERS
@@ -437,6 +438,55 @@ try:
                     ALTER TABLE charge_office_shift_handovers ALTER COLUMN created_by_account TYPE VARCHAR(160);
                 END IF;
             END $$;
+        """))
+        conn.execute(text("""
+            ALTER TABLE charge_office_desk_sessions
+                ADD COLUMN IF NOT EXISTS oc_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS oc_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS oc_name VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS duty_officer_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS duty_officer_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS duty_officer_name VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS duty_cadence VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS sd_constable_1_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS sd_constable_1_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS sd_constable_1_name VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS sd_constable_2_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS sd_constable_2_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS sd_constable_2_name VARCHAR(160);
+        """))
+        conn.execute(text("""
+            ALTER TABLE charge_office_shift_states
+                ADD COLUMN IF NOT EXISTS oc_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS oc_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS oc_name VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS duty_officer_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS duty_officer_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS duty_officer_name VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS duty_cadence VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS orderly_sgt_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS orderly_sgt_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS orderly_sgt_name VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS sd_constable_1_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS sd_constable_1_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS sd_constable_1_name VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS sd_constable_2_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS sd_constable_2_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS sd_constable_2_name VARCHAR(160);
+        """))
+        conn.execute(text("""
+            ALTER TABLE charge_office_handovers
+                ADD COLUMN IF NOT EXISTS desk_label VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS officer_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS officer_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
+        """))
+        conn.execute(text("""
+            ALTER TABLE charge_office_shift_handovers
+                ADD COLUMN IF NOT EXISTS desk_label VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS officer_fnum VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS officer_rank VARCHAR(32),
+                ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
         """))
 except Exception as e:
     print(f"Startup metadata notice: {e}")
@@ -1121,6 +1171,27 @@ def export_master_database(
         )
 
         create_sheets("Impounded Exhibits", "Exhibits", "Impounded_Exhibits", "ImpoundedExhibits")
+
+        # Charge Office sheets
+        create_sheets(
+            "Charge Office Handovers",
+            "ChargeOfficeHandover", "ChargeOfficeHandovers", "ChargeOfficeShiftHandover",
+            print_title="Charge Office Handovers (Print)",
+            print_exclude_cols=["handover_narrative"]
+        )
+
+        create_sheets(
+            "Charge Office Desks",
+            "ChargeOfficeDeskSession", "ChargeOfficeDeskSessions",
+            print_exclude_cols=["otp_code", "otp_expires_at", "oc_station_json", "duty_officer_json", "sd_constable_json", "additional_personnel_json"]
+        )
+
+        create_sheets(
+            "Charge Office Shift States",
+            "ChargeOfficeShiftState", "ChargeOfficeShiftStates",
+            print_exclude_cols=["duty_officer_json", "sd_constable_json", "additional_personnel_json", "desk_officers_json"]
+        )
+
 
         # Stream workbook to temp disk file instead of RAM
         with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp_xlsx:

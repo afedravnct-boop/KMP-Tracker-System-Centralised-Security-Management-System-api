@@ -646,6 +646,10 @@ class ChargeOfficeHandover(Base):
     shift_label = Column(String(50), nullable=True)  # e.g., DUTY HANDOVER / DUTY TAKEOVER / PROPERTY/ITEM HANDOVER
     handover_narrative = Column(Text, nullable=False)
     created_by_account = Column(String(160), nullable=True)
+    desk_label = Column(String(32), nullable=True)
+    officer_fnum = Column(String(64), nullable=True)
+    officer_rank = Column(String(32), nullable=True)
+    officer_name = Column(String(160), nullable=True)
     created_at = Column(DateTime, default=get_eat_time, nullable=False)
 
 
