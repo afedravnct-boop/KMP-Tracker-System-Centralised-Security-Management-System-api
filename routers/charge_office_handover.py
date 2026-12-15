@@ -356,13 +356,22 @@ def verify_desk_personal_code(
         ),
     )
 
+    oc_resolved = resolve_station_oc_from_nominal_roll(
+        db, station, str(my_row.region or current_user.region or "KMP HEADQUARTERS")
+    )
+    serialized["oc_station"] = {
+        **(serialized.get("oc_station") or {}),
+        **oc_resolved,
+    }
+    serialized["oc_contact"] = oc_resolved.get("phone") or ""
+    serialized["oc_email"] = oc_resolved.get("email") or ""
+
     return {
         "status": "verified",
         "message": f"{my_row.desk_label} verified and locked to {my_row.desk_officer_rank} {my_row.desk_officer_name}.",
         "active_session": serialized,
         "desks_board": build_station_desks_board(db, station, my_row.jti),
     }
-
 
 # ====================================================================
 # STATION DIARY ENTRIES & SD LIFECYCLE ENDPOINTS
@@ -534,11 +543,20 @@ def _parse_sd_date(date_str: Optional[str]):
     return None
 
 
-def _compute_sd_lifecycle_state(db: Session, HandoverModel, station: str, target_date_str: Optional[str] = None) -> Dict[str, Any]:
+def _compute_sd_lifecycle_state(
+    db: Session,
+    HandoverModel,
+    station: str,
+    target_date_str: Optional[str] = None,
+) -> Dict[str, Any]:
     now_eat = get_eat_now_naive()
     today_eat = now_eat.date()
     today_dmy = today_eat.strftime("%d/%m/%Y")
-    effective_dmy = target_date_str if (target_date_str and re.match(r"^\d{2}/\d{2}/\d{4}$", target_date_str.strip())) else today_dmy
+    effective_dmy = (
+        target_date_str.strip()
+        if (target_date_str and re.match(r"^\d{2}/\d{2}/\d{4}$", target_date_str.strip()))
+        else today_dmy
+    )
 
     variants = _station_variants(station)
     station_rows = []
@@ -551,7 +569,6 @@ def _compute_sd_lifecycle_state(db: Session, HandoverModel, station: str, target
             .all()
         )
 
-    has_any_history = len(station_rows) > 0
     closed_today = False
     opened_today = False
     latest_event_label = None
@@ -567,24 +584,23 @@ def _compute_sd_lifecycle_state(db: Session, HandoverModel, station: str, target
             elif lbl == "OPEN SD":
                 opened_today = True
 
-    is_2359_warning = (now_eat.hour == 23 and now_eat.minute >= 59)
-    is_post_midnight = (now_eat.hour == 0 and now_eat.minute < 30) or (now_eat.hour >= 0)
+    is_2359_window = (now_eat.hour == 23 and now_eat.minute == 59)
+    is_0000_window = (now_eat.hour == 0 and now_eat.minute == 0)
 
-    # Enforce CLOSE SD -> OPEN SD sequence once a station has active SD usage
-    # If CLOSE SD was logged today and OPEN SD has not yet been logged today, lock to OPEN SD.
-    # If a previous day exists and today's SD hasn't been opened yet, require OPEN SD before normal entries.
-    needs_close_sd = bool(is_2359_warning and not closed_today)
+    needs_close_sd = bool(is_2359_window and not closed_today)
     needs_open_sd = bool(
         (closed_today and not opened_today)
-        or (has_any_history and not opened_today and effective_dmy == today_dmy and latest_event_label == "CLOSE SD")
+        or (is_0000_window and latest_event_label == "CLOSE SD" and not opened_today)
     )
 
-    if closed_today and not opened_today:
+    if needs_open_sd:
         allowed_actions = ["OPEN SD"]
     elif needs_close_sd:
         allowed_actions = ["CLOSE SD"]
     else:
-        allowed_actions = list(ALL_SD_ACTIONS)
+        allowed_actions = [
+            a for a in ALL_SD_ACTIONS if a not in ("CLOSE SD", "OPEN SD")
+        ]
 
     warning_message = None
     if needs_close_sd:
@@ -600,7 +616,8 @@ def _compute_sd_lifecycle_state(db: Session, HandoverModel, station: str, target
         "station": str(station or "HQ").strip().upper(),
         "date_recorded": effective_dmy,
         "server_time_eat": now_eat.strftime("%Y-%m-%d %H:%M:%S"),
-        "is_2359_warning_window": is_2359_warning,
+        "is_2359_warning_window": is_2359_window,
+        "is_0000_reopen_window": is_0000_window,
         "closed_today": closed_today,
         "opened_today": opened_today,
         "needs_close_sd": needs_close_sd,
@@ -609,6 +626,7 @@ def _compute_sd_lifecycle_state(db: Session, HandoverModel, station: str, target
         "allowed_actions": allowed_actions,
         "warning_message": warning_message,
     }
+
 
 
 @router.get("/next-sd-ref")

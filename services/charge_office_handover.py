@@ -236,6 +236,86 @@ def _to_optional_bool(val: Any) -> Optional[bool]:
     return None
 
 
+DICTIONARY_MAJOR_STATIONS = {
+    "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA",
+    "JINJA ROAD", "KIRA", "KIRA DIV", "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA",
+    "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI",
+    "KMP CID", "KMP TRAFFIC", "KMP ICT", "KMP FLYING SQUAD", "KMP CRIME INTELLIGENCE",
+    "NAGURU", "OPERATIONS", "CRIME INTELLIGENCE", "CID", "LOGISTICS & ENGINEERING", "ICT", "CT", "FIRE & RESCUE",
+}
+
+
+POST_OR_SUB_STATION_MARKERS = (
+    "POST",
+    "OUTPOST",
+    "POLICE POST",
+    "SUB-STATION",
+    "SUB STATION",
+)
+
+
+def is_major_station(station: Optional[str]) -> bool:
+    stn = str(station or "").strip().upper()
+    if not stn:
+        return False
+    if any(marker in stn for marker in POST_OR_SUB_STATION_MARKERS):
+        return False
+    if stn in DICTIONARY_MAJOR_STATIONS:
+        return True
+    return any(stn == m or stn.startswith(f"{m} ") for m in DICTIONARY_MAJOR_STATIONS)
+
+
+def get_required_sd_constables_count(station: Optional[str]) -> int:
+    return 2 if is_major_station(station) else 1
+
+
+def validate_station_sd_constables(
+    db: Session,
+    station: Optional[str],
+    sd_constable: Optional[Dict[str, Any]],
+    additional_personnel: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    required = get_required_sd_constables_count(station)
+    collected: List[Dict[str, Any]] = []
+    seen = set()
+
+    def _add(entry: Optional[Dict[str, Any]]):
+        if not isinstance(entry, dict):
+            return
+        fnum_val = normalize_co_fnum(entry.get("fnum"))
+        name_val = " ".join(str(entry.get("name") or "").strip().upper().split())
+        if not fnum_val and not name_val:
+            return
+        key = f"{fnum_val}|{name_val}"
+        if key not in seen:
+            seen.add(key)
+            collected.append(entry)
+
+    _add(sd_constable)
+    for person in additional_personnel or []:
+        resp = str(person.get("responsibility") or person.get("role") or "").strip().upper()
+        if any(k in resp for k in ("SD", "CONSTABLE", "DIARY", "DESK")):
+            _add(person)
+
+    if len(collected) < required:
+        tier_label = "major station" if required >= 2 else "station / police post"
+        return {
+            "allowed": False,
+            "required_sd_constables": required,
+            "assigned_sd_constables": len(collected),
+            "detail": (
+                f"{station} ({tier_label}) requires at least {required} SD Constable(s) "
+                f"on desk sign-in (found {len(collected)})."
+            ),
+        }
+
+    return {
+        "allowed": True,
+        "required_sd_constables": required,
+        "sd_constables": collected,
+    }
+
+
 def resolve_station_oc_from_nominal_roll(
     db: Session, station: Optional[str], region: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -248,6 +328,8 @@ def resolve_station_oc_from_nominal_roll(
         "position": "OC",
         "station": clean_stn,
         "region": clean_reg,
+        "phone": "",
+        "email": "",
         "locked": True,
     }
     NominalModel = _get_nominal_roll_model()
@@ -360,6 +442,30 @@ def resolve_station_oc_from_nominal_roll(
             rec_fnum = str(
                 getattr(best_rec, "f_num", getattr(best_rec, "fnum", "")) or ""
             ).strip().upper()
+            phone_val = str(
+                getattr(
+                    best_rec,
+                    "phone",
+                    getattr(best_rec, "contact", getattr(best_rec, "tel", "")),
+                )
+                or ""
+            ).strip()
+            email_val = str(getattr(best_rec, "email", "") or "").strip()
+
+            if (not phone_val or not email_val) and rec_fnum and hasattr(models, "Users"):
+                user_row = (
+                    db.query(models.Users)
+                    .filter(func.upper(models.Users.fnum) == rec_fnum)
+                    .first()
+                )
+                if user_row:
+                    if not phone_val:
+                        phone_val = str(
+                            getattr(user_row, "phone", getattr(user_row, "contact", "")) or ""
+                        ).strip()
+                    if not email_val:
+                        email_val = str(getattr(user_row, "email", "") or "").strip()
+
             return {
                 "fnum": rec_fnum,
                 "rank": str(getattr(best_rec, "rank", "") or "").strip().upper(),
@@ -367,6 +473,8 @@ def resolve_station_oc_from_nominal_roll(
                 "position": str(getattr(best_rec, "position", "") or "").strip().upper(),
                 "station": str(getattr(best_rec, "station", clean_stn) or clean_stn).strip().upper(),
                 "region": str(getattr(best_rec, "region", clean_reg) or clean_reg).strip().upper(),
+                "phone": phone_val,
+                "email": email_val,
                 "locked": True,
             }
     except Exception as exc:
@@ -933,6 +1041,18 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             fallback_constable=sd_constable,
         )
 
+        sd_constable_check = validate_station_sd_constables(
+            db=db,
+            station=station,
+            sd_constable=sd_constable,
+            additional_personnel=additional_personnel,
+        )
+        if not sd_constable_check.get("allowed"):
+            return sd_constable_check
+
+        sd_constables_list = sd_constable_check.get("sd_constables", [])
+        required_sd_constables = sd_constable_check.get("required_sd_constables", 1)
+
         # 5. Open pending desk session (OTP is generated only when the officer toggles a desk)
         session_jti = str(uuid.uuid4())
         shift_expires_at = now_dt + timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS)
@@ -995,6 +1115,10 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             "last_additional_personnel": last_additional,
             "assigned_constable_tags": assigned_tags,
             "nominal_roll_candidates": candidates,
+            "oc_contact": oc_info.get("phone") or "",
+            "oc_email": oc_info.get("email") or "",
+            "required_sd_constables": required_sd_constables,
+            "sd_constables": sd_constables_list,
         }
 
 
@@ -1021,6 +1145,7 @@ def validate_active_charge_office_session(
     db.commit()
     return _serialize_desk_session(row)
 
+
 def close_charge_office_session(user: Any, co_jti: Optional[str], reason: str = "LOGOUT") -> None:
     db_gen = database.get_db()
     db = next(db_gen)
@@ -1043,6 +1168,7 @@ def close_charge_office_session(user: Any, co_jti: Optional[str], reason: str = 
             db_gen.close()
         except Exception:
             pass
+
 
 def get_charge_office_context_payload(
     db: Session, user: Any, current_sess: Optional[Dict[str, Any]]
@@ -1069,6 +1195,15 @@ def get_charge_office_context_payload(
     last_additional = _json_load_list(shift_state.additional_personnel_json)
     active_additional = (current_sess or {}).get("additional_personnel") or last_additional
 
+    last_constable = _json_load_dict(shift_state.sd_constable_json)
+    active_constable = (current_sess or {}).get("sd_constable") or last_constable
+    sd_constable_check = validate_station_sd_constables(
+        db=db,
+        station=station,
+        sd_constable=active_constable,
+        additional_personnel=active_additional,
+    )
+
     return {
         "station": station,
         "region": region,
@@ -1085,6 +1220,10 @@ def get_charge_office_context_payload(
         "last_sd_constable": _json_load_dict(shift_state.sd_constable_json),
         "last_additional_personnel": last_additional,
         "nominal_roll_candidates": get_station_nominal_candidates(db, station),
+        "oc_contact": oc_info.get("phone") or "",
+        "oc_email": oc_info.get("email") or "",
+        "required_sd_constables": get_required_sd_constables_count(station),
+        "sd_constables": sd_constable_check.get("sd_constables", []),
     }
 
 
@@ -1151,6 +1290,18 @@ def apply_charge_office_handover(
         fallback_constable=next_constable,
     )
 
+    sd_constable_check = validate_station_sd_constables(
+        db=db,
+        station=station,
+        sd_constable=next_constable,
+        additional_personnel=next_additional,
+    )
+    if not sd_constable_check.get("allowed"):
+        return sd_constable_check
+
+    next_sd_constables = sd_constable_check.get("sd_constables", [])
+    required_sd_constables = sd_constable_check.get("required_sd_constables", 1)
+
     current_jti = (current_sess or {}).get("jti")
     if current_jti:
         row = (
@@ -1174,8 +1325,12 @@ def apply_charge_office_handover(
         "shift_started_at": now_dt.isoformat(),
         "shift_expires_at": (now_dt + timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS)).isoformat(),
         "oc_station": oc_info,
+        "oc_contact": oc_info.get("phone") or "",
+        "oc_email": oc_info.get("email") or "",
         "duty_officer": next_duty,
         "sd_constable": next_constable,
+        "sd_constables": next_sd_constables,
+        "required_sd_constables": required_sd_constables,
         "additional_personnel": next_additional,
         "assigned_constable_tags": next_tags,
     }
@@ -1255,6 +1410,7 @@ def get_all_active_charge_office_stations(
         sorted_desks = sorted(rows, key=lambda r: int(r.desk_number))
         latest = sorted_desks[-1]
         oc_info = resolve_station_oc_from_nominal_roll(db, stn, latest.region)
+
         summaries.append(
             {
                 "account_fnum": latest.account_fnum,
@@ -1263,6 +1419,9 @@ def get_all_active_charge_office_stations(
                 "active_sessions_count": len(sorted_desks),
                 "max_concurrent_sessions": CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS,
                 "oc_station": oc_info,
+                "oc_contact": oc_info.get("phone") or "",
+                "oc_email": oc_info.get("email") or "",
+                "required_sd_constables": get_required_sd_constables_count(stn),
                 "duty_officer": _json_load_dict(latest.duty_officer_json),
                 "sd_constable": _json_load_dict(latest.sd_constable_json),
                 "additional_personnel": _json_load_list(latest.additional_personnel_json),

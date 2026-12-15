@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+
 import {
   Shield, FileText, RadioReceiver, RefreshCw,
   Send, CheckCircle, AlertTriangle, Lock, Unlock, Home, Plus, X
@@ -6,18 +7,18 @@ import {
 import { authFetch, clearAuthSession } from './api';
 
 const ACTION_NATURE_OPTIONS = [
-  { value: 'DUTY HANDOVER', label: 'DUTY HANDOVER' },
-  { value: 'DUTY TAKEOVER', label: 'DUTY TAKEOVER' },
-  { value: 'BOOK ON DUTY', label: 'BOOK ON DUTY' },
-  { value: 'BOOK OFF / OUT OF DUTY', label: 'BOOK OFF / OUT OF DUTY' },
-  { value: 'PROPERTY/ITEM HANDOVER', label: 'PROPERTY/ITEM HANDOVER' },
-  { value: 'EXHIBIT HANDOVER', label: 'EXHIBIT HANDOVER (LOG FACTS FIRST THEN OPEN EXHIBITS)' },
-  { value: 'CLOSE SD', label: 'CLOSE SD' },
-  { value: 'OPEN SD', label: 'OPEN SD' },
-  { value: 'FILE_CASE_REPORT', label: 'FILE A CASE / REPORT / ENTRY (OPEN CRIME REGISTRY)' },
-  { value: 'FILE_EXHIBIT', label: 'HANDOVER EXHIBIT / FILE EXHIBIT (OPEN EXHIBITS)' },
-  { value: 'LOG_STATISTICS', label: 'LOG OPS STATISTICS (OPEN STATISTICS)' },
-  { value: 'LOG_LOCKUP', label: 'DAILY LOCK-UP CENSUS (OPEN LOCK-UP MATRIX)' }
+  { value: 'DUTY HANDOVER', label: 'DUTY HANDOVER', timeGated: false },
+  { value: 'DUTY TAKEOVER', label: 'DUTY TAKEOVER', timeGated: false },
+  { value: 'BOOK ON DUTY', label: 'BOOK ON DUTY', timeGated: false },
+  { value: 'BOOK OFF / OUT OF DUTY', label: 'BOOK OFF / OUT OF DUTY', timeGated: false },
+  { value: 'PROPERTY/ITEM HANDOVER', label: 'PROPERTY/ITEM HANDOVER', timeGated: false },
+  { value: 'EXHIBIT HANDOVER', label: 'EXHIBIT HANDOVER (LOG FACTS FIRST THEN OPEN EXHIBITS)', timeGated: false },
+  { value: 'CLOSE SD', label: 'CLOSE SD (23:59 HRS)', timeGated: true },
+  { value: 'OPEN SD', label: 'OPEN SD (00:00 HRS)', timeGated: true },
+  { value: 'FILE_CASE_REPORT', label: 'FILE A CASE / REPORT / ENTRY (OPEN CRIME REGISTRY)', timeGated: false },
+  { value: 'FILE_EXHIBIT', label: 'HANDOVER EXHIBIT / FILE EXHIBIT (OPEN EXHIBITS)', timeGated: false },
+  { value: 'LOG_STATISTICS', label: 'LOG OPS STATISTICS (OPEN STATISTICS)', timeGated: false },
+  { value: 'LOG_LOCKUP', label: 'DAILY LOCK-UP CENSUS (OPEN LOCK-UP MATRIX)', timeGated: false }
 ];
 
 const ALL_ACTION_VALUES = ACTION_NATURE_OPTIONS.map((o) => o.value);
@@ -161,30 +162,57 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const [targetDesk, setTargetDesk] = useState('ALL / COMMAND');
   const [establishmentsList, setEstablishmentsList] = useState([]);
 
-  const allowedActionValues = useMemo(() => {
-    if (Array.isArray(sdLifecycle?.allowed_actions) && sdLifecycle.allowed_actions.length > 0) {
-      return sdLifecycle.allowed_actions;
-    }
-    const { totalMinutes } = getEatClockMinutes();
-    if (totalMinutes === 1439) {
-      return ['CLOSE SD'];
-    }
-    return ALL_ACTION_VALUES;
-  }, [sdLifecycle]);
+  const isActionEnabled = useCallback(
+    (actionValue) => {
+      const { totalMinutes } = getEatClockMinutes();
+      const is2359Window = totalMinutes === 1439 || Boolean(sdLifecycle?.needs_close_sd);
+      const needsOpenSd = Boolean(sdLifecycle?.needs_open_sd);
+
+      if (needsOpenSd) {
+        return actionValue === 'OPEN SD';
+      }
+
+      if (is2359Window) {
+        return actionValue === 'CLOSE SD';
+      }
+
+      if (actionValue === 'CLOSE SD' || actionValue === 'OPEN SD') {
+        return false;
+      }
+
+      if (Array.isArray(sdLifecycle?.allowed_actions) && sdLifecycle.allowed_actions.length > 0) {
+        const nonLifecycleAllowed = sdLifecycle.allowed_actions.filter(
+          (a) => a !== 'CLOSE SD' && a !== 'OPEN SD'
+        );
+        if (nonLifecycleAllowed.length > 0) {
+          return nonLifecycleAllowed.includes(actionValue);
+        }
+      }
+
+      return ALL_ACTION_VALUES.includes(actionValue);
+    },
+    [sdLifecycle]
+  );
+
+  const allowedActionValues = useMemo(
+    () => ACTION_NATURE_OPTIONS.map((opt) => opt.value).filter((val) => isActionEnabled(val)),
+    [isActionEnabled]
+  );
 
   // Silently constrain shift_label without stealing focus if user is typing
   useEffect(() => {
-    if (!allowedActionValues.includes(formData.shift_label)) {
+    if (!isActionEnabled(formData.shift_label)) {
+      const fallback = allowedActionValues[0] || 'DUTY HANDOVER';
       setFormData((prev) => ({
         ...prev,
-        shift_label: allowedActionValues[0] || 'CLOSE SD'
+        shift_label: fallback
       }));
     }
-  }, [allowedActionValues, formData.shift_label]);
+  }, [allowedActionValues, formData.shift_label, isActionEnabled]);
 
   const handleDistinctionChange = (e) => {
     const val = e.target.value;
-    if (!allowedActionValues.includes(val)) return;
+    if (!isActionEnabled(val)) return;
 
     if (val === 'FILE_CASE_REPORT') {
       if (typeof setCurrentPage === 'function') {
@@ -223,17 +251,30 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       return;
     }
 
+    if (val === 'OPEN_COMMUNICATIONS') {
+      if (typeof setCurrentPage === 'function') {
+        setCurrentPage('Admin_Communication');
+      }
+      return;
+    }
+
     setFormData((prev) => ({
       ...prev,
       shift_label: val
     }));
 
-    if (val === 'BOOK ON DUTY' || val === 'BOOK OFF / OUT OF DUTY' || val === 'CLOSE SD' || val === 'OPEN SD') {
+    if (
+      val === 'BOOK ON DUTY' ||
+      val === 'BOOK OFF / OUT OF DUTY' ||
+      val === 'CLOSE SD' ||
+      val === 'OPEN SD'
+    ) {
       setTimeout(() => {
         narrativeTextareaRef.current?.focus();
       }, 50);
     }
   };
+
 
   useEffect(() => {
     setFormData((prev) => {
@@ -764,144 +805,137 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       </div>
 
 
-      {/* LIVE ACTIVE CHARGE OFFICE DESKS MONITOR (SCOPED BY COMMAND TIER) */}
+      {/* ACTIVE CHARGE OFFICE DESKS BAR + HORIZONTAL LEFT-TO-RIGHT DROPDOWN */}
       {canViewActiveDesks && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-amber-300 dark:border-amber-700/60 shadow-sm overflow-hidden">
-          <div className="bg-amber-50 dark:bg-amber-950/50 px-5 py-3.5 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setDesksExpanded((prev) => !prev)}
+            className="w-full bg-amber-50 dark:bg-amber-950/50 px-5 py-3 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2 text-left cursor-pointer"
+          >
+            <div className="flex items-center gap-2 flex-wrap">
               <RadioReceiver className="text-amber-600 dark:text-amber-400 animate-pulse" size={18} />
               <h2 className="text-xs font-black uppercase tracking-wider text-slate-900 dark:text-amber-200">
                 {isGodMode
-                  ? `Global Command Monitor — Active Station Charge Offices (${activeStationsGodView.length})`
+                  ? `Active Charge Office Desks — Global (${activeStationsGodView.length})`
                   : isRegionalCommand
-                  ? `Regional Active Charge Office Desks — ${currentUser?.region || ''} (${activeStationsGodView.length})`
+                  ? `Active Charge Office Desks — ${currentUser?.region || ''} (${activeStationsGodView.length})`
                   : `Active Charge Office Desks — ${currentUser?.station || ''} (${activeStationsGodView.length})`}
               </h2>
-            </div>
-
-            <div className="flex items-center gap-3 flex-wrap">
               {lockupMetrics && (
-                <div className="flex items-center gap-2 text-[11px] font-black uppercase">
-                  <span className="px-2.5 py-1 rounded-lg bg-blue-100 text-blue-900 border border-blue-300">
+                <div className="flex items-center gap-2 ml-2 text-[10px] font-black uppercase">
+                  <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-900 border border-blue-300">
                     Station Lockup: {lockupMetrics.station_lockup ?? 0}
                   </span>
-                  <span className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-900 border border-emerald-300">
+                  <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-900 border border-emerald-300">
                     Region Lockup: {lockupMetrics.region_lockup ?? 0}
                   </span>
                 </div>
               )}
-              <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
-                Live visibility across verified Charge Office desks (1–5) & shift officers
-              </span>
             </div>
-          </div>
 
-          <div className="p-4">
-            {activeStationsGodView.length === 0 ? (
-              <p className="text-xs text-slate-500 text-center py-4">
-                No active Charge Office sessions currently reported.
-              </p>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-                {activeStationsGodView.map((st, idx) => {
-                  const ocPhone = st.oc_station?.phone || st.oc_station?.contact || '';
-                  const desksList = Array.isArray(st.desks) ? st.desks : [];
-                  return (
-                    <div
-                      key={`${st.station}-${idx}`}
-                      className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 space-y-1.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-black text-slate-900 dark:text-white uppercase">
-                          {st.station}
-                        </span>
-                        <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
-                          {st.active_sessions_count || 1} / {st.max_concurrent_sessions || 5} Desks Locked
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">
-                        Region: {st.region} • OC: {st.oc_station?.rank} {st.oc_station?.name || 'N/A'}
-                        {ocPhone ? ` (${ocPhone})` : ''}
-                      </div>
-                      <div className="text-[11px] text-slate-700 dark:text-slate-300 flex items-center gap-1.5 flex-wrap">
-                        <span className="font-bold">Duty Officer:</span>
-                        <span>
-                          {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}
-                        </span>
-                        {st.duty_officer?.cadence && (
-                          <span className="bg-blue-100 text-blue-800 border border-blue-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
-                            {st.duty_officer.cadence}
+            <span className="text-[11px] font-black uppercase text-amber-900 dark:text-amber-300">
+              {desksExpanded ? 'Hide Desks ▲' : 'Show Desks ▼'}
+            </span>
+          </button>
+
+          {desksExpanded && (
+            <div className="p-4">
+              {activeStationsGodView.length === 0 ? (
+                <p className="text-xs text-slate-500 text-center py-3">
+                  No active Charge Office desks currently reported.
+                </p>
+              ) : (
+                <div className="flex flex-row items-stretch gap-3 overflow-x-auto pb-2">
+                  {activeStationsGodView.map((st, idx) => {
+                    const ocPhone = st.oc_station?.phone || st.oc_station?.contact || st.oc_contact || 'NO PHONE';
+                    const ocEmail = st.oc_station?.email || st.oc_email || 'NO EMAIL';
+                    const desksList = Array.isArray(st.desks) ? st.desks : [];
+                    const sdConstablesList = Array.isArray(st.sd_constables) ? st.sd_constables : [];
+
+                    return (
+                      <div
+                        key={`${st.station}-${idx}`}
+                        className="min-w-[350px] max-w-[440px] shrink-0 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 space-y-2 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-black text-slate-900 dark:text-white uppercase">
+                            {st.station}
                           </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-700 dark:text-slate-300">
-                        <span className="font-bold">SD Constable:</span> {st.sd_constable?.fnum} {st.sd_constable?.rank} {st.sd_constable?.name || 'N/A'}
-                      </div>
+                          <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
+                            {st.active_sessions_count || 1} / {st.max_concurrent_sessions || 5} Desks
+                          </span>
+                        </div>
 
-                      {desksList.length > 0 && (
-                        <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-slate-700">
-                          <button
-                            type="button"
-                            onClick={() => setDesksExpanded((prev) => !prev)}
-                            className="w-full flex items-center justify-between text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-400 cursor-pointer"
-                          >
-                            <span>Active Verified Desks ({desksList.length})</span>
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300">
-                              {desksExpanded ? 'Collapse ▲' : 'Expand ▼'}
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300 font-semibold leading-snug">
+                          <span className="font-bold">OC:</span> {st.oc_station?.rank} {st.oc_station?.name || 'N/A'}{' '}
+                          <span className="font-mono text-[10px] text-blue-700 dark:text-blue-300">
+                            • {ocPhone} • {ocEmail}
+                          </span>
+                        </div>
+
+                        <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                          <span className="font-bold">Duty Officer:</span>{' '}
+                          {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}{' '}
+                          {st.duty_officer?.cadence && (
+                            <span className="ml-1 bg-blue-100 text-blue-800 border border-blue-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
+                              {st.duty_officer.cadence}
                             </span>
-                          </button>
-
-                          {!desksExpanded ? (
-                            <div className="mt-1 text-[10px] text-slate-600 dark:text-slate-300 truncate">
-                              {desksList
-                                .map(
-                                  (dk) =>
-                                    `${dk.desk_label || `DESK ${dk.desk_number}`}: ${
-                                      dk.desk_officer?.name || dk.officer_signature || 'VERIFIED'
-                                    }`
-                                )
-                                .join(' • ')}
-                            </div>
-                          ) : (
-                            <div className="mt-1.5 space-y-1">
-                              {desksList.map((dk, dIdx) => (
-                                <div
-                                  key={dk.jti || dIdx}
-                                  className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900/70 px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[10px]"
-                                >
-                                  <span className="font-black text-slate-900 dark:text-amber-300 shrink-0">
-                                    {dk.desk_label || `DESK ${dk.desk_number}`}
-                                  </span>
-                                  <span className="font-semibold text-slate-700 dark:text-slate-200 truncate">
-                                    {dk.desk_officer?.rank} {dk.desk_officer?.fnum} {dk.desk_officer?.name || 'VERIFIED OFFICER'}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
                           )}
                         </div>
-                      )}
 
-                      {Array.isArray(st.additional_personnel) && st.additional_personnel.length > 0 && (
-                        <div className="pt-1.5 mt-1 border-t border-slate-200 dark:border-slate-700 space-y-1">
-                          {st.additional_personnel.map((p, pIdx) => (
-                            <div key={pIdx} className="text-[11px] text-slate-700 dark:text-slate-300">
-                              <span className="font-bold uppercase text-amber-700 dark:text-amber-400">
-                                {p.responsibility}:
-                              </span>{' '}
-                              {p.fnum} {p.rank} {p.name}
-                            </div>
-                          ))}
+                        <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                          <span className="font-bold">SD Constable(s):</span>{' '}
+                          {sdConstablesList.length > 0
+                            ? sdConstablesList
+                                .map((c) => `${c.fnum || ''} ${c.rank || ''} ${c.name || ''}`.trim())
+                                .join(' | ')
+                            : `${st.sd_constable?.fnum || ''} ${st.sd_constable?.rank || ''} ${st.sd_constable?.name || 'N/A'}`.trim()}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+
+                        {desksList.length > 0 && (
+                          <div className="pt-1.5 border-t border-slate-200 dark:border-slate-700 flex flex-row gap-2 overflow-x-auto">
+                            {desksList.map((dk, dIdx) => (
+                              <div
+                                key={dk.jti || dIdx}
+                                className="min-w-[145px] bg-white dark:bg-slate-900/80 px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-700 text-[10px]"
+                              >
+                                <div className="font-black text-slate-900 dark:text-amber-300">
+                                  {dk.desk_label || `DESK ${dk.desk_number}`}
+                                </div>
+                                <div className="font-semibold text-slate-700 dark:text-slate-200 truncate">
+                                  {dk.desk_officer?.rank} {dk.desk_officer?.name || dk.officer_signature || 'VERIFIED'}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {Array.isArray(st.additional_personnel) && st.additional_personnel.length > 0 && (
+                          <div className="pt-1.5 border-t border-slate-200 dark:border-slate-700 space-y-1">
+                            <div className="text-[10px] font-black uppercase text-amber-700 dark:text-amber-400">
+                              Shift / Additional Officers
+                            </div>
+                            {st.additional_personnel.map((p, pIdx) => (
+                              <div key={pIdx} className="text-[11px] text-slate-700 dark:text-slate-300">
+                                <span className="font-bold uppercase text-amber-800 dark:text-amber-300">
+                                  {p.responsibility}:
+                                </span>{' '}
+                                {p.fnum} {p.rank} {p.name}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
+
 
       {/* Non-interfering 23:59 / 00:00 EAT SD Lifecycle Notice */}
       {(sdLifecycle?.warning_message || getEatClockMinutes().totalMinutes === 1439) && (
@@ -926,7 +960,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         </div>
       )}
 
-      {/* Main Split: Charge Office SD Entry (Left) + Live Preview & Charge Office Entries (Right) */}
+      {/* Main Split: Charge Office SD Entry (Left) + Live Charge Office Entries (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Form */}
         <div className="lg:col-span-5 bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden h-fit">
@@ -989,70 +1023,6 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             )}
 
-            {activeOcStation && (
-              <div className="bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl p-3 text-xs">
-                <div className="flex items-center justify-between text-[10px] font-extrabold uppercase text-slate-500">
-                  <span className="flex items-center gap-1">
-                    <Lock size={12} /> OC Station (Auto-Imprinted from Nominal Roll)
-                  </span>
-                  <span>Locked</span>
-                </div>
-                <div className="font-black text-slate-700 dark:text-slate-200 mt-1">
-                  {activeOcStation.fnum ? `${activeOcStation.fnum} • ` : ''}
-                  {activeOcStation.rank} {activeOcStation.name || 'UNASSIGNED OC STATION'}
-                  {(activeOcStation.phone || activeOcStation.contact)
-                    ? ` • ${activeOcStation.phone || activeOcStation.contact}`
-                    : ''}
-                </div>
-              </div>
-            )}
-
-            {activeDutyOfficer?.name && (
-              <div className="bg-blue-50 dark:bg-slate-800 border border-blue-200 dark:border-slate-700 rounded-xl p-3 text-xs space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <div className="text-[10px] font-extrabold uppercase text-blue-600 dark:text-blue-400">
-                      Active Duty Officer
-                    </div>
-                    <div className="font-black text-slate-800 dark:text-slate-200 mt-0.5">
-                      {activeDutyOfficer.fnum ? `${activeDutyOfficer.fnum} • ` : ''}
-                      {activeDutyOfficer.rank} {activeDutyOfficer.name}
-                    </div>
-                  </div>
-                  <span className="bg-blue-600 text-white text-[10px] font-black px-2 py-0.5 rounded uppercase shrink-0">
-                    {activeDutyOfficer.cadence || 'DAILY'}
-                  </span>
-                </div>
-
-                {activeSdConstable?.name && (
-                  <div className="pt-1.5 border-t border-blue-200/70 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300">
-                    <span className="font-extrabold uppercase text-blue-700 dark:text-blue-400">SD Constable:</span>{' '}
-                    {activeSdConstable.fnum ? `${activeSdConstable.fnum} • ` : ''}
-                    {activeSdConstable.rank} {activeSdConstable.name}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {Array.isArray(activeAdditionalPersonnel) && activeAdditionalPersonnel.length > 0 && (
-              <div className="bg-amber-50 dark:bg-slate-800 border border-amber-200 dark:border-amber-700/60 rounded-xl p-3 text-xs space-y-1.5">
-                <div className="text-[10px] font-extrabold uppercase text-amber-800 dark:text-amber-400">
-                  Additional Shift Personnel ({activeAdditionalPersonnel.length})
-                </div>
-                <div className="space-y-1">
-                  {activeAdditionalPersonnel.map((p, idx) => (
-                    <div key={idx} className="text-[11px] text-slate-800 dark:text-slate-200">
-                      <span className="font-extrabold uppercase text-amber-900 dark:text-amber-300">
-                        {p.responsibility}:
-                      </span>{' '}
-                      {p.fnum ? `${p.fnum} • ` : ''}
-                      {p.rank} {p.name}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
             {/* Derived SD Ref & ACTION / NATURE OF REPORT */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -1081,11 +1051,11 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   }`}
                 >
                   {ACTION_NATURE_OPTIONS.map((dist) => {
-                    const enabled = allowedActionValues.includes(dist.value);
+                    const enabled = isActionEnabled(dist.value);
                     return (
                       <option key={dist.value} value={dist.value} disabled={!enabled}>
                         {dist.label}
-                        {!enabled ? ' (LOCKED BY SD CYCLE)' : ''}
+                        {!enabled ? ' (TIME-GATED)' : ''}
                       </option>
                     );
                   })}
@@ -1352,6 +1322,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
 
         {/* Right Side: Instant Red-Ink Display + CHARGE OFFICE ENTRIES (N) */}
         <div className="lg:col-span-7 space-y-4">
+
           {/* Live right-side display turning RED immediately when DUTY HANDOVER is selected */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-4">
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
