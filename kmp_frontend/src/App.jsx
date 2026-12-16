@@ -1980,6 +1980,10 @@ const App = () => {
   // 🟢 ROUTE GUARD FOR CHARGE OFFICE DESK ACCOUNTS
   useEffect(() => {
     if (!currentUser || !isChargeOfficeAccount(currentUser)) return;
+    if (currentPage === 'charge-office') {
+      setCurrentPage('charge_office_handover');
+      return;
+    }
     const allowedMap = {
       charge_office_handover: canAccessChargeOfficeHandover(currentUser),
       Admin_Communication: checkClearance(currentUser, 'acc_comms', true),
@@ -2558,6 +2562,7 @@ if (forceReload) {
               currentUser={currentUser} 
               canViewGlobal={canViewGlobal}
               isReadOnlyObserver={isReadOnlyObserver}
+              setCurrentPage={handlePageChange}
             />
           </ErrorBoundary>
         ) : (
@@ -2581,6 +2586,7 @@ if (forceReload) {
               stats={stats} 
               setStats={setStats}
               isReadOnlyObserver={isReadOnlyObserver}
+              setCurrentPage={handlePageChange}
             />
           </ErrorBoundary>
         ) : (
@@ -2822,7 +2828,8 @@ if (forceReload) {
             <ExhibitsRegistry 
               currentUser={currentUser} 
               canViewGlobal={canViewGlobal}
-              isReadOnlyObserver={isReadOnlyObserver} 
+              isReadOnlyObserver={isReadOnlyObserver}
+              setCurrentPage={handlePageChange} 
             />
           </ErrorBoundary>
         ) : (
@@ -2941,24 +2948,6 @@ if (forceReload) {
     );
   }
 
-    if (!currentUser || !hasValidSession()) {
-    return (
-      <LoginScreen 
-        onLogin={(user) => {
-          setCurrentPage('home'); 
-          setCurrentUser(user);
-          authFetch('/api/v1/system/log-session', { 
-            method: 'POST', 
-            body: JSON.stringify({ fnum: user.fnum }) 
-          }).catch(e => console.error(e));
-        }} 
-        onForgot={() => {}} 
-        onSignup={(u) => setPendingUsers([...pendingUsers, u])} 
-        pendingUsers={pendingUsers} 
-        activeUsers={users} 
-      />
-    );
-  }
 
   if (isChargeOfficeAccount(currentUser) && !currentUser?.is_desk_verified) {
     return (
