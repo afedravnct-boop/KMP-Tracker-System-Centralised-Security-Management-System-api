@@ -898,43 +898,6 @@ scheduler.add_job(
     misfire_grace_time=3600
 )
 
-# --- 2. DAILY 1100HRS COMPLIANCE SWEEP ---
-def run_automated_compliance_sweep():
-    print("⏰ Executing 11:00 AM Lockup Matrix Compliance Sweep...")
-    db_gen = get_db()
-    db = next(db_gen)
-    
-    try:
-        from routers.lockup_matrix import run_core_compliance_sweep
-        result = run_core_compliance_sweep(db)
-        print(f"✅ Compliance Sweep Result: {result.get('message', 'Success')} | Count: {result.get('count', 0)}")
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        print(f"🚨 Scheduled Compliance Sweep Failed: {str(e)}")
-    finally:
-        db.close()
-
-scheduler.add_job(
-    run_automated_compliance_sweep,
-    CronTrigger(hour=11, minute=0, timezone=eat_tz),
-    id='daily_lockup_compliance_sweep',
-    replace_existing=True,
-    misfire_grace_time=3600
-)
-
-# --- SCHEDULER LIFECYCLE MANAGEMENT ---
-@app.on_event("startup")
-def start_scheduler():
-    if not scheduler.running:
-        scheduler.start()
-        print("✅ BackgroundScheduler started successfully in EAT timezone.")
-
-@app.on_event("shutdown")
-def shutdown_scheduler():
-    if scheduler.running:
-        scheduler.shutdown()
-
 # ==========================================
 # 🟢 SINGLE-QUERY DUAL-SHEET MASTER DOWNLOAD (MEMORY-SAFE STREAMING)
 # ==========================================

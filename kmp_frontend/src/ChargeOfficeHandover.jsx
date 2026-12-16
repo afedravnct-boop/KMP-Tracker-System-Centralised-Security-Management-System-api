@@ -165,28 +165,30 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const isActionEnabled = useCallback(
     (actionValue) => {
       const { totalMinutes } = getEatClockMinutes();
-      const is2359Window = totalMinutes === 1439 || Boolean(sdLifecycle?.needs_close_sd);
       const needsOpenSd = Boolean(sdLifecycle?.needs_open_sd);
+      const needsCloseSd =
+        !needsOpenSd && (totalMinutes === 1439 || Boolean(sdLifecycle?.needs_close_sd));
+      const needsDutyTakeover =
+        !needsOpenSd && !needsCloseSd && Boolean(sdLifecycle?.needs_duty_takeover);
 
+      // Gate 1: After CLOSE SD -> only OPEN SD is enabled
       if (needsOpenSd) {
         return actionValue === 'OPEN SD';
       }
 
-      if (is2359Window) {
+      // Gate 2: At 23:59 HRS -> only CLOSE SD is enabled
+      if (needsCloseSd) {
         return actionValue === 'CLOSE SD';
       }
 
-      if (actionValue === 'CLOSE SD' || actionValue === 'OPEN SD') {
-        return false;
+      // Gate 3: After DUTY HANDOVER -> only DUTY TAKEOVER is enabled
+      if (needsDutyTakeover) {
+        return actionValue === 'DUTY TAKEOVER';
       }
 
-      if (Array.isArray(sdLifecycle?.allowed_actions) && sdLifecycle.allowed_actions.length > 0) {
-        const nonLifecycleAllowed = sdLifecycle.allowed_actions.filter(
-          (a) => a !== 'CLOSE SD' && a !== 'OPEN SD'
-        );
-        if (nonLifecycleAllowed.length > 0) {
-          return nonLifecycleAllowed.includes(actionValue);
-        }
+      // Normal operations: all actions ungrayed except time-gated CLOSE SD / OPEN SD
+      if (actionValue === 'CLOSE SD' || actionValue === 'OPEN SD') {
+        return false;
       }
 
       return ALL_ACTION_VALUES.includes(actionValue);
@@ -199,8 +201,13 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     [isActionEnabled]
   );
 
-  // Silently constrain shift_label without stealing focus if user is typing
+  // Auto-select required gate action (CLOSE SD -> OPEN SD, or DUTY TAKEOVER)
   useEffect(() => {
+    const forced = sdLifecycle?.auto_select_action;
+    if (forced && isActionEnabled(forced) && formData.shift_label !== forced) {
+      setFormData((prev) => ({ ...prev, shift_label: forced }));
+      return;
+    }
     if (!isActionEnabled(formData.shift_label)) {
       const fallback = allowedActionValues[0] || 'DUTY HANDOVER';
       setFormData((prev) => ({
@@ -208,7 +215,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         shift_label: fallback
       }));
     }
-  }, [allowedActionValues, formData.shift_label, isActionEnabled]);
+  }, [sdLifecycle?.auto_select_action, allowedActionValues, formData.shift_label, isActionEnabled]);
 
   const handleDistinctionChange = (e) => {
     const val = e.target.value;
@@ -1082,7 +1089,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                     return (
                       <option key={dist.value} value={dist.value} disabled={!enabled}>
                         {dist.label}
-                        {!enabled ? ' (TIME-GATED)' : ''}
+                        {!enabled ? (dist.timeGated ? ' (TIME-GATED)' : ' (LOCKED)') : ''}
                       </option>
                     );
                   })}

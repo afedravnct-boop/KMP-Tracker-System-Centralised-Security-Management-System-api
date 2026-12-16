@@ -292,7 +292,6 @@ def select_desk_and_send_code(
     }
 
 
-
 @router.post("/desks/verify-code")
 def verify_desk_personal_code(
     payload: DeskVerifyCodeRequest,
@@ -604,13 +603,18 @@ def _compute_sd_lifecycle_state(
 
     closed_today = False
     opened_today = False
-    latest_event_label = None
+    latest_sd_event = None
+    latest_handover_event = None
 
     for r in station_rows:
         lbl = str(getattr(r, "shift_label", "") or "").strip().upper()
         r_date = _parse_sd_date(getattr(r, "date_recorded", ""))
-        if latest_event_label is None and lbl in ("CLOSE SD", "OPEN SD"):
-            latest_event_label = lbl
+
+        if latest_sd_event is None and lbl in ("CLOSE SD", "OPEN SD"):
+            latest_sd_event = lbl
+        if latest_handover_event is None and lbl in ("DUTY HANDOVER", "DUTY TAKEOVER"):
+            latest_handover_event = lbl
+
         if r_date == today_eat:
             if lbl == "CLOSE SD":
                 closed_today = True
@@ -620,30 +624,45 @@ def _compute_sd_lifecycle_state(
     is_2359_window = (now_eat.hour == 23 and now_eat.minute == 59)
     is_0000_window = (now_eat.hour == 0 and now_eat.minute == 0)
 
-    needs_close_sd = bool(is_2359_window and not closed_today)
+    # Gate 1: CLOSE SD -> OPEN SD
     needs_open_sd = bool(
-        (closed_today and not opened_today)
-        or (is_0000_window and latest_event_label == "CLOSE SD" and not opened_today)
+        latest_sd_event == "CLOSE SD"
+        or (closed_today and not opened_today)
+        or (is_0000_window and latest_sd_event == "CLOSE SD" and not opened_today)
+    )
+    needs_close_sd = bool(is_2359_window and not closed_today and not needs_open_sd)
+
+    # Gate 2: DUTY HANDOVER -> DUTY TAKEOVER
+    needs_duty_takeover = bool(
+        not needs_open_sd
+        and not needs_close_sd
+        and latest_handover_event == "DUTY HANDOVER"
     )
 
     if needs_open_sd:
         allowed_actions = ["OPEN SD"]
+        auto_select_action = "OPEN SD"
+        warning_message = (
+            "SD REOPEN REQUIRED: CLOSE SD has been logged. Type and log OPEN SD before any other action."
+        )
     elif needs_close_sd:
         allowed_actions = ["CLOSE SD"]
+        auto_select_action = "CLOSE SD"
+        warning_message = (
+            "23:59 HRS NOTICE: All other actions are locked. Type and log CLOSE SD first, then OPEN SD."
+        )
+    elif needs_duty_takeover:
+        allowed_actions = ["DUTY TAKEOVER"]
+        auto_select_action = "DUTY TAKEOVER"
+        warning_message = (
+            "DUTY TAKEOVER REQUIRED: DUTY HANDOVER has been logged. Type and log DUTY TAKEOVER to unlock all other actions."
+        )
     else:
         allowed_actions = [
             a for a in ALL_SD_ACTIONS if a not in ("CLOSE SD", "OPEN SD")
         ]
-
-    warning_message = None
-    if needs_close_sd:
-        warning_message = (
-            "23:59 HRS NOTICE: Please record CLOSE SD for the day, then record OPEN SD at 00:00 HRS."
-        )
-    elif needs_open_sd:
-        warning_message = (
-            "SD REOPEN REQUIRED: CLOSE SD has been recorded. Record OPEN SD before entering new SD reports."
-        )
+        auto_select_action = None
+        warning_message = None
 
     return {
         "station": str(station or "HQ").strip().upper(),
@@ -655,11 +674,12 @@ def _compute_sd_lifecycle_state(
         "opened_today": opened_today,
         "needs_close_sd": needs_close_sd,
         "needs_open_sd": needs_open_sd,
-        "is_sd_ready": not needs_open_sd,
+        "needs_duty_takeover": needs_duty_takeover,
+        "auto_select_action": auto_select_action,
+        "is_sd_ready": not (needs_open_sd or needs_close_sd or needs_duty_takeover),
         "allowed_actions": allowed_actions,
         "warning_message": warning_message,
     }
-
 
 
 @router.get("/next-sd-ref")
@@ -808,7 +828,6 @@ def list_charge_office_handovers(
     ]
 
 
-
 @router.post("/handovers", status_code=status.HTTP_201_CREATED)
 def create_charge_office_handover(
     payload: ChargeOfficeHandoverCreate,
@@ -835,12 +854,22 @@ def create_charge_office_handover(
     entry_type = str(payload.shift_label or "DUTY HANDOVER").strip().upper()
     clean_date = str(payload.date_recorded or get_eat_now_naive().strftime("%d/%m/%Y")).strip()
 
-    # Enforce CLOSE SD -> OPEN SD lifecycle lock
+    # Enforce CLOSE SD -> OPEN SD and DUTY HANDOVER -> DUTY TAKEOVER sequential locks
     lifecycle = _compute_sd_lifecycle_state(db, HandoverModel, final_station, clean_date)
     if lifecycle.get("needs_open_sd") and entry_type != "OPEN SD":
         raise HTTPException(
             status_code=409,
-            detail="SD LOCKED: CLOSE SD has been recorded. You must record OPEN SD before entering new SD entries.",
+            detail="SD LOCKED: CLOSE SD has been recorded. You must record OPEN SD before any other entry.",
+        )
+    if lifecycle.get("needs_close_sd") and entry_type != "CLOSE SD":
+        raise HTTPException(
+            status_code=409,
+            detail="23:59 HRS LOCK: You must record CLOSE SD before any other entry.",
+        )
+    if lifecycle.get("needs_duty_takeover") and entry_type != "DUTY TAKEOVER":
+        raise HTTPException(
+            status_code=409,
+            detail="HANDOVER LOCK: DUTY HANDOVER has been recorded. You must record DUTY TAKEOVER before any other entry.",
         )
 
     if "DUTY HANDOVER" in entry_type:

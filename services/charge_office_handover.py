@@ -586,16 +586,6 @@ def lookup_nominal_officer(
         "from_nominal_roll": False,
     }
 
-    return {
-        "fnum": clean_fnum,
-        "rank": clean_rank,
-        "name": clean_name,
-        "phone": clean_phone,
-        "position": "DUTY / SD DESK",
-        "from_nominal_roll": False,
-    }
-
-
 def normalize_constable_tags(
     raw_tags: Optional[Any], fallback_constable: Optional[Dict[str, Any]] = None
 ) -> List[Dict[str, str]]:
@@ -1009,14 +999,24 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
                 "detail": f"Desk Officer F/No, Name, and Personal Phone Number are required to sign in to DESK {desk_number}.",
             }
 
-        if not str(desk_officer.get("phone") or "").strip():
+        has_any_otp_contact = any(
+            str(val or "").strip()
+            for val in (
+                duty_officer.get("email"),
+                duty_officer.get("phone"),
+                desk_officer.get("email"),
+                desk_officer.get("phone"),
+            )
+        )
+        if not has_any_otp_contact:
             return {
                 "allowed": False,
                 "detail": (
-                    f"Personal Phone Number for {desk_officer.get('name') or f'DESK {desk_number} Officer'} "
-                    f"is required to receive the Gateway 2 verification code."
+                    "Duty Officer Email/Phone (or Orderly Sergeant Email/Phone) "
+                    "is required to receive the Gateway 2 verification code."
                 ),
             }
+
 
         # 3. Resolve SD Constable
         use_last_sdc = _to_optional_bool(body.get("use_last_sd_constable"))
