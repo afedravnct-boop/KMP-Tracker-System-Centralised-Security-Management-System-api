@@ -96,12 +96,11 @@ def _current_user_dep(
 class DeskToggleRequest(BaseModel):
     desk_number: int
     force_resend: bool = False
-
+    officer_email: Optional[str] = None
 
 class DeskVerifyCodeRequest(BaseModel):
     desk_number: int
     code: str
-
 
 @router.get("/desks/status")
 def get_station_desks_status(
@@ -117,7 +116,6 @@ def get_station_desks_status(
         "active_session": sess,
         "desks_board": build_station_desks_board(db, current_user.station, (sess or {}).get("jti")),
     }
-
 
 @router.post("/desks/select-and-send-code")
 def select_desk_and_send_code(
@@ -209,27 +207,30 @@ def select_desk_and_send_code(
         with _CHARGE_OFFICE_LOCK:
             _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
 
-        officer_email = None
-        fnum_lookup = str(my_row.desk_officer_fnum or "").strip().upper()
-        if fnum_lookup:
-            user_match = (
-                db.query(models.Users)
-                .filter(func.upper(models.Users.fnum) == fnum_lookup)
-                .first()
-            )
-            if user_match and getattr(user_match, "email", None):
-                officer_email = user_match.email
-            else:
-                nom_match = (
-                    db.query(models.NominalRoll)
-                    .filter(func.upper(models.NominalRoll.f_num) == fnum_lookup)
+        officer_email = (payload.officer_email or "").strip() or None
+
+        if not officer_email:
+            fnum_lookup = str(my_row.desk_officer_fnum or "").strip().upper()
+            if fnum_lookup:
+                user_match = (
+                    db.query(models.Users)
+                    .filter(func.upper(models.Users.fnum) == fnum_lookup)
                     .first()
                 )
-                if nom_match and getattr(nom_match, "email", None):
-                    officer_email = nom_match.email
+                if user_match and getattr(user_match, "email", None):
+                    officer_email = str(user_match.email).strip()
+                else:
+                    nom_match = (
+                        db.query(models.NominalRoll)
+                        .filter(func.upper(models.NominalRoll.f_num) == fnum_lookup)
+                        .first()
+                    )
+                    if nom_match and getattr(nom_match, "email", None):
+                        officer_email = str(nom_match.email).strip()
 
         if not officer_email and getattr(current_user, "email", None):
-            officer_email = current_user.email
+            officer_email = str(current_user.email).strip()
+
 
 
         sms_result = send_charge_office_desk_otp(

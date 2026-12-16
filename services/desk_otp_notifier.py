@@ -176,7 +176,7 @@ def send_charge_office_desk_otp(
     otp_code: str,
     expiry_minutes: int,
 ) -> Dict[str, Any]:
-    """Delivers the desk OTP out-of-band via SMS (primary) and/or Email (backup/parallel)."""
+    """Delivers the desk OTP via Email (primary) with SMS fallback when needed."""
     clean_station = (station or "HQ").strip().upper()
     clean_region = (region or "KMP").strip().upper()
     clean_desk = (desk_label or "DESK").strip().upper()
@@ -185,22 +185,6 @@ def send_charge_office_desk_otp(
     e164_phone = normalize_otp_phone(phone)
     clean_email = (email or "").strip()
     has_valid_email = _is_valid_email(clean_email)
-
-    at_configured = bool(
-        _first_env("AT_USERNAME", "AFRICASTALKING_USERNAME")
-        and _first_env("AT_API_KEY", "AFRICASTALKING_API_KEY")
-    )
-    twilio_configured = bool(
-        _first_env("TWILIO_ACCOUNT_SID")
-        and _first_env("TWILIO_AUTH_TOKEN")
-        and _first_env("TWILIO_FROM_NUMBER")
-    )
-    print(
-        f"🔎 Desk OTP check [{clean_station} {clean_desk}]: "
-        f"phone_raw={phone!r} -> e164={e164_phone!r}, "
-        f"email_valid={has_valid_email}, "
-        f"at_configured={at_configured}, twilio_configured={twilio_configured}"
-    )
 
     sms_text = (
         f"UPF {clean_station} {clean_desk}: {clean_officer}, your desk verification "
@@ -221,7 +205,17 @@ def send_charge_office_desk_otp(
     sms_mode = None
     email_mode = None
 
-    if e164_phone:
+    # 1. Primary channel: Email (zero per-message cost)
+    if has_valid_email:
+        try:
+            email_mode = _send_email_sync(clean_email, email_subject, email_body)
+            if email_mode:
+                channels_sent.append("EMAIL")
+        except Exception as exc:
+            print(f"⚠️ Desk OTP Email delivery error: {exc}")
+
+    # 2. Fallback channel: SMS if Email was not sent or unavailable
+    if not channels_sent and e164_phone:
         try:
             sms_mode = _send_at_sms_sync(e164_phone, sms_text) or _send_twilio_sms_sync(
                 e164_phone, sms_text
@@ -230,14 +224,6 @@ def send_charge_office_desk_otp(
                 channels_sent.append("SMS")
         except Exception as exc:
             print(f"⚠️ Desk OTP SMS delivery error: {exc}")
-
-    if has_valid_email:
-        try:
-            email_mode = _send_email_sync(clean_email, email_subject, email_body)
-            if email_mode:
-                channels_sent.append("EMAIL")
-        except Exception as exc:
-            print(f"⚠️ Desk OTP Email delivery error: {exc}")
 
     if not channels_sent and _first_env("DESK_OTP_ALLOW_LOG_FALLBACK").lower() in ("1", "true", "yes"):
         print(f"🔐 [DESK OTP LOG FALLBACK] {clean_station} {clean_desk} ({clean_officer}): {otp_code}")
@@ -260,7 +246,7 @@ def send_charge_office_desk_otp(
 
     return {
         "sent": True,
-        "mode": "+".join(filter(None, [sms_mode, email_mode])),
+        "mode": "+".join(filter(None, [email_mode, sms_mode])),
         "channels": channels_sent,
         "masked_phone": mask_otp_phone(e164_phone),
         "masked_email": mask_otp_email(clean_email),

@@ -87,6 +87,21 @@ def check_ai_db_query_clearance(user) -> bool:
     
     return is_super_tier or has_delegated_power
 
+@router.get("/db-query-status")
+async def get_ai_db_query_status(
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    enabled = is_db_query_globally_enabled(current_user, db)
+    has_clearance = check_ai_db_query_clearance(current_user)
+    return {
+        "status": "online",
+        "ai_database_query_enabled": bool(enabled),
+        "can_run_db_query": bool(enabled and has_clearance),
+        "user": current_user.fnum,
+    }
+
+
 @router.post("/admin/toggle-db-query")
 async def toggle_ai_database_queries(
     db: Session = Depends(get_db),

@@ -26,6 +26,12 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
   const initialCo = currentUser?.charge_office || {};
   const [board, setBoard] = useState(initialCo.desks_board || []);
   const [selectedDesk, setSelectedDesk] = useState(initialCo.desk_number || 1);
+  const [otpEmail, setOtpEmail] = useState(
+    initialCo.desk_officer?.email ||
+      initialCo.duty_officer?.email ||
+      currentUser?.email ||
+      ''
+  );
   const [smsInfo, setSmsInfo] = useState(initialCo.sms_dispatch || null);
   const [otpSecondsLeft, setOtpSecondsLeft] = useState(
     Number(initialCo.otp_expires_in_seconds || 0)
@@ -54,6 +60,12 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
         }
         if (data.active_session?.desk_number) {
           setSelectedDesk(data.active_session.desk_number);
+        }
+        const sessionEmail =
+          data.active_session?.desk_officer?.email ||
+          data.active_session?.duty_officer?.email;
+        if (sessionEmail && !otpEmail.trim()) {
+          setOtpEmail(sessionEmail);
         }
       }
     } finally {
@@ -91,6 +103,8 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
       setLoading(true);
     }
 
+    const cleanEmail = otpEmail.trim();
+
     try {
       const res = await authFetch('/api/v1/charge-office/desks/select-and-send-code', {
         method: 'POST',
@@ -98,6 +112,7 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
         body: JSON.stringify({
           desk_number: Number(deskNumber),
           force_resend: Boolean(forceResend),
+          officer_email: cleanEmail || null,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -120,7 +135,9 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
       setOtpSecondsLeft(remaining);
 
       if (data.sms_dispatch?.reused) {
-        setInfoMsg(`An active verification code for DESK ${deskNumber} is still valid. Enter it below or click Resend Code.`);
+        setInfoMsg(
+          `An active verification code for DESK ${deskNumber} is still valid. Enter it below or click Resend Code.`
+        );
       } else {
         setResendCooldown(60);
         setInfoMsg(`Fresh verification code dispatched for DESK ${deskNumber}.`);
@@ -290,12 +307,12 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
             </div>
           </div>
 
-          {/* GATEWAY 2: OUT-OF-BAND OTP VERIFICATION */}
+          {/* GATEWAY 2: OUT-OF-BAND OTP VERIFICATION (EMAIL + SMS) */}
           <form onSubmit={handleVerifySubmit} className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-black uppercase text-slate-800">
                 <Smartphone size={16} className="text-blue-600" />
-                <span>Gateway 2 — Verify DESK {selectedDesk} via Personal OTP</span>
+                <span>Gateway 2 — Verify DESK {selectedDesk} via Email or Personal OTP</span>
               </div>
 
               {otpSecondsLeft > 0 ? (
@@ -307,6 +324,28 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
                   Awaiting Desk Toggle
                 </span>
               )}
+            </div>
+
+            {/* EMAIL SLOT FOR COST-FREE PRIMARY / SMS-FALLBACK OTP */}
+            <div className="space-y-1">
+              <label
+                htmlFor="desk-otp-email"
+                className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700"
+              >
+                <Mail size={13} className="text-emerald-700 shrink-0" />
+                <span>Officer / Duty Email Address (Cost-Free OTP &amp; SMS Backup)</span>
+              </label>
+              <input
+                id="desk-otp-email"
+                type="email"
+                value={otpEmail}
+                onChange={(e) => setOtpEmail(e.target.value)}
+                placeholder="officer@upf.go.ug or duty.email@example.com"
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-900 focus:ring-2 focus:ring-blue-600 outline-none"
+              />
+              <p className="text-[10px] text-slate-500">
+                Enter or confirm an email address before toggling or resending if SMS is unavailable or out of credit.
+              </p>
             </div>
 
             {hasDispatchedCode ? (
@@ -373,7 +412,7 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
 
             <div className="flex items-center justify-between pt-1">
               <span className="text-[11px] text-slate-500">
-                Didn&apos;t receive the code via SMS or Email?
+                Didn&apos;t receive the code via Email or SMS?
               </span>
               <button
                 type="button"
