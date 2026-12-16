@@ -118,6 +118,35 @@ const buildThreads = (flatMsgs) => {
   });
 };
 
+const normalizeStationKey = (val) =>
+  String(val || '')
+    .replace(/<[^>]*>/g, '')
+    .trim()
+    .toUpperCase()
+    .replace(/\b(POLICE POST|POST|PP|OUTPOST|STATION|DIVISION|DIV|HQ)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const matchesStationOrSubPost = (msgStation, userStation) => {
+  if (!msgStation || !userStation) return false;
+  if (typeof isStationEquivalent === 'function' && isStationEquivalent(msgStation, userStation)) {
+    return true;
+  }
+
+  const a = normalizeStationKey(msgStation);
+  const b = normalizeStationKey(userStation);
+  if (!a || !b) return false;
+  if (a === b) return true;
+
+  const aTokens = a.split(' ').filter(Boolean);
+  const bTokens = b.split(' ').filter(Boolean);
+  const shorter = aTokens.length <= bTokens.length ? a : b;
+  const longer = aTokens.length <= bTokens.length ? b : a;
+
+  return new RegExp(`(^|\\s)${shorter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`).test(longer);
+};
+
+
 const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledgeComm, initialTab, onMarkAllRead }) => {
   const canBroadcast = ['ADMIN', 'SUPER_ADMIN', 'RPC', 'Deputy Commander', 'DEPUTY COMMANDER'].includes((currentUser?.role || '').toUpperCase()) ||
     (currentUser?.position || '').toUpperCase().includes('COMMANDER');
@@ -700,6 +729,27 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
     if (msg.replies && msg.replies.some(r => !r.acknowledged && r.sender_fnum !== currentUser?.fnum)) return true;
     return false;
   };
+
+const isMessageForCurrentChargeOfficeStation = (msg, user) => {
+  if (!msg || !user) return false;
+  if (msg.target_fnum && msg.target_fnum === user.fnum) return true;
+
+  const audience = String(msg.target_audience || msg.audience || 'ALL_USERS').trim().toUpperCase();
+  const msgStation = msg.target_station || msg.station;
+  const region = msg.target_region || msg.region;
+
+  if (audience === 'ALL_USERS' || audience === 'ALL' || audience === 'ALL_CHARGE_OFFICES') {
+    return true;
+  }
+  if (msgStation && matchesStationOrSubPost(msgStation, user.station)) {
+    return true;
+  }
+  if (audience === 'SPECIFIC_REGION' && typeof isStationEquivalent === 'function') {
+    return isStationEquivalent(region, user.region);
+  }
+  return false;
+};
+
 
   const handleMarkAllAsRead = async () => {
     try {
@@ -1436,21 +1486,24 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
                             className="bg-slate-50 px-5 py-3 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2 cursor-pointer"
                             onClick={() => handleOpenMessage(msg)}
                           >
-                            <div className="flex items-center space-x-3">
+                            <div className="flex items-center flex-wrap gap-2">
                               {isUnread && (
                                 <span className="w-2.5 h-2.5 bg-blue-600 rounded-full animate-pulse shadow-[0_0_5px_#2563eb] shrink-0"></span>
                               )}
                               <span className={`px-3 py-1 rounded-full text-[10px] uppercase font-extrabold border ${getPriorityStyle(msg.message_type)}`}>
-                                {msg.message_type.replace('_', ' ')}
+                                {String(msg.message_type || msg.category || 'GENERAL_INFO').replace(/_/g, ' ')}
                               </span>
                               <span className="text-[10px] font-bold text-slate-500 bg-slate-200 px-2 py-1 rounded border border-slate-300">
-                                TO: {msg.target_audience.replace('_', ' ')} {msg.target_audience === 'SPECIFIC_REGION' ? `(${msg.target_region})` : ''}
+                                TO: {String(msg.target_audience || 'ALL_USERS').replace(/_/g, ' ')}{' '}
+                                {msg.target_audience === 'SPECIFIC_REGION' && msg.target_region ? `(${msg.target_region})` : ''}
+                                {(msg.target_station || msg.station) ? ` • ${msg.target_station || msg.station}` : ''}
                               </span>
                             </div>
                             <div className="flex items-center text-xs font-bold text-slate-400">
                               <Clock size={14} className="mr-1"/> {msg.created_at}
                             </div>
                           </div>
+
 
                           <div 
                             className="p-5 cursor-pointer hover:bg-slate-50/50 transition-colors"
