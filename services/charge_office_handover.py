@@ -519,12 +519,14 @@ def get_station_nominal_candidates(db: Session, station: Optional[str]) -> List[
             phone_val = str(
                 getattr(r, "phone", getattr(r, "contact", getattr(r, "tel", ""))) or ""
             ).strip()
+            email_val = str(getattr(r, "email", "") or "").strip()
             candidates.append(
                 {
                     "fnum": fnum_val,
                     "rank": str(getattr(r, "rank", "") or "").strip().upper(),
                     "name": name_val,
                     "phone": phone_val,
+                    "email": email_val,
                     "position": str(getattr(r, "position", "") or "").strip().upper(),
                 }
             )
@@ -569,9 +571,20 @@ def lookup_nominal_officer(
                 "rank": clean_rank or cand["rank"] or "",
                 "name": clean_name or cand["name"],
                 "phone": clean_phone or cand.get("phone", ""),
+                "email": cand.get("email", ""),
                 "position": cand["position"],
                 "from_nominal_roll": True,
             }
+
+    return {
+        "fnum": clean_fnum,
+        "rank": clean_rank,
+        "name": clean_name,
+        "phone": clean_phone,
+        "email": "",
+        "position": "DUTY / SD DESK",
+        "from_nominal_roll": False,
+    }
 
     return {
         "fnum": clean_fnum,

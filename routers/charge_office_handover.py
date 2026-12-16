@@ -228,6 +228,10 @@ def select_desk_and_send_code(
                 if nom_match and getattr(nom_match, "email", None):
                     officer_email = nom_match.email
 
+        if not officer_email and getattr(current_user, "email", None):
+            officer_email = current_user.email
+
+
         sms_result = send_charge_office_desk_otp(
             phone=my_row.desk_officer_phone or "",
             email=officer_email,

@@ -18,7 +18,7 @@ from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, and_
 
-from fastapi import APIRouter, Depends, HTTPException, status, Form, UploadFile, File, Request, BackgroundTasks
+from fastapi import APIRouter, Body, Depends, HTTPException, status, Form, UploadFile, File, Request, BackgroundTasks
 from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema
 from pydantic import BaseModel
@@ -42,16 +42,6 @@ from services.charge_office_handover import (
 )
 
 from routers.activity_logger import record_neon_activity
-
-def log_independent_activity(logs_db: Session, fnum: str, action: str, module: str, details: str):
-    record_neon_activity(
-        logs_db=logs_db,
-        fnum=fnum,
-        action_type=action,
-        module=module,
-        target_id="AUTH_EVENT",
-        changes_summary=details,
-    )
 
 router = APIRouter()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
@@ -116,9 +106,12 @@ def validate_and_normalize_phone(phone_str: Optional[str]) -> Optional[str]:
         )
     return clean_phone
 
-def get_eat_time():
+def get_eat_datetime():
     eat_tz = pytz.timezone('Africa/Nairobi')
-    return datetime.now(eat_tz).strftime('%Y-%m-%d %H:%M:%S')
+    return datetime.now(eat_tz).replace(tzinfo=None)
+
+def get_eat_time():
+    return get_eat_datetime().strftime('%Y-%m-%d %H:%M:%S')
 
 def log_independent_activity(logs_db: Session, fnum: str, action: str, module: str, details: str):
     try:
@@ -127,13 +120,14 @@ def log_independent_activity(logs_db: Session, fnum: str, action: str, module: s
             action=str(action or "ACTION").strip().upper(),
             module=str(module or "GENERAL").strip().upper(),
             details=details,
-            created_at=get_eat_time()
+            created_at=get_eat_datetime()
         )
         logs_db.add(new_activity)
         logs_db.commit()
     except Exception as e:
         logs_db.rollback()
         print(f"⚠️ Neon Activity Log Failure [{action}]: {str(e)}")
+
 
 def _format_additional_personnel_summary(additional_personnel: Optional[List[Dict[str, Any]]]) -> str:
     if not additional_personnel or not isinstance(additional_personnel, list):
@@ -338,16 +332,21 @@ def get_current_user(
     if not is_lockdown_exempt(user):
         ConfigModel = getattr(models, 'SystemConfig', None)
         if ConfigModel:
-            user_reg = (user.region or "").strip().upper()
-            user_stn = (user.station or "").strip().upper()
-            active_locks = db.query(ConfigModel).filter(
-                ConfigModel.config_value == 'ACTIVE',
-                or_(
-                    ConfigModel.config_key == 'LOCKDOWN_SYSTEM',
-                    ConfigModel.config_key == f"LOCKDOWN_REGION_{user_reg}",
-                    ConfigModel.config_key == f"LOCKDOWN_STATION_{user_stn}"
-                )
-            ).all()
+            try:
+                user_reg = (user.region or "").strip().upper()
+                user_stn = (user.station or "").strip().upper()
+                active_locks = db.query(ConfigModel).filter(
+                    ConfigModel.config_value == 'ACTIVE',
+                    or_(
+                        ConfigModel.config_key == 'LOCKDOWN_SYSTEM',
+                        ConfigModel.config_key == f"LOCKDOWN_REGION_{user_reg}",
+                        ConfigModel.config_key == f"LOCKDOWN_STATION_{user_stn}"
+                    )
+                ).all()
+            except Exception as lock_err:
+                db.rollback()
+                print(f"⚠️ Non-fatal SystemConfig lockdown check error: {lock_err}")
+                active_locks = []
 
             if active_locks:
                 highest_lock = active_locks[0].config_key
@@ -1294,20 +1293,29 @@ def process_public_crash_bg(payload: PublicGlitchTelemetryPayload, user_identity
 
         CommModel = getattr(models, 'Admin_Communication', getattr(models, 'AdminCommunication', None))
         if CommModel:
-            auto_dispatch = CommModel(
-                msg_ref=f"UPF/OPS/PUBLIC-FAULT/{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                sender_fnum=user_identity,
-                sender_name=f"Portal Safeguard ({user_identity})",
-                target_audience="ADMINS_ONLY",
-                target_region="KMP HEADQUARTERS",
-                target_fnum="ROLE:SUPER_ADMIN,ROLE:ADMIN",
-                message_type="TECHNICAL_GLITCH_ALERT",
-                subject=f"⚠️ SIGN-IN FAULT DETECTED: {payload.current_page} [{user_identity}]",
-                message=glitch_summary,
-                status="ACTIVE",
-                created_at=uganda_now
-            )
-            db.add(auto_dispatch)
+            matched_sender = db.query(models.Users).filter(
+                func.trim(func.upper(models.Users.fnum)) == user_identity
+            ).first()
+            if not matched_sender:
+                matched_sender = db.query(models.Users).filter(
+                    func.upper(models.Users.role) == "SUPER_ADMIN"
+                ).first()
+
+            if matched_sender:
+                auto_dispatch = CommModel(
+                    msg_ref=f"UPF/OPS/PUBLIC-FAULT/{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    sender_fnum=matched_sender.fnum,
+                    sender_name=f"Portal Safeguard ({user_identity})",
+                    target_audience="ADMINS_ONLY",
+                    target_region="KMP HEADQUARTERS",
+                    target_fnum="ROLE:SUPER_ADMIN,ROLE:ADMIN",
+                    message_type="TECHNICAL_GLITCH_ALERT",
+                    subject=f"⚠️ SIGN-IN FAULT DETECTED: {payload.current_page} [{user_identity}]",
+                    message=glitch_summary,
+                    status="ACTIVE",
+                    created_at=uganda_now
+                )
+                db.add(auto_dispatch)
 
         db.commit()
 
@@ -1398,6 +1406,7 @@ def get_recipients_list(
 class SessionLogPayload(BaseModel):
     fnum: Optional[str] = None
     action: Optional[str] = "LOGIN"
+    module: Optional[str] = "SESSION_TELEMETRY"
     details: Optional[str] = "Session established"
 
 @router.post("/system/log-session")
@@ -1405,21 +1414,59 @@ class SessionLogPayload(BaseModel):
 @router.post("/activity-logs")
 @router.post("/api/v1/activity-logs")
 def log_frontend_session_activity(
-    payload: SessionLogPayload,
-    logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
+    request: Request,
+    payload: Optional[SessionLogPayload] = Body(default=None),
+    token: Optional[str] = Depends(oauth2_scheme),
 ):
+    if not token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header.split(" ", 1)[1]
+        elif request.cookies and "access_token" in request.cookies:
+            token = request.cookies.get("access_token")
+
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing session token")
+
     try:
+        decoded = jwt.decode(token, security.SECRET_KEY, algorithms=[security.ALGORITHM])
+        token_fnum = normalize_fnum(decoded.get("sub") or "")
+    except JWTError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
+
+    data = payload or SessionLogPayload()
+    target_fnum = token_fnum or normalize_fnum(data.fnum or "")
+    if not target_fnum:
+        return {"status": "skipped", "message": "Missing Force Number."}
+
+    logs_db_gen = None
+    logs_db = None
+    try:
+        logs_db_gen = get_logs_db()
+        logs_db = next(logs_db_gen)
         log_independent_activity(
             logs_db=logs_db,
-            fnum=current_user.fnum or payload.fnum,
-            action=payload.action,
-            module="SESSION_TELEMETRY",
-            details=payload.details
+            fnum=target_fnum,
+            action=data.action or "LOGIN",
+            module=data.module or "SESSION_TELEMETRY",
+            details=data.details or "Session established",
         )
         return {"status": "success", "message": "Session telemetry recorded."}
     except Exception as e:
+        print(f"⚠️ Non-fatal /system/log-session error for [{target_fnum}]: {e}")
         return {"status": "success", "message": "Telemetry received with minor notice."}
+    finally:
+        if logs_db_gen is not None:
+            try:
+                logs_db_gen.close()
+            except Exception:
+                pass
+        elif logs_db is not None:
+            try:
+                logs_db.close()
+            except Exception:
+                pass
+
 
 @router.post("/log-logout")
 @router.post("/api/auth/log-logout")
@@ -1427,21 +1474,30 @@ def log_frontend_session_activity(
 def log_user_logout(
     request: Request,
     token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(database.get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
     desk_sig = ""
     if is_charge_office_user(current_user):
+        raw_token = token
+        if not raw_token:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                raw_token = auth_header.split(" ", 1)[1]
+            elif request.cookies and "access_token" in request.cookies:
+                raw_token = request.cookies.get("access_token")
+
         co_jti = None
-        if token:
+        if raw_token:
             try:
-                co_jti = jwt.decode(token, security.SECRET_KEY, algorithms=[security.ALGORITHM]).get("co_jti")
+                co_jti = jwt.decode(raw_token, security.SECRET_KEY, algorithms=[security.ALGORITHM]).get("co_jti")
             except Exception:
                 co_jti = None
         current_sess = getattr(current_user, "_charge_office_session", None)
         if current_sess and current_sess.get("officer_signature"):
             desk_sig = f" [{current_sess['officer_signature']}]"
-        close_charge_office_session(current_user, co_jti, reason="LOGOUT")
+        close_charge_office_session(db, current_user, co_jti, reason="LOGOUT")
 
     log_independent_activity(
         logs_db=logs_db,
@@ -1451,8 +1507,6 @@ def log_user_logout(
         details=f"Officer {current_user.fnum}{desk_sig} {current_user.rank or ''} {current_user.name or ''} securely logged out.".strip()
     )
     return {"status": "success", "message": "Logout recorded."}
-
-
 
 @router.post("/log-timeout")
 @router.post("/api/auth/log-timeout")

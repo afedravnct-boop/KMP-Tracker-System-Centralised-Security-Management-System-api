@@ -239,6 +239,16 @@ def send_charge_office_desk_otp(
         except Exception as exc:
             print(f"⚠️ Desk OTP Email delivery error: {exc}")
 
+    if not channels_sent and _first_env("DESK_OTP_ALLOW_LOG_FALLBACK").lower() in ("1", "true", "yes"):
+        print(f"🔐 [DESK OTP LOG FALLBACK] {clean_station} {clean_desk} ({clean_officer}): {otp_code}")
+        return {
+            "sent": True,
+            "mode": "RENDER_LOG_FALLBACK",
+            "channels": ["SERVER_LOG"],
+            "masked_phone": mask_otp_phone(e164_phone),
+            "masked_email": mask_otp_email(clean_email),
+        }
+
     if not channels_sent:
         return {
             "sent": False,
