@@ -1,35 +1,43 @@
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from jose import jwt
-import hashlib
 from passlib.context import CryptContext
 
-# Security Constants
-# In a real production environment, keep SECRET_KEY in a hidden .env file
-SECRET_KEY = "your-super-secret-kmp-tracker-key" 
+# Security Constants (set SECRET_KEY in Render Environment Variables for production)
+SECRET_KEY = os.getenv("SECRET_KEY", "your-super-secret-kmp-tracker-key").strip()
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30  # 🟢 Single Source of Truth for system timeout
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
 
 # Password Hashing Configuration
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
+
+def _truncate_bcrypt_bytes(password: str) -> bytes:
+    """Safely enforces bcrypt's 72-byte UTF-8 limit without breaking ASCII hashes."""
+    return str(password or "").encode("utf-8")[:72]
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return pwd_context.verify(plain_password[:72], hashed_password)
+    if not plain_password or not hashed_password:
+        return False
+    try:
+        return pwd_context.verify(_truncate_bcrypt_bytes(plain_password), hashed_password)
+    except Exception:
+        return False
+
 
 def get_password_hash(password: str) -> str:
-    """Generates a secure hash for a new password."""
-    # Added [:72] to prevent bcrypt 500 error crashes
-    return pwd_context.hash(password[:72])
+    """Generates a secure bcrypt hash for a new password."""
+    return pwd_context.hash(_truncate_bcrypt_bytes(password))
+
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
-    """Generates the JWT token for React."""
+    """Generates the signed JWT token for React."""
     to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.now(timezone.utc) + expires_delta
-    else:
-        # 🟢 Fallback now safely uses the centralized constant
-        expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-        
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
+    now_utc = datetime.now(timezone.utc)
+    expire = now_utc + (
+        expires_delta if expires_delta else timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    )
+    to_encode.update({"iat": now_utc, "exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)

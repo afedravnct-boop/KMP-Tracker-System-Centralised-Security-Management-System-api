@@ -1312,7 +1312,13 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
                   setIsWorkspaceIdle(false);
 
                   try {
-                    const res = await authFetch('/api/v1/users/heartbeat', { method: 'POST' });
+                    const res = await authFetch('/api/v1/users/heartbeat', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        fnum: currentUser?.fnum,
+                        user_active: true
+                      })
+                    });
                     if (res.ok) {
                       const data = await res.json().catch(() => ({}));
                       const renewedToken = data.new_token || data.access_token || getAuthToken();
@@ -1323,6 +1329,7 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
                   } catch (err) {
                     console.warn('Session renewal ping failed:', err);
                   }
+
 
                   if (typeof onSessionContinued === 'function') {
                     onSessionContinued();
@@ -1355,7 +1362,8 @@ const DashboardLayout = ({
   users, 
   onRevokeUser, 
   onUpdateUserRole, 
-  adminCommsData
+  adminCommsData,
+  lastActivityRef
 }) => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showOnline, setShowOnline] = useState(false);
@@ -1377,10 +1385,30 @@ const DashboardLayout = ({
       if (document.hidden || heartbeatInFlightRef.current || Date.now() < backoffUntilRef.current) return;
       heartbeatInFlightRef.current = true;
       try {
-        const hb = await authFetch('/api/v1/users/heartbeat', { method: 'POST' });
+        const isRecentlyActive = !lastActivityRef
+          ? true
+          : (Date.now() - lastActivityRef.current) < 90000;
+
+        const hb = await authFetch('/api/v1/users/heartbeat', {
+          method: 'POST',
+          body: JSON.stringify({
+            fnum: currentUser?.fnum,
+            user_active: isRecentlyActive
+          })
+        });
 
         if (hb.status === 401) {
-          window.dispatchEvent(new Event('auth-expired'));
+          window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { reason: 'EXPIRED' } }));
+          return;
+        }
+
+        if (hb.status === 403) {
+          const errData = await hb.json().catch(() => ({}));
+          const detail = String(errData?.detail || '').toUpperCase();
+          if (detail.includes('REVOKED') || detail.includes('BLOCKED')) {
+            clearAuthSession();
+            window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { reason: 'REVOKED' } }));
+          }
           return;
         }
 
@@ -1389,12 +1417,15 @@ const DashboardLayout = ({
           return;
         }
 
-                if (hb.ok) {
-          const hbData = await hb.json();
+        if (hb.ok) {
+          const hbData = await hb.json().catch(() => ({}));
           if (hbData.new_token && currentUser?.fnum) {
             setAuthSession(hbData.new_token, currentUser.fnum);
           }
         }
+
+        // Skip presence roster fetch while the user is idle to reduce NeonDB load
+        if (!isRecentlyActive) return;
 
         const response = await authFetch('/api/v1/users/online');
         if (response.status === 429 || response.status >= 500) {
@@ -1415,7 +1446,8 @@ const DashboardLayout = ({
     syncHeartbeat();
     const heartbeatInterval = setInterval(syncHeartbeat, 45000);
     return () => clearInterval(heartbeatInterval);
-  }, [currentUser?.fnum]);
+  }, [currentUser?.fnum, lastActivityRef]);
+
 
   const lastLoggedRef = useRef({ page: null, time: 0 });
 
@@ -2202,6 +2234,21 @@ const App = () => {
   }, [setCurrentUser]);
 
   useEffect(() => {
+    const handleSessionExpired = () => {
+      clearAuthSession();
+      setCurrentUser(null);
+    };
+
+    window.addEventListener('industrial-auth-expired', handleSessionExpired);
+    window.addEventListener('auth-expired', handleSessionExpired);
+
+    return () => {
+      window.removeEventListener('industrial-auth-expired', handleSessionExpired);
+      window.removeEventListener('auth-expired', handleSessionExpired);
+    };
+  }, [setCurrentUser]);
+
+  useEffect(() => {
     const markActive = () => {
       lastActivityRef.current = Date.now();
     };
@@ -2219,7 +2266,6 @@ const App = () => {
     if (isChargeOfficeAccount(currentUser) && !currentUser?.is_desk_verified) return;
     const controller = new AbortController();
 
-
     const fetchAllData = async () => {
       if (document.hidden || !hasValidSession()) return;
       if (fetchInFlightRef.current || Date.now() < fetchBackoffUntilRef.current) return;
@@ -2230,7 +2276,6 @@ if (isUserIdle) return;
 if (forceReload) {
   fetchBackoffUntilRef.current = 0;
 }
-
 
       fetchInFlightRef.current = true;
       try {
@@ -3003,7 +3048,9 @@ if (forceReload) {
         onViewConsolidated={handleViewConsolidated} 
         onViewHRReport={handleViewHRReport} 
         onGenerateHRReport={handleGenerateHRReport}
+        lastActivityRef={lastActivityRef}
       >
+
         {isViewingConsolidated && (
           <ConsolidatedLedger 
             data={consolidatedData} 

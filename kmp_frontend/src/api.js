@@ -13,7 +13,7 @@ window.__kmp_global_telemetry = window.__kmp_global_telemetry || { console: [], 
 const crashReportGuard = { lastSent: 0, count: 0, inFlight: false };
 
 function shouldSendCrashReport(statusCode) {
-  if (statusCode === 429 || statusCode === 502 || statusCode === 503) return false;
+  if (statusCode < 500 || statusCode === 502 || statusCode === 503) return false;
   const now = Date.now();
   if (crashReportGuard.inFlight) return false;
   if (crashReportGuard.count >= 5) return false;
@@ -82,7 +82,16 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     : `${BASE_URL}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
 
   const isLogoutReq = url.includes('/log-logout');
+  const isTimeoutReq = url.includes('/log-timeout');
   const isHeartbeatReq = url.includes('/heartbeat');
+  const isTelemetryReq =
+    url.includes('/system/log-session') ||
+    url.includes('/activity-logs') ||
+    url.includes('/report-crash') ||
+    isTimeoutReq ||
+    isLogoutReq ||
+    isHeartbeatReq;
+
   const currentFNum = getAuthUserFNum();
   const currentToken = getAuthToken();
 
@@ -138,8 +147,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
       }
 
       if (
-        !url.includes('/report-crash') &&
-        !isHeartbeatReq &&
+        !isTelemetryReq &&
         response.status !== 401 &&
         shouldSendCrashReport(response.status)
       ) {
@@ -177,7 +185,7 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     window.__kmp_global_telemetry.network.push(dropMsg);
 
     console.warn("Network congestion or temporary blip intercepted. Holding execution:", networkError);
-    if (retries > 0 && !isLogoutReq && !isHeartbeatReq) {
+    if (retries > 0 && !isLogoutReq && !isHeartbeatReq && !isTelemetryReq) {
       await new Promise(resolve => setTimeout(resolve, 1500));
       return authFetch(endpoint, options, retries - 1);
     }
@@ -210,7 +218,14 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
     };
   }
 
-  if (response.status === 401 && !url.includes('/api/auth/login') && !isHeartbeatReq && !isLogoutReq) {
+  if (
+    response.status === 401 &&
+    !url.includes('/api/auth/login') &&
+    !url.includes('/charge-office/login') &&
+    !isHeartbeatReq &&
+    !isLogoutReq &&
+    !isTimeoutReq
+  ) {
     if (isRefreshing) {
       return new Promise((resolve, reject) => {
         failedQueue.push({ resolve, reject });
@@ -232,12 +247,27 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
           signal: activeSessionController.signal
         });
 
-        if (hbCheck.status === 401 || hbCheck.status === 403) {
+        if (hbCheck.status === 401) {
           isRefreshing = false;
-          processQueue(new Error("Revoked"));
-          console.warn("Hard Revocation Detected: User access has been terminated by command.");
+          processQueue(new Error("Session expired"));
+          console.warn("Session expired. Routing to secure login.");
           clearAuthSession();
-          window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url } }));
+          window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url, reason: 'EXPIRED' } }));
+          return response;
+        }
+
+        if (hbCheck.status === 403) {
+          const hbErr = await hbCheck.json().catch(() => ({}));
+          const hbDetail = String(hbErr?.detail || "").toUpperCase();
+          isRefreshing = false;
+          if (hbDetail.includes("REVOKED") || hbDetail.includes("BLOCKED")) {
+            processQueue(new Error("Revoked"));
+            console.warn("Hard Revocation Detected: User access has been terminated by command.");
+            clearAuthSession();
+            window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url, reason: 'REVOKED' } }));
+          } else {
+            processQueue(new Error("Access restricted"));
+          }
           return response;
         }
 
@@ -261,13 +291,13 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
 
     console.warn("Verified Session Expiration. Routing to secure lock.");
     clearAuthSession();
-    window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url } }));
+    window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url, reason: 'EXPIRED' } }));
     return response;
   }
 
   if (response.status === 403) {
     try {
-      const errData = await response.json();
+      const errData = await response.clone().json();
       const detailStr = (errData.detail || "").toUpperCase();
 
       if (detailStr.includes("LOCKDOWN")) {

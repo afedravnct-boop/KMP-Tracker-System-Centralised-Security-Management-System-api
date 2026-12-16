@@ -584,22 +584,6 @@ def get_secure_current_user(
 # ==========================================
 # 3. CORE SYSTEM ENDPOINTS (Users, Heartbeat, Audit Logs)
 # ==========================================
-@app.get("/api/v1/users")
-def get_all_active_users(db: Session = Depends(get_db), current_user: models.Users = Depends(get_current_user)):
-    try:
-        users = db.query(models.Users).filter(models.Users.is_approved == True).all()
-        return [
-            {
-                "fnum": u.fnum, "name": u.name, "rank": u.rank, "role": u.role, 
-                "station": u.station, "region": u.region, "division": u.division,
-                "position": u.position, "email": u.email, "phone": u.phone,
-                "ipps": u.ipps, "sex": u.sex, "profile_photo_path": u.profile_photo_path,
-                "permissions": u.permissions
-            } for u in users
-        ]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
 @app.get("/api/v1/audit-logs")
 def get_audit_logs(
     db: Session = Depends(get_db), 
@@ -758,6 +742,8 @@ def get_global_hr_requests_fallback(
 
 class HeartbeatPayload(BaseModel):
     fnum: Optional[str] = None
+    user_active: Optional[bool] = None  # None/True = active user (renew token), False = idle tab (do not renew)
+
 
 @app.get("/api/v1/users/heartbeat")
 @app.get("/api/v1/users/heartbeat/")
@@ -798,9 +784,11 @@ def heartbeat(
     user_status = (getattr(user, "status", "") or "").strip().upper()
     if not user.is_approved or user_role == "REVOKED" or user_status == "BLOCKED":
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
+            status_code=status.HTTP_403_FORBIDDEN,
             detail="Account access has been blocked or revoked by Command."
         )
+
+    is_user_active = True if (payload is None or payload.user_active is None) else bool(payload.user_active)
 
     try:
         eat_tz = pytz.timezone('Africa/Nairobi')
@@ -826,25 +814,23 @@ def heartbeat(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Charge Office shift ended or handed over. Please sign in again.",
                 )
-            desk_sess.last_seen_at = now_eat
+            if is_user_active:
+                desk_sess.last_seen_at = now_eat
 
         user.last_active_at = now_eat
         db.commit()
 
-        expire = (
-            datetime.utcnow() + timedelta(hours=12)
-            if co_jti
-            else datetime.utcnow() + timedelta(minutes=60)
-        )
-        token_claims = {"sub": str(user.fnum).strip().upper(), "exp": expire}
+        if not is_user_active:
+            return {"status": "idle", "user": user.fnum}
+
+        token_claims = {"sub": str(user.fnum).strip().upper()}
         for claim_key in ("co_jti", "co_desk", "desk_number", "account_type"):
             if jwt_data.get(claim_key) is not None:
                 token_claims[claim_key] = jwt_data[claim_key]
 
-        new_token = jwt.encode(
-            token_claims,
-            security.SECRET_KEY,
-            algorithm=security.ALGORITHM
+        new_token = security.create_access_token(
+            data=token_claims,
+            expires_delta=timedelta(hours=12) if co_jti else None,
         )
         return {"status": "alive", "user": user.fnum, "new_token": new_token}
     except HTTPException:
@@ -852,6 +838,7 @@ def heartbeat(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
+
 
 
 @app.get("/api/v1/users/online")
