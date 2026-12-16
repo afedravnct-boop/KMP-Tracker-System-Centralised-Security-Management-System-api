@@ -1,5 +1,6 @@
 # routers/charge_office_handover.py
 import hmac
+import json
 import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -169,6 +170,24 @@ def select_desk_and_send_code(
             "desks_board": build_station_desks_board(db, station, my_row.jti),
         }
 
+    duty_officer_data: Dict[str, Any] = {}
+    if getattr(my_row, "duty_officer_json", None):
+        try:
+            parsed_do = json.loads(my_row.duty_officer_json)
+            if isinstance(parsed_do, dict):
+                duty_officer_data = parsed_do
+        except Exception:
+            duty_officer_data = {}
+
+    target_phone = (
+        str(duty_officer_data.get("phone") or "").strip()
+        or str(my_row.desk_officer_phone or "").strip()
+    )
+    target_name = (
+        f"{duty_officer_data.get('rank') or my_row.duty_officer_rank or ''} "
+        f"{duty_officer_data.get('name') or my_row.duty_officer_name or ''}"
+    ).strip() or f"{my_row.desk_officer_rank or ''} {my_row.desk_officer_name or ''}".strip()
+
     same_desk = int(my_row.desk_number or 0) == int(payload.desk_number)
     has_live_otp = bool(
         my_row.otp_code and my_row.otp_expires_at and now_dt < my_row.otp_expires_at
@@ -184,7 +203,7 @@ def select_desk_and_send_code(
         sms_result = {
             "sent": True,
             "mode": "REUSED_ACTIVE_OTP",
-            "masked_phone": mask_phone(my_row.desk_officer_phone),
+            "masked_phone": mask_phone(target_phone),
             "reused": True,
         }
     else:
@@ -207,39 +226,47 @@ def select_desk_and_send_code(
         with _CHARGE_OFFICE_LOCK:
             _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
 
-        officer_email = (payload.officer_email or "").strip() or None
+        # 1. Email Priority: Gate Override -> Duty Officer -> Orderly Sgt -> Station Account
+        officer_email = (
+            (payload.officer_email or "").strip()
+            or str(duty_officer_data.get("email") or "").strip()
+            or None
+        )
 
         if not officer_email:
-            fnum_lookup = str(my_row.desk_officer_fnum or "").strip().upper()
-            if fnum_lookup:
+            for lookup_fnum in [
+                str(my_row.duty_officer_fnum or duty_officer_data.get("fnum") or "").strip().upper(),
+                str(my_row.desk_officer_fnum or "").strip().upper(),
+            ]:
+                if not lookup_fnum:
+                    continue
                 user_match = (
                     db.query(models.Users)
-                    .filter(func.upper(models.Users.fnum) == fnum_lookup)
+                    .filter(func.upper(models.Users.fnum) == lookup_fnum)
                     .first()
                 )
                 if user_match and getattr(user_match, "email", None):
                     officer_email = str(user_match.email).strip()
-                else:
-                    nom_match = (
-                        db.query(models.NominalRoll)
-                        .filter(func.upper(models.NominalRoll.f_num) == fnum_lookup)
-                        .first()
-                    )
-                    if nom_match and getattr(nom_match, "email", None):
-                        officer_email = str(nom_match.email).strip()
+                    break
+                nom_match = (
+                    db.query(models.NominalRoll)
+                    .filter(func.upper(models.NominalRoll.f_num) == lookup_fnum)
+                    .first()
+                )
+                if nom_match and getattr(nom_match, "email", None):
+                    officer_email = str(nom_match.email).strip()
+                    break
 
         if not officer_email and getattr(current_user, "email", None):
             officer_email = str(current_user.email).strip()
 
-
-
         sms_result = send_charge_office_desk_otp(
-            phone=my_row.desk_officer_phone or "",
+            phone=target_phone,
             email=officer_email,
             station=station,
             region=str(my_row.region or current_user.region or "KMP"),
             desk_label=my_row.desk_label,
-            officer_name=f"{my_row.desk_officer_rank or ''} {my_row.desk_officer_name or ''}".strip(),
+            officer_name=target_name,
             otp_code=otp_code,
             expiry_minutes=DESK_OTP_EXPIRY_MINUTES,
         )
@@ -250,7 +277,7 @@ def select_desk_and_send_code(
             db.commit()
             raise HTTPException(
                 status_code=503,
-                detail="Unable to deliver desk verification OTP via SMS or Email. Check gateway settings and officer contact details.",
+                detail="Unable to deliver desk verification OTP via Email or SMS. Check gateway settings and officer contact details.",
             )
 
     serialized = _serialize_desk_session(my_row)
@@ -263,6 +290,7 @@ def select_desk_and_send_code(
         "active_session": serialized,
         "desks_board": build_station_desks_board(db, station, my_row.jti),
     }
+
 
 
 @router.post("/desks/verify-code")

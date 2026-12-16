@@ -81,11 +81,13 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
   const [dutyOfficerName, setDutyOfficerName] = useState('');
   const [dutyOfficerPhone, setDutyOfficerPhone] = useState('');
   const [dutyCadence, setDutyCadence] = useState('DAILY DAY');
+  const [dutyOfficerEmail, setDutyOfficerEmail] = useState('');
   const [deskNumber, setDeskNumber] = useState('1');
   const [deskOfficerFnum, setDeskOfficerFnum] = useState('');
   const [deskOfficerRank, setDeskOfficerRank] = useState('');
   const [deskOfficerName, setDeskOfficerName] = useState('');
   const [deskOfficerPhone, setDeskOfficerPhone] = useState('');
+  const [deskOfficerEmail, setDeskOfficerEmail] = useState('');
   const [sdConstableFnum, setSdConstableFnum] = useState('');
   const [sdConstableRank, setSdConstableRank] = useState('');
   const [sdConstableName, setSdConstableName] = useState('');
@@ -438,10 +440,12 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
             desk_officer_rank: deskOfficerRank.trim().toUpperCase() || undefined,
             desk_officer_name: deskOfficerName.trim().toUpperCase() || undefined,
             desk_officer_phone: deskOfficerPhone.trim() || undefined,
+            desk_officer_email: deskOfficerEmail.trim() || undefined,
             duty_officer_fnum: dutyOfficerFnum.trim().toUpperCase() || undefined,
             duty_officer_rank: dutyOfficerRank.trim().toUpperCase() || undefined,
             duty_officer_name: dutyOfficerName.trim().toUpperCase() || undefined,
             duty_officer_phone: dutyOfficerPhone.trim() || undefined,
+            duty_officer_email: dutyOfficerEmail.trim() || undefined,
             duty_cadence: dutyCadence,
             sd_constable_fnum: sdConstableFnum.trim().toUpperCase() || undefined,
             sd_constable_rank: sdConstableRank.trim().toUpperCase() || undefined,
@@ -829,7 +833,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                   {mode === 'login' && isChargeOfficeInput && (
                     <div className="bg-amber-50 border border-amber-200 rounded-lg p-2 space-y-1.5 text-[11px]">
                       <div className="font-extrabold text-amber-900 uppercase tracking-wider text-[10px]">
-                        Charge Office Terminal & Shift Personnel (Orderly Sergeant Phone Required for Desk Verification)
+                        Charge Office Terminal & Shift Personnel (Duty Officer Email/Phone Primary for Desk Verification)
                       </div>
 
                       {/* Top Filters: Desk Terminal + Shift Cadence Side-by-Side */}
@@ -905,6 +909,13 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                             className="sm:col-span-3 py-1 px-2 border border-amber-300 rounded bg-white text-[11px] font-semibold"
                           />
                         </div>
+                        <input
+                          type="email"
+                          value={dutyOfficerEmail}
+                          onChange={(e) => setDutyOfficerEmail(e.target.value)}
+                          placeholder="Duty Officer Email (Primary Cost-Free OTP & SMS Backup)"
+                          className="w-full py-1 px-2 border border-emerald-400 rounded bg-emerald-50/40 text-[11px] font-semibold"
+                        />
                       </div>
 
                       {/* 2. Orderly Sergeant (NCO / Digital Signature) */}
@@ -942,6 +953,13 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
                             className="sm:col-span-3 py-1 px-2 border border-amber-300 rounded bg-white text-[11px] font-semibold"
                           />
                         </div>
+                        <input
+                          type="email"
+                          value={deskOfficerEmail}
+                          onChange={(e) => setDeskOfficerEmail(e.target.value)}
+                          placeholder="Orderly Sgt Email (Optional — Secondary Backup OTP)"
+                          className="w-full py-1 px-2 border border-amber-300 rounded bg-white text-[11px] font-semibold"
+                        />
                       </div>
 
                       {/* 3. SD Constables (2 Dedicated Slots) */}
