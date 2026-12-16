@@ -1,6 +1,6 @@
 // src/components/Statistics.jsx
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import { BarChart3, PlusCircle, Edit, AlertTriangle, CheckCircle, Sprout, Save, HardDrive, X, Car, Flame, Info } from 'lucide-react';
+import { BarChart3, PlusCircle, Edit, AlertTriangle, CheckCircle, Sprout, Save, HardDrive, X, Car, Flame, Info, Home } from 'lucide-react';
 import { authFetch, hasValidSession } from './api';
 
 const REGIONAL_HIERARCHY = {
@@ -138,7 +138,7 @@ const AccountabilityGuide = () => (
   </div>
 );
 
-const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, setSidebarOpen, isReadOnlyObserver }) => {
+const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, setSidebarOpen, isReadOnlyObserver, setCurrentPage }) => {
   const userRoleClean = cleanStr(currentUser?.role);
   const userPosClean = cleanStr(currentUser?.position);
   const userRegClean = cleanStr(currentUser?.region);
@@ -153,7 +153,71 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
   const canViewGlobalLevel = propCanViewGlobal || isGlobalTier || isKmpSystemManager || isKmpSpecialist;
   const isRegionalCommand = ['RPC', 'DEPUTY_RPC', 'SYSTEM_MANAGER', 'ASSISTANT_SYSTEM_MANAGER', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN'].includes(userRoleClean) && !canViewGlobalLevel;
   const isCommandOrHR = isGlobalTier || isKmpSystemManager || isRegionalCommand || userPosClean.includes('HR');
-  const canEditRecords = (isCommandOrHR || currentUser?.permissions?.upload_hr === true || currentUser?.permissions?.log_crime === true) && !isReadOnlyObserver;
+
+  const isChargeOfficeDesk =
+    ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(userRoleClean) ||
+    userPosClean.includes('CHARGE OFFICE') ||
+    cleanStr(currentUser?.fnum).startsWith('CO-') ||
+    cleanStr(currentUser?.fnum).startsWith('CO_');
+
+  const canEditRecords = (isCommandOrHR || isChargeOfficeDesk || currentUser?.permissions?.upload_hr === true || currentUser?.permissions?.log_crime === true) && !isReadOnlyObserver;
+
+  const [deskHandoff, setDeskHandoff] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed?.from_charge_office && (!parsed.target_page || parsed.target_page === 'statistics')) {
+        return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    const handleDeskHandoff = (e) => {
+      const detail = e?.detail;
+      if (detail?.from_charge_office && (!detail.target_page || detail.target_page === 'statistics')) {
+        setDeskHandoff(detail);
+      }
+    };
+    window.addEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+    return () => window.removeEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+  }, []);
+
+  const activeDeskSignature =
+    deskHandoff?.officer_signature ||
+    deskHandoff?.created_by_account ||
+    currentUser?.charge_office?.officer_signature ||
+    '';
+
+  const resolvedActorLabel = activeDeskSignature
+    ? String(activeDeskSignature).trim()
+    : `${currentUser.name} (${currentUser.fnum})`;
+
+  const handleReturnDashboard = useCallback(() => {
+    let returnTarget = isChargeOfficeDesk ? 'charge_office_handover' : 'home';
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.from_charge_office) {
+          returnTarget =
+            parsed.return_page === 'charge-office'
+              ? 'charge_office_handover'
+              : (parsed.return_page || 'charge_office_handover');
+        }
+      }
+      sessionStorage.removeItem('kmp_charge_office_desk_handoff');
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof setCurrentPage === 'function') {
+      setCurrentPage(returnTarget);
+    }
+  }, [isChargeOfficeDesk, setCurrentPage]);
 
   const [operation, setOperation] = useState('new');
   const [notification, setNotification] = useState(null);
@@ -193,6 +257,16 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
   }, [statsDomain, userRegClean, currentUser.station, currentUser.region, filterRegion, filterStation, canViewGlobalLevel, isRegionalCommand]);
 
   const [formData, setFormData] = useState(getInitialFormData());
+
+  useEffect(() => {
+    if (!deskHandoff || operation !== 'new') return;
+    setFormData((prev) => ({
+      ...prev,
+      region: deskHandoff.region ? cleanStr(deskHandoff.region) : prev.region,
+      station: deskHandoff.station ? cleanStr(deskHandoff.station) : prev.station,
+    }));
+  }, [deskHandoff, operation]);
+
   const [agricFormData, setAgricFormData] = useState({
     agric_crime_report: '',
     number_count_label: '',
@@ -624,7 +698,7 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
         region: activeRegion,
         station: activeStation,
         sn: exactNextSN,
-        last_updated_by: `${currentUser.name} (${currentUser.fnum})`
+        last_updated_by: resolvedActorLabel
       };
 
       if (statsDomain === 'ACCIDENTS') {
@@ -686,7 +760,7 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
         ...formData,
         region: activeRegion,
         station: activeStation,
-        last_updated_by: `${currentUser.name} (${currentUser.fnum})`
+        last_updated_by: resolvedActorLabel
       };
 
       if (statsDomain === 'ACCIDENTS') {
@@ -859,6 +933,26 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
   return (
     <div className="p-3 sm:p-6 max-w-[1600px] mx-auto space-y-6 relative z-10 dark:text-slate-100 font-[Tahoma]">
       <div className="text-center mb-6 flex flex-col items-center">
+        {typeof setCurrentPage === 'function' && (
+          <div className="w-full flex justify-between items-center mb-2 gap-2">
+            <button
+              type="button"
+              onClick={handleReturnDashboard}
+              className="px-3 py-1.5 bg-slate-900 hover:bg-blue-700 text-white rounded-lg text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 shadow-sm cursor-pointer transition-colors"
+            >
+              <Home size={14} className="text-amber-400" />
+              {deskHandoff?.from_charge_office || isChargeOfficeDesk
+                ? 'Charge Office Dashboard'
+                : 'Home Dashboard'}
+            </button>
+
+            {activeDeskSignature && (
+              <span className="bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 text-[10px] font-black px-2.5 py-1 rounded-full uppercase tracking-wider">
+                Active Desk: {activeDeskSignature}
+              </span>
+            )}
+          </div>
+        )}
         <img src="/upf_badge.png" alt="UPF Logo" className="w-14 h-14 mb-2 object-contain contrast-200 brightness-75 drop-shadow-sm"/>
         <h1 className="text-xl sm:text-2xl font-black text-gray-700 dark:text-slate-100 tracking-tight">
           {getDomainTitle()}

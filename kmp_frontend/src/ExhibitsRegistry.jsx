@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { 
   Shield, PlusCircle, Edit, Search, X, AlertTriangle, CheckCircle, 
-  Filter, Save, Truck, Loader2, Lock, RefreshCw, Box, HardDrive, Camera
+  Filter, Save, Truck, Loader2, Lock, RefreshCw, Box, HardDrive, Camera, Home
 } from 'lucide-react';
 import { stripHtmlTags } from "./helpers";
 import { authFetch, hasValidSession } from './api';
@@ -83,7 +83,7 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
   );
 };
 
-const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen = () => {}, isReadOnlyObserver = false }) => {
+const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen = () => {}, isReadOnlyObserver = false, setCurrentPage }) => {
   const [serverExhibits, setServerExhibits] = useState([]);
   const [isFetching, setIsFetching] = useState(false);
   const [operation, setOperation] = useState('new');
@@ -107,6 +107,69 @@ const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen =
   const canViewGlobalActive = canViewGlobalLevel;
   
   const isRegionalCommand = ['RPC', 'DEPUTY_RPC', 'SYSTEM_MANAGER', 'ASSISTANT_SYSTEM_MANAGER', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN', 'STATION_ADMIN', 'DIVISION_ADMIN'].includes(userRoleClean) && !canViewGlobalLevel;
+
+  const isChargeOfficeDesk =
+    ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(userRoleClean) ||
+    userPosClean.includes('CHARGE OFFICE') ||
+    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO-') ||
+    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO_');
+
+  const [deskHandoff, setDeskHandoff] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed?.from_charge_office && (!parsed.target_page || parsed.target_page === 'exhibits')) {
+        return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    const handleDeskHandoff = (e) => {
+      const detail = e?.detail;
+      if (detail?.from_charge_office && (!detail.target_page || detail.target_page === 'exhibits')) {
+        setDeskHandoff(detail);
+      }
+    };
+    window.addEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+    return () => window.removeEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+  }, []);
+
+  const activeDeskSignature =
+    deskHandoff?.officer_signature ||
+    deskHandoff?.created_by_account ||
+    currentUser?.charge_office?.officer_signature ||
+    '';
+
+  const resolvedActorLabel = activeDeskSignature
+    ? stripHtmlTags(activeDeskSignature)
+    : `${stripHtmlTags(currentUser?.name || '')} (${stripHtmlTags(currentUser?.fnum || '')})`;
+
+  const handleReturnDashboard = useCallback(() => {
+    let returnTarget = isChargeOfficeDesk ? 'charge_office_handover' : 'home';
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.from_charge_office) {
+          returnTarget =
+            parsed.return_page === 'charge-office'
+              ? 'charge_office_handover'
+              : (parsed.return_page || 'charge_office_handover');
+        }
+      }
+      sessionStorage.removeItem('kmp_charge_office_desk_handoff');
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof setCurrentPage === 'function') {
+      setCurrentPage(returnTarget);
+    }
+  }, [isChargeOfficeDesk, setCurrentPage]);
 
   const [filterRegion, setFilterRegion] = useState(canViewGlobalActive ? 'ALL REGIONS' : userRegClean);
   const [filterStation, setFilterStation] = useState((canViewGlobalActive || isRegionalCommand) ? 'ALL STATIONS' : stripHtmlTags(currentUser?.station || '').toUpperCase());
@@ -169,15 +232,42 @@ const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen =
     unit_responsible: 'CID',
     assorted_items: 'NIL',
     comment: 'NIL',
-    photo_url: '', // 🟢 NEW: Added photo tracking state
+    photo_url: '',
     region: userRegClean,
     station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
     impounded_by_fnum: stripHtmlTags(currentUser?.fnum || ''),
     impounded_by_rank: stripHtmlTags(currentUser?.rank || ''),
     impounded_by_name: stripHtmlTags(currentUser?.name || ''),
     date_cleared: '',
-    entered_by: `${stripHtmlTags(currentUser?.name || '')} (${stripHtmlTags(currentUser?.fnum || '')})`
+    entered_by: resolvedActorLabel
   });
+
+  useEffect(() => {
+    if (!deskHandoff || operation !== 'new') return;
+    setFormData((prev) => {
+      const next = {
+        ...prev,
+        region: deskHandoff.region ? stripHtmlTags(deskHandoff.region).toUpperCase() : prev.region,
+        station: deskHandoff.station ? stripHtmlTags(deskHandoff.station).toUpperCase() : prev.station,
+        entered_by: resolvedActorLabel,
+      };
+      if (deskHandoff.sd_ref && !prev.case_no_value) {
+        const rawRef = stripHtmlTags(deskHandoff.sd_ref).trim().toUpperCase();
+        const basePrefixes = ['SD REF', 'CRB', 'TAR', 'GEF', 'DEF'];
+        const matchingBase = basePrefixes.find((p) => rawRef.startsWith(p));
+        if (matchingBase) {
+          let val = rawRef.substring(matchingBase.length).trim();
+          if (val.startsWith(':') || val.startsWith('-')) val = val.substring(1).trim();
+          next.case_no_prefix = `${matchingBase}:`;
+          next.case_no_value = val;
+        } else {
+          next.case_no_prefix = 'SD REF:';
+          next.case_no_value = rawRef;
+        }
+      }
+      return next;
+    });
+  }, [deskHandoff, operation, resolvedActorLabel]);
 
   // 🟢 NEW: Intercept URL parameters from CrimeIncidentRegistry cross-link
   useEffect(() => {
@@ -269,13 +359,15 @@ const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen =
       assorted_items: 'NIL',
       comment: 'NIL',
       photo_url: '',
-      region: userRegClean,
-      station: stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
+      region: deskHandoff?.region ? stripHtmlTags(deskHandoff.region).toUpperCase() : userRegClean,
+      station: deskHandoff?.station
+        ? stripHtmlTags(deskHandoff.station).toUpperCase()
+        : stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || ''),
       impounded_by_fnum: stripHtmlTags(currentUser?.fnum || ''),
       impounded_by_rank: stripHtmlTags(currentUser?.rank || ''),
       impounded_by_name: stripHtmlTags(currentUser?.name || ''),
       date_cleared: '',
-      entered_by: `${stripHtmlTags(currentUser?.name || '')} (${stripHtmlTags(currentUser?.fnum || '')})`
+      entered_by: resolvedActorLabel
     });
     setCustomStatusInput('');
     setIsCustomUnit(false);
@@ -372,7 +464,7 @@ const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen =
       status: finalStatus,
       unit_responsible: finalUnit,
       region: getOfficialRegionForStation(formData.station, formData.region),
-      entered_by: `${currentUser.name} (${currentUser.fnum})`,
+      entered_by: resolvedActorLabel,
       timestamp: new Date().toISOString(),
       date_cleared: formData.date_cleared === '' ? null : formData.date_cleared
     };
@@ -556,11 +648,31 @@ const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen =
             </p>
           </div>
         </div>
-        {isReadOnlyObserver && (
-          <span className="bg-amber-500/20 text-amber-300 border border-amber-500/40 text-xs font-black px-3 py-1.5 rounded-lg flex items-center">
-            <Lock size={13} className="mr-1.5"/> Read-Only Mode Active
-          </span>
-        )}
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {activeDeskSignature && (
+            <span className="bg-emerald-900/90 text-emerald-200 border border-emerald-500/50 text-[10px] font-black px-2.5 py-1.5 rounded-lg uppercase tracking-wider">
+              Active Desk: {activeDeskSignature}
+            </span>
+          )}
+          {isReadOnlyObserver && (
+            <span className="bg-amber-500/20 text-amber-300 border border-amber-500/40 text-xs font-black px-3 py-1.5 rounded-lg flex items-center">
+              <Lock size={13} className="mr-1.5"/> Read-Only Mode Active
+            </span>
+          )}
+          {typeof setCurrentPage === 'function' && (
+            <button
+              type="button"
+              onClick={handleReturnDashboard}
+              className="px-3.5 py-2 bg-slate-900 hover:bg-emerald-800 text-white rounded-lg text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 border border-emerald-700 shadow-sm cursor-pointer transition-colors"
+            >
+              <Home size={14} className="text-amber-400" />
+              {deskHandoff?.from_charge_office || isChargeOfficeDesk
+                ? 'Charge Office Dashboard'
+                : 'Home Dashboard'}
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5">
@@ -720,7 +832,7 @@ const ExhibitsRegistry = ({ currentUser, canViewGlobal = false, setSidebarOpen =
                   <div>
                     <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Station *</label>
                     <select name="station" value={formData.station} onChange={handleInputChange} disabled={!(canViewGlobalLevel || isRegionalCommand)} className="w-full border rounded-lg p-2 font-bold bg-white dark:bg-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-emerald-500 disabled:opacity-50">
-                      {(canViewGlobalLevel || isRegionalCommand) ? (REGIONAL_HIERARCHY[formData.region] || []).map(stn => <option key={stn} value={stn}>{stn}</option>) : <option value={userRegClean}>{stripHtmlTags(currentUser?.station || '')}</option>}
+                      {(canViewGlobalLevel || isRegionalCommand) ? (REGIONAL_HIERARCHY[formData.region] || []).map(stn => <option key={stn} value={stn}>{stn}</option>) : <option value={stripHtmlTags(currentUser?.station || '')}>{stripHtmlTags(currentUser?.station || '')}</option>}
                     </select>
                   </div>
                 </div>

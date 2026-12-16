@@ -1,5 +1,5 @@
 // src/components/Admin_Communication.jsx
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Send, Mail, AlertTriangle, CheckCircle, RadioReceiver, Users, Shield, Inbox, Filter, Clock, ArrowLeft, Eye, X, Edit3, UserPlus, Reply, CornerDownRight, Wrench, Search, Loader2 } from 'lucide-react';
 import { isStationEquivalent, stripHtmlTags } from './helpers';
 import ReactQuill from 'react-quill-new';
@@ -54,7 +54,6 @@ if (typeof window !== 'undefined' && !window._telemetryHooked) {
 
 const autoCapitalizeSentences = (str) => {
   if (!str) return str;
-  // Capitalizes the first letter of the string and any letter following a punctuation mark (. ! ?) followed by spaces
   return str.replace(/(^\s*|[.!?]\s+)([a-z])/g, (match, separator, letter) => {
     return separator + letter.toUpperCase();
   });
@@ -139,6 +138,68 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
 
   const isCurrentChargeOffice = isChargeOfficeUser(currentUser);
 
+  const [deskHandoff, setDeskHandoff] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        parsed?.from_charge_office &&
+        (!parsed.target_page || parsed.target_page === 'Admin_Communication')
+      ) {
+        return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    const handleDeskHandoff = (e) => {
+      const detail = e?.detail;
+      if (
+        detail?.from_charge_office &&
+        (!detail.target_page || detail.target_page === 'Admin_Communication')
+      ) {
+        setDeskHandoff(detail);
+      }
+    };
+    window.addEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+    return () => window.removeEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+  }, []);
+
+  const activeDeskSignature =
+    deskHandoff?.officer_signature ||
+    deskHandoff?.created_by_account ||
+    currentUser?.charge_office?.officer_signature ||
+    '';
+
+  const resolvedSenderName = activeDeskSignature
+    ? stripHtmlTags(activeDeskSignature)
+    : currentUser?.name;
+
+  const handleReturnDashboard = useCallback(() => {
+    let returnTarget = isCurrentChargeOffice ? 'charge_office_handover' : 'home';
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.from_charge_office) {
+          returnTarget =
+            parsed.return_page === 'charge-office'
+              ? 'charge_office_handover'
+              : (parsed.return_page || 'charge_office_handover');
+        }
+      }
+      sessionStorage.removeItem('kmp_charge_office_desk_handoff');
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof setCurrentPage === 'function') {
+      setCurrentPage(returnTarget);
+    }
+  }, [isCurrentChargeOffice, setCurrentPage]);
 
   const [unreadInboxCount, setUnreadInboxCount] = useState(0);
 
@@ -301,7 +362,6 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
         targetRegion: (value === 'SPECIFIC_REGION' || value === 'REGION_CHARGE_OFFICES') ? 'KMP NORTH' : 'ALL',
         targetFnum: [] 
       });
-
     } else if (name === 'subject') {
       setFormData({ ...formData, subject: autoCapitalize(value) });
     } else {
@@ -344,7 +404,6 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
     if (selectedCategoryFilter === 'KMP_HQ' && !region.includes("KMP HEADQUARTERS")) return false;
     if (selectedCategoryFilter === 'FIELD_COMMAND' && (region.includes("HEADQUARTERS") || isTargetCO)) return false;
 
-    
     if (selectedRegionFilter !== 'ALL') {
       const belongsToTargetRegion = region === selectedRegionFilter || 
                                    (REGIONAL_HIERARCHY[selectedRegionFilter] && REGIONAL_HIERARCHY[selectedRegionFilter].some(s => isStationEquivalent(s, station)));
@@ -397,7 +456,7 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
         },
         body: JSON.stringify({
           sender_fnum: currentUser.fnum, 
-          sender_name: currentUser.name, 
+          sender_name: resolvedSenderName, 
           target_audience: isTechnicalGlitch ? 'SPECIFIC_USER' : formData.targetAudience,
           target_region: formData.targetRegion, 
           target_fnum: isTechnicalGlitch ? [] : formData.targetFnum, 
@@ -414,7 +473,6 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
           throw new Error(errorMsg);
       }
 
-      // 🟢 Capture response data and check for commander leave / absence advisories
       const resData = await response.json().catch(() => ({}));
       const successMessage = resData.absence_advisory 
         ? `✅ Dispatched with Notice: ${resData.absence_advisory}`
@@ -555,7 +613,6 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
           });
         }
         else if ((audience === 'SPECIFIC_USER' || audience === 'MY_ADMIN_TIERS') && msg.target_fnum) {
-
             let targetFnumsArray = [];
             if (Array.isArray(msg.target_fnum)) {
                 targetFnumsArray = msg.target_fnum;
@@ -592,18 +649,7 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
     setExpandedMsgs(prev => ({ ...prev, [msg.id]: willExpand }));
 
     const isSender = msg.sender_fnum === currentUser?.fnum;
-    
-    let isIntendedRecipient = false;
-    const userReg = (currentUser?.region || '').toUpperCase();
-    const userStn = (currentUser?.station || '').toUpperCase();
 
-    if (msg.target_audience === 'ALL_USERS' || msg.target_audience === 'ALL') isIntendedRecipient = true;
-    else if (msg.target_audience === 'SPECIFIC_USER' && msg.target_fnum && msg.target_fnum.includes(currentUser?.fnum)) isIntendedRecipient = true;
-    else if (msg.target_audience === 'SPECIFIC_REGION' && (msg.target_region === userReg || (REGIONAL_HIERARCHY[msg.target_region] && REGIONAL_HIERARCHY[msg.target_region].some(s => isStationEquivalent(s, userStn))))) isIntendedRecipient = true;
-    else if (msg.target_audience === 'ADMINS_ONLY' && ['ADMIN', 'SUPER_ADMIN'].includes(currentUser?.role)) isIntendedRecipient = true;
-    else if (msg.target_audience === 'RPC_ONLY' && (['RPC', 'ADMIN', 'SUPER_ADMIN'].includes(currentUser?.role) || (currentUser?.position || '').toUpperCase().includes('RPC'))) isIntendedRecipient = true;
-
-    // 🟢 Fix: Acknowledge message if unread, and ensure local state permanently reflects acknowledged: true
     if (willExpand && !isSender && (isUnreadCheck(msg) || !msg.acknowledged)) {
       try {
         const token = sessionStorage.getItem('kmp_authToken');
@@ -629,7 +675,6 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
            });
         }
         
-        // 🟢 Robust Recursive State Updater
         const markAllReadRecursive = (item) => {
            if (idsToAcknowledge.includes(item.id) || item.id === msg.id) {
               return { ...item, acknowledged: true, replies: (item.replies || []).map(markAllReadRecursive) };
@@ -650,7 +695,6 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
     }
   };
 
-  // Helper to check if a threaded message or any of its unread replies are unread
   const isUnreadCheck = (msg) => {
     if (!msg.acknowledged && msg.sender_fnum !== currentUser?.fnum) return true;
     if (msg.replies && msg.replies.some(r => !r.acknowledged && r.sender_fnum !== currentUser?.fnum)) return true;
@@ -754,7 +798,7 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
     }
   };
 
-const normalizeMessageCategory = (msg) => {
+  const normalizeMessageCategory = (msg) => {
     const rawType = String(msg?.message_type || '').trim().toUpperCase();
     const rawSubj = String(msg?.subject || '').trim().toUpperCase();
 
@@ -792,7 +836,6 @@ const normalizeMessageCategory = (msg) => {
     { key: 'CRITICAL_ALERT', label: '🚨 Critical Alerts', activeClass: 'bg-red-600 text-white shadow' },
   ];
 
-  // Exact unread count per category (Inbox only)
   const getUnreadCountForCategory = (catKey) => {
     return inboxMessages.filter((msg) => {
       if (!isUnreadCheck(msg)) return false;
@@ -870,7 +913,7 @@ const normalizeMessageCategory = (msg) => {
 
       <div className="bg-white rounded-xl shadow-lg border border-gray-200 overflow-hidden">
         
-        <div className="bg-slate-900 px-6 py-4 flex items-center justify-between text-white">
+        <div className="bg-slate-900 px-6 py-4 flex flex-wrap items-center justify-between gap-3 text-white">
           <div className="flex items-center">
             <RadioReceiver className="w-6 h-6 mr-3 text-green-400 animate-pulse" />
             <div>
@@ -879,13 +922,26 @@ const normalizeMessageCategory = (msg) => {
             </div>
           </div>
 
-          <button
-            onClick={() => setCurrentPage('home')} 
-            className="flex items-center space-x-2 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white px-4 py-2.5 rounded-lg text-sm font-bold transition-all border border-slate-700 shadow-sm shrink-0 cursor-pointer"
-          >
-            <ArrowLeft size={16} />
-            <span>Return to Dashboard</span>
-          </button>
+          <div className="flex items-center gap-3 flex-wrap">
+            {activeDeskSignature && (
+              <span className="bg-emerald-950/80 text-emerald-300 border border-emerald-700 text-[10px] font-black px-2.5 py-1 rounded-full uppercase tracking-wider">
+                Active Desk: {activeDeskSignature}
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={handleReturnDashboard}
+              className="flex items-center space-x-2 bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white px-4 py-2.5 rounded-lg text-sm font-bold transition-all border border-slate-700 shadow-sm shrink-0 cursor-pointer"
+            >
+              <ArrowLeft size={16} />
+              <span>
+                {deskHandoff?.from_charge_office || isCurrentChargeOffice
+                  ? 'Charge Office Dashboard'
+                  : 'Return to Dashboard'}
+              </span>
+            </button>
+          </div>
         </div>
 
         <div className="flex border-b border-gray-200 bg-slate-50 overflow-x-auto">
@@ -897,17 +953,17 @@ const normalizeMessageCategory = (msg) => {
           </button>
           
           <button 
-  onClick={() => handleTabSwitch('inbox')} 
-  className={`flex-1 py-4 px-4 font-bold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'inbox' ? 'bg-white border-b-2 border-blue-600 text-blue-700 shadow-sm' : 'text-gray-500 hover:bg-gray-100'}`}
->
-  <Inbox className="w-5 h-5 mr-2" /> 
-  <span>Command Inbox</span>
-  {unreadInboxCount > 0 && (
-    <span className="ml-2 bg-red-600 text-white text-[11px] font-black px-2 py-0.5 rounded-full shadow-sm animate-pulse">
-      {unreadInboxCount} new
-    </span>
-  )}
-</button>
+            onClick={() => handleTabSwitch('inbox')} 
+            className={`flex-1 py-4 px-4 font-bold flex items-center justify-center transition-all min-w-max cursor-pointer ${activeTab === 'inbox' ? 'bg-white border-b-2 border-blue-600 text-blue-700 shadow-sm' : 'text-gray-500 hover:bg-gray-100'}`}
+          >
+            <Inbox className="w-5 h-5 mr-2" /> 
+            <span>Command Inbox</span>
+            {unreadInboxCount > 0 && (
+              <span className="ml-2 bg-red-600 text-white text-[11px] font-black px-2 py-0.5 rounded-full shadow-sm animate-pulse">
+                {unreadInboxCount} new
+              </span>
+            )}
+          </button>
 
           <button 
             onClick={() => handleTabSwitch('outbox')} 
@@ -1006,35 +1062,6 @@ const normalizeMessageCategory = (msg) => {
                         )}
                         {canBroadcast && (
                           <option value="ASSIGNMENT">Appointments / Assignments (Yellow)</option>
-                        )}
-                        <option value="DIRECT_MESSAGE">Direct Inquiry (Purple)</option>
-                        <option value="COMPLAINT_GRIEVANCE">Complaint / Grievance (Orange)</option>
-                      </select>
-                    </div>
-
-
-                    {formData.targetAudience === 'SPECIFIC_REGION' && (
-                      <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
-                        <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Select Region</label>
-                        <select name="targetRegion" value={formData.targetRegion} onChange={handleInputChange} className="w-full p-2.5 bg-white border border-slate-300 rounded-md font-bold text-slate-700 outline-none">
-                          <option value="KMP NORTH">KMP NORTH</option>
-                          <option value="KMP EAST">KMP EAST</option>
-                          <option value="KMP SOUTH">KMP SOUTH</option>
-                          <option value="KMP HEADQUARTERS">KMP HEADQUARTERS</option>
-                          <option value="POLICE HEADQUARTERS">POLICE HEADQUARTERS</option>
-                        </select>
-                      </div>
-                    )}
-
-                    <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
-                      <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2 flex items-center"><Shield size={14} className="mr-1"/> Message Channel</label>
-                      <select name="messageType" value={formData.messageType} onChange={handleInputChange} className="w-full p-2.5 bg-white border border-slate-300 rounded-md font-bold text-slate-700 outline-none focus:border-blue-500">
-                        {canBroadcast && (
-                          <>
-                            <option value="GENERAL_INFO">Messages / Notices (Blue)</option>
-                            <option value="ASSIGNMENT">Appointments / Assignments (Yellow)</option>
-                            <option value="CRITICAL_ALERT">Critical Security Alert (Red)</option>
-                          </>
                         )}
                         <option value="DIRECT_MESSAGE">Direct Inquiry (Purple)</option>
                         <option value="COMPLAINT_GRIEVANCE">Complaint / Grievance (Orange)</option>
@@ -1184,7 +1211,6 @@ const normalizeMessageCategory = (msg) => {
                                         className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer"
                                       />
                                       <span>{u.fnum}{u.rank ? `, ${u.rank}` : ''}, {u.name} ({u.position || (isChargeOfficeUser(u) ? 'Charge Office Desk' : 'Officer')})</span>
-
                                     </label>
                                     
                                     <div className="flex items-center space-x-2 shrink-0">
@@ -1253,17 +1279,15 @@ const normalizeMessageCategory = (msg) => {
                   </label>
                   <div className="quill-editor-container bg-white rounded-md shadow-sm">
                     <ReactQuill 
-  theme="snow" 
-  value={formData.message} 
-  onChange={(content) => {
-    // If the content contains HTML tags from Quill, we apply sentence capitalization smartly
-    // Or we can let users type and format on state change:
-    const capitalized = autoCapitalizeSentences(content);
-    setFormData({ ...formData, message: capitalized });
-  }}
-  style={{ height: '300px', marginBottom: '40px' }}
-  modules={{ toolbar: [['bold', 'italic', 'underline'], [{'list': 'ordered'}, {'list': 'bullet'}], ['clean']] }}
-/>
+                      theme="snow" 
+                      value={formData.message} 
+                      onChange={(content) => {
+                        const capitalized = autoCapitalizeSentences(content);
+                        setFormData({ ...formData, message: capitalized });
+                      }}
+                      style={{ height: '300px', marginBottom: '40px' }}
+                      modules={{ toolbar: [['bold', 'italic', 'underline'], [{'list': 'ordered'}, {'list': 'bullet'}], ['clean']] }}
+                    />
                   </div>
                 </div>
 

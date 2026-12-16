@@ -48,12 +48,13 @@ export const checkClearance = (currentUser, permissionKey, defaultRoleAccess = t
 
   const perms = parsePermissions(currentUser.permissions);
 
-  // Strict opt-in for Charge Office desk accounts: ONLY explicitly granted keys are allowed
-  if (isChargeOfficeAccount(currentUser)) {
-    return perms[permissionKey] === true;
-  }
-
   if (currentUser.role === 'SUPER_ADMIN') return true;
+
+  if (isChargeOfficeAccount(currentUser)) {
+    if (perms[permissionKey] === false) return false;
+    if (perms[permissionKey] === true) return true;
+    return Boolean(defaultRoleAccess);
+  }
 
   if (perms.global_observer === true || perms.view_global_roster === true || perms.global_open === true) {
     return true;
@@ -66,6 +67,8 @@ export const checkClearance = (currentUser, permissionKey, defaultRoleAccess = t
   }
   return Boolean(defaultRoleAccess);
 };
+
+
 
 export const calculateGrandTotals = (allSubmissions, currentUser, filterRegion, filterStation) => {
   const scopedSubmissions = (Array.isArray(allSubmissions) ? allSubmissions : []).filter(entry => {

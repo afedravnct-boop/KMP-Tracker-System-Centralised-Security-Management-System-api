@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense, lazy } from 'react';
 
 import {  
-  Shield, Users, PlusCircle, Edit, Search, X, AlertTriangle, CheckCircle, Lock, Camera, HardDrive, Save, Sprout, Loader2, Car, Flame, Box, FileText, Download, ArrowUpRight, Printer
+  Shield, Users, PlusCircle, Edit, Search, X, AlertTriangle, CheckCircle, Lock, Camera, HardDrive, Save, Sprout, Loader2, Car, Flame, Box, FileText, Download, ArrowUpRight, Printer, Home
 } from 'lucide-react';
 import ReactQuill from 'react-quill-new';
 import 'react-quill-new/dist/quill.snow.css';
@@ -396,7 +396,7 @@ const StatementsDirectoryModal = ({ filterRegion, filterStation, onClose }) => {
 };
 
 
-export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setReports, setSidebarOpen, isReadOnlyObserver }) {
+export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setReports, setSidebarOpen, isReadOnlyObserver, setCurrentPage }) {
   const [serverReports, setServerReports] = useState([]);
   const [isFetchingReports, setIsFetchingReports] = useState(false);
     
@@ -425,10 +425,68 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   const isChargeOfficeDesk =
     ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(userRoleClean) ||
     userPosClean.includes('CHARGE OFFICE') ||
-    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO-');
+    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO-') ||
+    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO_');
 
   const [refMode, setRefMode] = useState('AUTO'); // 'AUTO' | 'MANUAL'
   const [isLoadingNextRef, setIsLoadingNextRef] = useState(false);
+
+  const [deskHandoff, setDeskHandoff] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed?.from_charge_office && (!parsed.target_page || parsed.target_page === 'reports')) {
+        return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    const handleDeskHandoff = (e) => {
+      const detail = e?.detail;
+      if (detail?.from_charge_office && (!detail.target_page || detail.target_page === 'reports')) {
+        setDeskHandoff(detail);
+      }
+    };
+    window.addEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+    return () => window.removeEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+  }, []);
+
+  const activeDeskSignature =
+    deskHandoff?.officer_signature ||
+    deskHandoff?.created_by_account ||
+    currentUser?.charge_office?.officer_signature ||
+    '';
+
+  const resolvedActorLabel = activeDeskSignature
+    ? stripHtmlTags(activeDeskSignature)
+    : `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`;
+
+  const handleReturnDashboard = useCallback(() => {
+    let returnTarget = isChargeOfficeDesk ? 'charge_office_handover' : 'home';
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.from_charge_office) {
+          returnTarget =
+            parsed.return_page === 'charge-office'
+              ? 'charge_office_handover'
+              : (parsed.return_page || 'charge_office_handover');
+        }
+      }
+      sessionStorage.removeItem('kmp_charge_office_desk_handoff');
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof setCurrentPage === 'function') {
+      setCurrentPage(returnTarget);
+    }
+  }, [isChargeOfficeDesk, setCurrentPage]);
 
 
   const [filterRegion, setFilterRegion] = useState(canViewGlobalActive ? 'ALL REGIONS' : userRegClean);
@@ -515,7 +573,11 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     return (combined || stripHtmlTags(formData.sd_ref || 'PENDING SD REF')).toUpperCase();
   };
 
-  const defaultOfficerSig = `${stripHtmlTags(currentUser?.fnum || '')} ${stripHtmlTags(currentUser?.rank || '')} ${stripHtmlTags(currentUser?.name || '')}`.trim().toUpperCase();
+  const defaultOfficerSig = (
+    activeDeskSignature ||
+    `${stripHtmlTags(currentUser?.fnum || '')} ${stripHtmlTags(currentUser?.rank || '')} ${stripHtmlTags(currentUser?.name || '')}`
+  ).trim().toUpperCase();
+
 
   const openAppModal = (suspectObj, mode = 'draft', reportObj = null) => {
     const existing = suspectObj?.app || {};
@@ -682,6 +744,16 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: '',
     complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true, notify_complainant_on_update: true
   });
+
+  useEffect(() => {
+    if (!deskHandoff || operation !== 'new') return;
+    setFormData((prev) => ({
+      ...prev,
+      region: deskHandoff.region || prev.region,
+      station: deskHandoff.station || prev.station,
+    }));
+  }, [deskHandoff, operation]);
+
 
   const handleToggleAgric = () => {
     const next = !showAgriculturalOnly;
@@ -1284,7 +1356,7 @@ const handleAddSuspect = () => {
       detention_1day: 0,
       detention_2days: 0,
       detention_3days_over: 0,
-      last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`
+      last_updated_by: resolvedActorLabel,
     };
 
     try {
@@ -1393,7 +1465,7 @@ for (const s of (formData.suspectDetails || [])) {
         narrative: plainNarrative,
         status: stripHtmlTags(formData.status),
         suspects: normalizedSuspects.length,
-        last_updated_by: `${stripHtmlTags(currentUser?.name)} (${stripHtmlTags(currentUser?.fnum)})`,
+        last_updated_by: resolvedActorLabel,
         suspectDetails: normalizedSuspects,
         exhibitDetails: formData.exhibitDetails,
         daily_lock_up: 0,
@@ -2067,13 +2139,33 @@ for (const s of (formData.suspectDetails || [])) {
 
 
       {/* --- MAIN UI SECTION --- */}
-      <div className="text-center mb-3 flex flex-col items-center">
+      <div className="relative text-center mb-3 flex flex-col items-center">
+        {typeof setCurrentPage === 'function' && (
+          <div className="w-full flex justify-between items-center mb-2 gap-2">
+            <button
+              type="button"
+              onClick={handleReturnDashboard}
+              className="px-3 py-1.5 bg-slate-900 hover:bg-blue-700 text-white rounded-lg text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 shadow-sm cursor-pointer transition-colors"
+            >
+              <Home size={14} className="text-amber-400" />
+              {deskHandoff?.from_charge_office || isChargeOfficeDesk
+                ? 'Charge Office Dashboard'
+                : 'Home Dashboard'}
+            </button>
+
+            {activeDeskSignature && (
+              <span className="bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 text-[10px] font-black px-2.5 py-1 rounded-full uppercase tracking-wider">
+                Active Desk: {activeDeskSignature}
+              </span>
+            )}
+          </div>
+        )}
         <img src="/upf_badge.png" alt="UPF Logo" className="w-10 h-10 mb-1 object-contain contrast-200 brightness-75 drop-shadow-sm" onError={(e) => { e.target.style.display = 'none'; }} />
         <h1 className="text-xl text-red-500 mt-0.5 font-bold uppercase tracking-wider">Crime/Incident Registry</h1>
         <h2 className="inline-block text-[11px] text-amber-800 bg-amber-100 border border-amber-300 px-2.5 py-0.5 rounded-md mt-1 font-bold tracking-wide">Centralised Crime &amp; Incident Compilation</h2>
-     </div>
+      </div>
 
-     <div className="bg-white/80 dark:bg-slate-800/80 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm relative">
+      <div className="bg-white/80 dark:bg-slate-800/80 p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm relative">
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-3 gap-2">
           <h4 className="text-[11px] font-extrabold text-slate-400 dark:text-slate-400 uppercase tracking-wider">
             📋 {filterRegion === 'ALL REGIONS' && filterStation === 'ALL STATIONS' ? 'Global Command Metrics' : filterStation === 'ALL STATIONS' ? `${filterRegion} Lock-up` : `${filterStation} Metrics`}

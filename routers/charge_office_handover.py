@@ -405,6 +405,306 @@ def verify_desk_personal_code(
         "desks_board": build_station_desks_board(db, station, my_row.jti),
     }
 
+
+# ====================================================================
+# REGAIN ACCESS OTP ENDPOINTS (RESUME RUNNING 12-HOUR DESK SHIFT)
+# ====================================================================
+class DeskRegainOtpRequest(BaseModel):
+    desk_number: int
+    officer_fnum: str
+    officer_email: Optional[str] = None
+    force_resend: bool = False
+
+
+class DeskRegainVerifyRequest(BaseModel):
+    desk_number: int
+    officer_fnum: str
+    code: str
+
+
+@router.post("/desks/request-regain-otp")
+def request_desk_regain_otp(
+    payload: DeskRegainOtpRequest,
+    db: Session = Depends(database.get_db),
+    current_user: models.Users = Depends(_current_user_dep),
+):
+    if not is_charge_office_user(current_user):
+        raise HTTPException(status_code=403, detail="Regain Access OTP applies only to Charge Office accounts.")
+
+    sess = getattr(current_user, "_charge_office_session", None)
+    if not sess:
+        raise HTTPException(status_code=401, detail="Charge Office session not found. Please sign in again.")
+
+    now_dt = get_eat_now_naive()
+    station = str(current_user.station or "HQ").strip().upper()
+    active_rows = _prune_expired_db_sessions(db, station, now_dt)
+
+    locked_row = next(
+        (
+            r for r in active_rows
+            if int(r.desk_number) == int(payload.desk_number)
+            and r.is_verified
+            and (not r.shift_expires_at or now_dt < r.shift_expires_at)
+        ),
+        None,
+    )
+    if not locked_row:
+        raise HTTPException(
+            status_code=404,
+            detail=f"{station} DESK {payload.desk_number} does not have an active locked 12-hour shift. You can toggle it directly.",
+        )
+
+    requested_fnum = str(payload.officer_fnum or "").strip().upper()
+    owner_fnum = str(locked_row.desk_officer_fnum or "").strip().upper()
+    if not requested_fnum or requested_fnum != owner_fnum:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Access Denied: DESK {payload.desk_number} is locked to "
+                f"{locked_row.desk_officer_rank} {locked_row.desk_officer_name} ({owner_fnum}). "
+                f"Only the active desk officer can regain access via OTP."
+            ),
+        )
+
+    my_row = (
+        db.query(models.ChargeOfficeDeskSession)
+        .filter(models.ChargeOfficeDeskSession.jti == sess["jti"])
+        .first()
+    )
+    if not my_row:
+        raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
+
+    same_desk = int(my_row.desk_number or 0) == int(payload.desk_number)
+    has_live_otp = bool(
+        my_row.otp_code and my_row.otp_expires_at and now_dt < my_row.otp_expires_at
+    )
+
+    if same_desk and has_live_otp and payload.force_resend:
+        issued_at = my_row.otp_expires_at - timedelta(minutes=DESK_OTP_EXPIRY_MINUTES)
+        elapsed_sec = int((now_dt - issued_at).total_seconds())
+        if elapsed_sec < DESK_OTP_RESEND_COOLDOWN_SECONDS:
+            wait_sec = DESK_OTP_RESEND_COOLDOWN_SECONDS - elapsed_sec
+            raise HTTPException(
+                status_code=429,
+                detail=f"Please wait {wait_sec} seconds before requesting a new Regain Access OTP.",
+            )
+
+    otp_code = generate_desk_otp()
+    my_row.desk_number = int(locked_row.desk_number)
+    my_row.desk_label = locked_row.desk_label or f"DESK {int(locked_row.desk_number)}"
+    my_row.otp_code = otp_code
+    my_row.otp_expires_at = now_dt + timedelta(minutes=DESK_OTP_EXPIRY_MINUTES)
+    my_row.last_seen_at = now_dt
+    db.commit()
+    db.refresh(my_row)
+
+    with _CHARGE_OFFICE_LOCK:
+        _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
+
+    target_phone = str(locked_row.desk_officer_phone or "").strip()
+    target_name = f"{locked_row.desk_officer_rank or ''} {locked_row.desk_officer_name or ''}".strip()
+
+    # Email priority: Gate input -> Users table -> NominalRoll -> Station account
+    officer_email = (payload.officer_email or "").strip() or None
+    if not officer_email and owner_fnum:
+        user_match = (
+            db.query(models.Users)
+            .filter(func.upper(models.Users.fnum) == owner_fnum)
+            .first()
+        )
+        if user_match and getattr(user_match, "email", None):
+            officer_email = str(user_match.email).strip()
+        else:
+            nom_match = (
+                db.query(models.NominalRoll)
+                .filter(func.upper(models.NominalRoll.f_num) == owner_fnum)
+                .first()
+            )
+            if nom_match and getattr(nom_match, "email", None):
+                officer_email = str(nom_match.email).strip()
+
+    if not officer_email and getattr(current_user, "email", None):
+        officer_email = str(current_user.email).strip()
+
+    sms_result = send_charge_office_desk_otp(
+        phone=target_phone,
+        email=officer_email,
+        station=station,
+        region=str(locked_row.region or current_user.region or "KMP"),
+        desk_label=f"{my_row.desk_label} (REGAIN ACCESS)",
+        officer_name=target_name,
+        otp_code=otp_code,
+        expiry_minutes=DESK_OTP_EXPIRY_MINUTES,
+    )
+
+    if not sms_result.get("sent"):
+        my_row.otp_code = None
+        my_row.otp_expires_at = None
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to deliver Regain Access OTP via Email or SMS. Check officer contact details.",
+        )
+
+    serialized = _serialize_desk_session(my_row)
+    return {
+        "status": "regain_code_sent",
+        "desk_number": my_row.desk_number,
+        "desk_label": my_row.desk_label,
+        "otp_expires_in_seconds": serialized.get("otp_expires_in_seconds", DESK_OTP_EXPIRY_MINUTES * 60),
+        "sms_dispatch": sms_result,
+        "active_session": serialized,
+        "desks_board": build_station_desks_board(db, station, my_row.jti),
+    }
+
+
+@router.post("/desks/verify-regain-otp")
+def verify_desk_regain_otp(
+    payload: DeskRegainVerifyRequest,
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(_current_user_dep),
+):
+    if not is_charge_office_user(current_user):
+        raise HTTPException(status_code=403, detail="Regain verification applies only to Charge Office accounts.")
+
+    sess = getattr(current_user, "_charge_office_session", None)
+    if not sess:
+        raise HTTPException(status_code=401, detail="Charge Office session not found. Please sign in again.")
+
+    now_dt = get_eat_now_naive()
+    station = str(current_user.station or "HQ").strip().upper()
+
+    with _CHARGE_OFFICE_LOCK:
+        active_rows = _prune_expired_db_sessions(db, station, now_dt)
+
+        locked_row = next(
+            (
+                r for r in active_rows
+                if int(r.desk_number) == int(payload.desk_number)
+                and r.is_verified
+                and (not r.shift_expires_at or now_dt < r.shift_expires_at)
+            ),
+            None,
+        )
+        if not locked_row:
+            raise HTTPException(
+                status_code=404,
+                detail=f"{station} DESK {payload.desk_number} shift has expired or is no longer locked.",
+            )
+
+        requested_fnum = str(payload.officer_fnum or "").strip().upper()
+        owner_fnum = str(locked_row.desk_officer_fnum or "").strip().upper()
+        if not requested_fnum or requested_fnum != owner_fnum:
+            raise HTTPException(
+                status_code=403,
+                detail="Officer identity mismatch. Only the active desk officer can regain this shift.",
+            )
+
+        my_row = (
+            db.query(models.ChargeOfficeDeskSession)
+            .filter(models.ChargeOfficeDeskSession.jti == sess["jti"])
+            .first()
+        )
+        if not my_row:
+            raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
+
+        if int(my_row.desk_number or 0) != int(payload.desk_number):
+            raise HTTPException(
+                status_code=400, detail="Desk number mismatch. Request a Regain Access OTP for this desk first."
+            )
+
+        if not my_row.otp_code or not my_row.otp_expires_at or now_dt > my_row.otp_expires_at:
+            _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
+            raise HTTPException(
+                status_code=400, detail="Regain Access OTP expired. Request a fresh code."
+            )
+
+        submitted_code = str(payload.code or "").strip()
+        expected_code = str(my_row.otp_code or "").strip()
+        if not hmac.compare_digest(submitted_code, expected_code):
+            attempts = _OTP_FAILED_ATTEMPTS.get(my_row.jti, 0) + 1
+            if attempts >= DESK_OTP_MAX_ATTEMPTS:
+                _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
+                my_row.otp_code = None
+                my_row.otp_expires_at = None
+                db.commit()
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many incorrect attempts. Regain OTP invalidated — request a fresh code.",
+                )
+            _OTP_FAILED_ATTEMPTS[my_row.jti] = attempts
+            remaining = DESK_OTP_MAX_ATTEMPTS - attempts
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid Regain Access OTP. {remaining} attempt(s) remaining.",
+            )
+
+        _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
+
+        # Transfer the running 12-hour shift to my_row WITHOUT resetting shift_expires_at
+        my_row.desk_number = int(locked_row.desk_number)
+        my_row.desk_label = locked_row.desk_label or f"DESK {int(locked_row.desk_number)}"
+        my_row.desk_officer_fnum = locked_row.desk_officer_fnum
+        my_row.desk_officer_rank = locked_row.desk_officer_rank
+        my_row.desk_officer_name = locked_row.desk_officer_name
+        my_row.desk_officer_phone = locked_row.desk_officer_phone
+        if hasattr(my_row, "duty_officer_fnum"):
+            my_row.duty_officer_fnum = getattr(locked_row, "duty_officer_fnum", None)
+        if hasattr(my_row, "duty_officer_rank"):
+            my_row.duty_officer_rank = getattr(locked_row, "duty_officer_rank", None)
+        if hasattr(my_row, "duty_officer_name"):
+            my_row.duty_officer_name = getattr(locked_row, "duty_officer_name", None)
+        if hasattr(my_row, "duty_officer_json"):
+            my_row.duty_officer_json = getattr(locked_row, "duty_officer_json", None)
+
+        my_row.shift_expires_at = locked_row.shift_expires_at
+        my_row.is_verified = True
+        my_row.verified_at = locked_row.verified_at or now_dt
+        my_row.last_seen_at = now_dt
+        my_row.otp_code = None
+        my_row.otp_expires_at = None
+
+        if locked_row.jti != my_row.jti:
+            db.delete(locked_row)
+
+        db.commit()
+        db.refresh(my_row)
+
+    serialized = _serialize_desk_session(my_row)
+    serialized["resumed"] = True
+
+    _log_activity(
+        logs_db=logs_db,
+        fnum=my_row.account_fnum,
+        action="CHARGE_OFFICE_DESK_REGAINED",
+        module="USER_AUTHENTICATION",
+        details=(
+            f"Regained active {station} {my_row.desk_label} via Regain OTP ({mask_phone(my_row.desk_officer_phone)}) | "
+            f"Officer: {serialized['officer_signature']} | "
+            f"Original 12h shift lock preserved until {my_row.shift_expires_at.strftime('%Y-%m-%d %H:%M')} EAT."
+        ),
+    )
+
+    oc_resolved = resolve_station_oc_from_nominal_roll(
+        db, station, str(my_row.region or current_user.region or "KMP HEADQUARTERS")
+    )
+    serialized["oc_station"] = {
+        **(serialized.get("oc_station") or {}),
+        **oc_resolved,
+    }
+    serialized["oc_contact"] = oc_resolved.get("phone") or ""
+    serialized["oc_email"] = oc_resolved.get("email") or ""
+
+    return {
+        "status": "regained",
+        "resumed": True,
+        "message": f"Resumed active {my_row.desk_label} shift for {my_row.desk_officer_rank} {my_row.desk_officer_name}.",
+        "active_session": serialized,
+        "desks_board": build_station_desks_board(db, station, my_row.jti),
+    }
+
+
 # ====================================================================
 # STATION DIARY ENTRIES & SD LIFECYCLE ENDPOINTS
 # ====================================================================

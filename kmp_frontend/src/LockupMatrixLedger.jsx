@@ -1,7 +1,7 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { ChevronDown, ChevronUp, Calendar, Search, Filter, PlusCircle, AlertTriangle, CheckCircle, TrendingUp, TrendingDown, Minus, Shield, Users, Save, HardDrive, Edit, X, FileText, CheckCircle2, Lock, Maximize2, Minimize2 } from 'lucide-react';
 import { authFetch } from './api';
-import { stripHtmlTags } from "./helpers";
+import { stripHtmlTags, isStationEquivalent } from "./helpers";
 
 const REGIONAL_HIERARCHY = {
   "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
@@ -60,6 +60,54 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
   const userPos = stripHtmlTags(currentUser?.position || '').toUpperCase();
   const userRegClean = stripHtmlTags(currentUser?.region || '').toUpperCase();
   const userStnClean = stripHtmlTags(currentUser?.station || '').toUpperCase();
+
+  const isChargeOfficeDesk =
+    ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(userRole) ||
+    userPos.includes('CHARGE OFFICE') ||
+    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO-') ||
+    stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO_');
+
+  const [deskHandoff, setDeskHandoff] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('kmp_charge_office_desk_handoff');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed?.from_charge_office && (!parsed.target_page || parsed.target_page === 'lockup-matrix')) {
+        return parsed;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    const handleDeskHandoff = (e) => {
+      const detail = e?.detail;
+      if (detail?.from_charge_office && (!detail.target_page || detail.target_page === 'lockup-matrix')) {
+        setDeskHandoff(detail);
+      }
+    };
+    window.addEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+    return () => window.removeEventListener('kmp:charge-office-desk-handoff', handleDeskHandoff);
+  }, []);
+
+  const activeDeskSignature =
+    deskHandoff?.officer_signature ||
+    deskHandoff?.created_by_account ||
+    currentUser?.charge_office?.officer_signature ||
+    '';
+
+  const handleCloseMatrix = useCallback(() => {
+    try {
+      sessionStorage.removeItem('kmp_charge_office_desk_handoff');
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof onClose === 'function') {
+      onClose();
+    }
+  }, [onClose]);
 
   const validMasterPositions = ['KMP COMMANDER', 'KMP COMD', 'KMP COMDR', 'COMMANDER KMP', 'COMD KMP', 'COMDR KMP', 'DEPUTY KMP COMMANDER', 'DEPUTY KMP COMD', 'DEPUTY KMP COMDR', 'DEPUTY COMMANDER KMP', 'DEPUTY COMD KMP', 'DEPUTY COMDR KMP', 'KMP ADMIN OFFICER', 'KMP ADMIN', 'ADMIN. KMP', 'ADMIN', 'KMP CID COMMANDER', 'KMP CID COMD'];
   
@@ -125,6 +173,24 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
     station: stripHtmlTags(currentUser?.station || ''),
     region: stripHtmlTags(currentUser?.region || '')
   });
+
+  useEffect(() => {
+    if (!deskHandoff) return;
+    if (matrixOperation === 'new') {
+      setFormInput((prev) => ({
+        ...prev,
+        region: deskHandoff.region ? stripHtmlTags(deskHandoff.region).toUpperCase() : prev.region,
+        station: deskHandoff.station ? stripHtmlTags(deskHandoff.station).toUpperCase() : prev.station,
+      }));
+    }
+    if (registerOperation === 'new') {
+      setSuspectFormInput((prev) => ({
+        ...prev,
+        region: deskHandoff.region ? stripHtmlTags(deskHandoff.region).toUpperCase() : prev.region,
+        station: deskHandoff.station ? stripHtmlTags(deskHandoff.station).toUpperCase() : prev.station,
+      }));
+    }
+  }, [deskHandoff, matrixOperation, registerOperation]);
 
   const getDropdownStations = (region) => {
     return REGIONAL_HIERARCHY[region] || [];
@@ -324,6 +390,7 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
   };
 
   const getOfficerSignature = (user) => {
+    if (activeDeskSignature) return stripHtmlTags(activeDeskSignature).trim().toUpperCase();
     if (!user) return "UNKNOWN COMMANDER";
     const fnum = (user.fnum || "").trim();
     const rank = (user.rank || "").trim();
@@ -562,6 +629,12 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
                    </span>
                 )}
               </span>
+
+              {activeDeskSignature && (
+                <span className="text-[10px] text-emerald-200 font-black bg-emerald-950/70 px-2 py-1 rounded border border-emerald-500/40 uppercase tracking-wider">
+                  Active Desk: {activeDeskSignature}
+                </span>
+              )}
               
               <span className="text-[10px] text-white/80 font-bold bg-black/20 px-2 py-1 rounded border border-white/10 hidden md:flex items-center">
                  Last Entry: <span className="text-amber-300 ml-1.5">{stationSummary.lastLoggedDate} @ {stationSummary.lastLoggedTime}</span>
@@ -613,7 +686,7 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
               {isExpanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
             </button>
             
-            <button onClick={onClose} className="text-white/80 hover:text-white p-1.5 rounded transition-colors cursor-pointer bg-black/20 hover:bg-black/40">
+            <button onClick={handleCloseMatrix} className="text-white/80 hover:text-white p-1.5 rounded transition-colors cursor-pointer bg-black/20 hover:bg-black/40" title={deskHandoff?.from_charge_office || isChargeOfficeDesk ? "Return to Charge Office Handover" : "Close"}>
               <X size={18} />
             </button>
           </div>

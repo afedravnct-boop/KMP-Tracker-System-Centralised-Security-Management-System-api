@@ -813,8 +813,12 @@ def build_station_desks_board(
     by_desk: Dict[int, models.ChargeOfficeDeskSession] = {}
     for r in active_rows:
         d_num = int(r.desk_number)
-        if d_num not in by_desk or r.is_verified or (current_jti and r.jti == current_jti):
+        existing = by_desk.get(d_num)
+        if existing is None:
             by_desk[d_num] = r
+        elif not existing.is_verified and (r.is_verified or (current_jti and r.jti == current_jti)):
+            by_desk[d_num] = r
+
 
     board: List[Dict[str, Any]] = []
     for d_num in range(1, CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS + 1):
