@@ -27,8 +27,8 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
   const [board, setBoard] = useState(initialCo.desks_board || []);
   const [selectedDesk, setSelectedDesk] = useState(initialCo.desk_number || 1);
   const [otpEmail, setOtpEmail] = useState(
-    initialCo.desk_officer?.email ||
-      initialCo.duty_officer?.email ||
+    initialCo.duty_officer?.email ||
+      initialCo.desk_officer?.email ||
       currentUser?.email ||
       ''
   );
@@ -62,8 +62,8 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
           setSelectedDesk(data.active_session.desk_number);
         }
         const sessionEmail =
-          data.active_session?.desk_officer?.email ||
-          data.active_session?.duty_officer?.email;
+          data.active_session?.duty_officer?.email ||
+          data.active_session?.desk_officer?.email;
         if (sessionEmail && !otpEmail.trim()) {
           setOtpEmail(sessionEmail);
         }
@@ -189,7 +189,10 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
     }
   };
 
-  const deskOfficer = initialCo.desk_officer || {};
+  const otpRecipient =
+    initialCo.duty_officer?.name || initialCo.duty_officer?.email || initialCo.duty_officer?.phone
+      ? initialCo.duty_officer
+      : (initialCo.desk_officer || {});
   const hasDispatchedCode =
     Boolean(smsInfo?.sent) &&
     smsInfo?.mode !== 'AWAITING_DESK_SELECTION' &&
@@ -307,12 +310,12 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
             </div>
           </div>
 
-          {/* GATEWAY 2: OUT-OF-BAND OTP VERIFICATION (EMAIL + SMS) */}
+          {/* GATEWAY 2: OUT-OF-BAND OTP VERIFICATION (EMAIL FIRST + SMS FALLBACK) */}
           <form onSubmit={handleVerifySubmit} className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-black uppercase text-slate-800">
-                <Smartphone size={16} className="text-blue-600" />
-                <span>Gateway 2 — Verify DESK {selectedDesk} via Email or Personal OTP</span>
+                <Mail size={16} className="text-emerald-700" />
+                <span>Gateway 2 — Verify DESK {selectedDesk} via Duty Officer OTP</span>
               </div>
 
               {otpSecondsLeft > 0 ? (
@@ -333,18 +336,18 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
                 className="flex items-center gap-1.5 text-[11px] font-bold text-slate-700"
               >
                 <Mail size={13} className="text-emerald-700 shrink-0" />
-                <span>Officer / Duty Email Address (Cost-Free OTP &amp; SMS Backup)</span>
+                <span>Duty Officer Email Address (Primary Cost-Free OTP &amp; SMS Backup)</span>
               </label>
               <input
                 id="desk-otp-email"
                 type="email"
                 value={otpEmail}
                 onChange={(e) => setOtpEmail(e.target.value)}
-                placeholder="officer@upf.go.ug or duty.email@example.com"
+                placeholder="duty.officer@upf.go.ug or duty.email@example.com"
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-900 focus:ring-2 focus:ring-blue-600 outline-none"
               />
               <p className="text-[10px] text-slate-500">
-                Enter or confirm an email address before toggling or resending if SMS is unavailable or out of credit.
+                Enter or confirm the Duty Officer&apos;s email before toggling or resending (Email is sent first; SMS is only used as backup).
               </p>
             </div>
 
@@ -353,21 +356,21 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
                 <p>
                   A 6-digit verification code was sent to{' '}
                   <span className="font-bold text-slate-900">
-                    {deskOfficer.rank} {deskOfficer.name}
+                    {otpRecipient.rank} {otpRecipient.name}
                   </span>
                   :
                 </p>
                 <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                  {(smsInfo?.masked_phone || deskOfficer.masked_phone || deskOfficer.phone) && (
-                    <span className="inline-flex items-center gap-1 font-mono font-bold text-blue-700">
-                      <Smartphone size={13} />
-                      {smsInfo?.masked_phone || deskOfficer.masked_phone || deskOfficer.phone}
-                    </span>
-                  )}
                   {smsInfo?.masked_email && (
                     <span className="inline-flex items-center gap-1 font-mono font-bold text-emerald-700">
                       <Mail size={13} />
                       {smsInfo.masked_email}
+                    </span>
+                  )}
+                  {(smsInfo?.masked_phone || otpRecipient.masked_phone || otpRecipient.phone) && (
+                    <span className="inline-flex items-center gap-1 font-mono font-bold text-blue-700">
+                      <Smartphone size={13} />
+                      {smsInfo?.masked_phone || otpRecipient.masked_phone || otpRecipient.phone}
                     </span>
                   )}
                   {deliveryChannels.length > 0 && (
@@ -382,10 +385,13 @@ const DeskConfirmationGate = ({ currentUser, onVerified, onLogout }) => {
                 Select an available desk in <span className="font-bold text-slate-900">Gateway 1</span> above to send a
                 6-digit verification code to{' '}
                 <span className="font-bold text-slate-900">
-                  {deskOfficer.rank} {deskOfficer.name}
+                  {otpRecipient.rank} {otpRecipient.name}
                 </span>{' '}
-                (<span className="font-mono font-bold text-blue-700">{smsInfo?.masked_phone || deskOfficer.masked_phone || deskOfficer.phone}</span>).
-                Once verified, <span className="font-bold">DESK {selectedDesk}</span> locks exclusively to you until shift expiry (12h) or handover.
+                (
+                <span className="font-mono font-bold text-emerald-700">
+                  {otpEmail.trim() || smsInfo?.masked_email || smsInfo?.masked_phone || otpRecipient.masked_phone || otpRecipient.phone}
+                </span>
+                ). Once verified, <span className="font-bold">DESK {selectedDesk}</span> locks exclusively to you until shift expiry (12h) or handover.
               </p>
             )}
 

@@ -564,9 +564,10 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
 
   const handleReleaseDeskShift = async () => {
     if (!isChargeOffice || isReadOnlyObserver || releasingDesk) return;
-    const confirmed = window.confirm(
-      `Confirm Shift Handover & Release ${activeDeskLabel || 'Desk'}?\n\nThis will unlock ${activeDeskLabel || 'this desk'} so the incoming shift officer can sign in and verify via their personal phone.`
-    );
+  const confirmed = window.confirm(
+  `Confirm Shift Handover & Release ${activeDeskLabel || 'Desk'}?\n\nThis will unlock ${activeDeskLabel || 'this desk'} so the incoming shift officer can sign in and verify via Duty Officer Email/SMS OTP.`
+);
+
     if (!confirmed) return;
 
     setReleasingDesk(true);
@@ -874,15 +875,20 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                           </span>
                         </div>
 
-                        <div className="text-[11px] text-slate-700 dark:text-slate-300">
-                          <span className="font-bold">Duty Officer:</span>{' '}
-                          {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}{' '}
-                          {st.duty_officer?.cadence && (
-                            <span className="ml-1 bg-blue-100 text-blue-800 border border-blue-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
-                              {st.duty_officer.cadence}
-                            </span>
-                          )}
-                        </div>
+<div className="text-[11px] text-slate-700 dark:text-slate-300">
+  <span className="font-bold">Duty Officer (Supervisor):</span>{' '}
+  {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}{' '}
+  {(st.duty_officer?.email || st.duty_officer?.phone) && (
+    <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+      • {st.duty_officer?.email || 'NO EMAIL'} • {st.duty_officer?.phone || 'NO PHONE'}
+    </span>
+  )}
+  {st.duty_officer?.cadence && (
+    <span className="ml-1 bg-blue-100 text-blue-800 border border-blue-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
+      {st.duty_officer.cadence}
+    </span>
+  )}
+</div>
 
                         <div className="text-[11px] text-slate-700 dark:text-slate-300">
                           <span className="font-bold">SD Constable(s):</span>{' '}
@@ -994,34 +1000,55 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             )}
 
-            {/* Verified Desk Officer & Digital Signature Card */}
-            {isChargeOffice && activeDeskLabel && (
-              <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-700/60 rounded-xl p-3 text-xs space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-black uppercase text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
-                    <CheckCircle size={12} /> Verified Terminal & Digital Signature
-                  </span>
-                  <button
-                    type="button"
-                    disabled={releasingDesk || isReadOnlyObserver}
-                    onClick={handleReleaseDeskShift}
-                    className="px-2 py-1 rounded bg-slate-900 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition"
-                    title="End shift and release this desk lock for the incoming officer"
-                  >
-                    <Unlock size={11} />
-                    {releasingDesk ? 'Releasing...' : 'Release Desk'}
-                  </button>
-                </div>
-                <div className="font-black text-slate-900 dark:text-white leading-snug">
-                  {activeOfficerSignature}
-                </div>
-                {activeDeskOfficer?.masked_phone && (
-                  <div className="text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
-                    Phone Verified: <span className="font-mono">{activeDeskOfficer.masked_phone}</span> • Auto-stamped on all SD entries
-                  </div>
-                )}
-              </div>
-            )}
+{/* Verified Terminal, Duty Officer & Digital Signature Card */}
+{isChargeOffice && activeDeskLabel && (
+  <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-700/60 rounded-xl p-3 text-xs space-y-2">
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-[10px] font-black uppercase text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+        <CheckCircle size={12} /> Verified Terminal &amp; Digital Signature
+      </span>
+      <button
+        type="button"
+        disabled={releasingDesk || isReadOnlyObserver}
+        onClick={handleReleaseDeskShift}
+        className="px-2 py-1 rounded bg-slate-900 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition"
+        title="End shift and release this desk lock for the incoming officer"
+      >
+        <Unlock size={11} />
+        {releasingDesk ? 'Releasing...' : 'Release Desk'}
+      </button>
+    </div>
+
+    <div className="font-black text-slate-900 dark:text-white leading-snug">
+      {activeOfficerSignature}
+    </div>
+
+    {activeDutyOfficer?.name && (
+      <div className="text-[10px] font-semibold text-slate-700 dark:text-slate-300">
+        Duty Officer (Supervisor):{' '}
+        <span className="font-bold">
+          {activeDutyOfficer.rank} {activeDutyOfficer.name}
+        </span>
+        {activeDutyOfficer.email && (
+          <span className="font-mono text-emerald-700 dark:text-emerald-300">
+            {' '}• {activeDutyOfficer.email}
+          </span>
+        )}
+      </div>
+    )}
+
+    {(activeDutyOfficer?.email || activeDutyOfficer?.phone || activeDeskOfficer?.masked_phone) && (
+      <div className="text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+        OTP Verified:{' '}
+        <span className="font-mono">
+          {activeDutyOfficer?.email || activeDutyOfficer?.phone || activeDeskOfficer?.masked_phone}
+        </span>{' '}
+        • Auto-stamped on all SD entries
+      </div>
+    )}
+  </div>
+)}
+
 
             {/* Derived SD Ref & ACTION / NATURE OF REPORT */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

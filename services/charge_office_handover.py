@@ -951,41 +951,7 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         last_desks_map = _json_load_dict(shift_state.desk_officers_json)
         last_this_desk = last_desks_map.get(str(desk_number), {})
 
-        # 1. Resolve Independent Desk Officer (Digital Signature Owner)
-        has_explicit_desk_officer = bool(
-            str(body.get("desk_officer_fnum") or "").strip()
-            or str(body.get("desk_officer_name") or "").strip()
-        )
-        if has_explicit_desk_officer:
-            desk_officer = lookup_nominal_officer(
-                db,
-                station,
-                body.get("desk_officer_fnum"),
-                body.get("desk_officer_rank"),
-                body.get("desk_officer_name"),
-                body.get("desk_officer_phone"),
-            )
-        elif last_this_desk.get("fnum") or last_this_desk.get("name"):
-            desk_officer = {
-                **last_this_desk,
-                "phone": str(body.get("desk_officer_phone") or last_this_desk.get("phone") or "").strip(),
-            }
-        else:
-            return {
-                "allowed": False,
-                "detail": f"Desk Officer F/No, Name, and Personal Phone Number are required to sign in to DESK {desk_number}.",
-            }
-
-        if not str(desk_officer.get("phone") or "").strip():
-            return {
-                "allowed": False,
-                "detail": (
-                    f"Personal Phone Number for {desk_officer.get('name') or f'DESK {desk_number} Officer'} "
-                    f"is required to receive the Gateway 2 verification code."
-                ),
-            }
-
-        # 2. Resolve Duty Officer
+        # 1. Resolve Duty Officer (Supervisor — Primary OTP Recipient)
         use_last_do = _to_optional_bool(body.get("use_last_duty_officer"))
         has_explicit_do = bool(
             str(body.get("duty_officer_fnum") or "").strip()
@@ -995,6 +961,7 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             duty_officer = {
                 **last_duty,
                 "phone": str(body.get("duty_officer_phone") or last_duty.get("phone") or "").strip(),
+                "email": str(body.get("duty_officer_email") or last_duty.get("email") or "").strip(),
                 "cadence": str(body.get("duty_cadence") or last_duty.get("cadence") or "DAILY").upper(),
                 "is_last_signed": True,
             }
@@ -1009,8 +976,46 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             )
             duty_officer = {
                 **resolved_do,
+                "email": str(body.get("duty_officer_email") or resolved_do.get("email") or "").strip(),
                 "cadence": str(body.get("duty_cadence") or last_duty.get("cadence") or "DAILY").upper(),
                 "is_last_signed": bool(last_duty.get("fnum") and resolved_do.get("fnum") == last_duty.get("fnum")),
+            }
+
+        # 2. Resolve Independent Desk Officer (Orderly Sergeant / Digital Signature Owner)
+        has_explicit_desk_officer = bool(
+            str(body.get("desk_officer_fnum") or "").strip()
+            or str(body.get("desk_officer_name") or "").strip()
+        )
+        if has_explicit_desk_officer:
+            desk_officer = lookup_nominal_officer(
+                db,
+                station,
+                body.get("desk_officer_fnum"),
+                body.get("desk_officer_rank"),
+                body.get("desk_officer_name"),
+                body.get("desk_officer_phone"),
+            )
+            if body.get("desk_officer_email"):
+                desk_officer["email"] = str(body.get("desk_officer_email")).strip()
+        elif last_this_desk.get("fnum") or last_this_desk.get("name"):
+            desk_officer = {
+                **last_this_desk,
+                "phone": str(body.get("desk_officer_phone") or last_this_desk.get("phone") or "").strip(),
+                "email": str(body.get("desk_officer_email") or last_this_desk.get("email") or "").strip(),
+            }
+        else:
+            return {
+                "allowed": False,
+                "detail": f"Desk Officer F/No, Name, and Personal Phone Number are required to sign in to DESK {desk_number}.",
+            }
+
+        if not str(desk_officer.get("phone") or "").strip():
+            return {
+                "allowed": False,
+                "detail": (
+                    f"Personal Phone Number for {desk_officer.get('name') or f'DESK {desk_number} Officer'} "
+                    f"is required to receive the Gateway 2 verification code."
+                ),
             }
 
         # 3. Resolve SD Constable
@@ -1071,10 +1076,11 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         shift_expires_at = now_dt + timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS)
         desk_label = f"DESK {desk_number}"
 
+        primary_otp_phone = str(duty_officer.get("phone") or desk_officer.get("phone") or "").strip()
         sms_result = {
             "sent": False,
             "mode": "AWAITING_DESK_SELECTION",
-            "masked_phone": mask_phone(desk_officer["phone"]),
+            "masked_phone": mask_phone(primary_otp_phone),
         }
 
         sd2 = sd_constables_list[1] if len(sd_constables_list) > 1 else {}
@@ -1292,21 +1298,31 @@ def apply_charge_office_handover(
 
     cadence = str(payload.get("duty_cadence") or last_duty.get("cadence") or "DAILY").upper()
     if payload.get("use_last_duty_officer") is True and last_duty.get("fnum"):
-        next_duty = {**last_duty, "cadence": cadence}
-    elif payload.get("duty_officer_fnum") or payload.get("duty_officer_name"):
         next_duty = {
-            **lookup_nominal_officer(
-                db,
-                station,
-                payload.get("duty_officer_fnum"),
-                payload.get("duty_officer_rank"),
-                payload.get("duty_officer_name"),
-                payload.get("duty_officer_phone"),
-            ),
+            **last_duty,
+            "email": str(payload.get("duty_officer_email") or last_duty.get("email") or "").strip(),
+            "cadence": cadence,
+        }
+    elif payload.get("duty_officer_fnum") or payload.get("duty_officer_name"):
+        resolved_next_do = lookup_nominal_officer(
+            db,
+            station,
+            payload.get("duty_officer_fnum"),
+            payload.get("duty_officer_rank"),
+            payload.get("duty_officer_name"),
+            payload.get("duty_officer_phone"),
+        )
+        next_duty = {
+            **resolved_next_do,
+            "email": str(payload.get("duty_officer_email") or resolved_next_do.get("email") or "").strip(),
             "cadence": cadence,
         }
     else:
-        next_duty = {**last_duty, "cadence": cadence}
+        next_duty = {
+            **last_duty,
+            "email": str(payload.get("duty_officer_email") or last_duty.get("email") or "").strip(),
+            "cadence": cadence,
+        }
 
     if payload.get("use_last_sd_constable") is True and last_constable.get("fnum"):
         next_constable = {**last_constable}
@@ -1489,3 +1505,4 @@ def get_all_active_charge_office_stations(
         )
 
     return sorted(summaries, key=lambda item: (item["region"], item["station"]))
+
