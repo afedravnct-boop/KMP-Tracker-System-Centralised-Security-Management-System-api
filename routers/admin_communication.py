@@ -842,6 +842,44 @@ def _build_base_visibility_conditions(CommModel, current_user):
     else:
         visibility_conditions.append(CommModel.message_type == "COMPLIANCE_ALERT")
 
+    if check_global_view(current_user):
+        visibility_conditions.append(
+            or_(
+                CommModel.target_audience == "ALL",
+                CommModel.target_audience == "ALL_USERS",
+                CommModel.target_audience == "ALL_REGIONS",
+                CommModel.target_audience == "ADMINS_ONLY",
+                CommModel.target_audience == "RPC_ONLY",
+                CommModel.target_audience == "REGIONAL_BROADCAST",
+                CommModel.target_audience == "SPECIFIC_REGION",
+                CommModel.target_audience == "ALL_CHARGE_OFFICES",
+                CommModel.target_audience == "REGION_CHARGE_OFFICES",
+            )
+        )
+    else:
+        visibility_conditions.extend([
+            or_(
+                CommModel.target_audience == "ALL",
+                CommModel.target_audience == "ALL_USERS",
+                CommModel.target_audience == "ALL_REGIONS"
+            ),
+            and_(
+                CommModel.target_audience == "SPECIFIC_REGION",
+                func.upper(CommModel.target_region) == user_region
+            ),
+            and_(
+                CommModel.target_audience == "REGIONAL_BROADCAST",
+                func.upper(CommModel.target_region) == user_region
+            )
+        ])
+        if user_role in ["ADMIN", "SYSTEM_ADMIN"]:
+            visibility_conditions.append(CommModel.target_audience == "ADMINS_ONLY")
+        if user_role in ["RPC", "DEPUTY COMMANDER"]:
+            visibility_conditions.append(CommModel.target_audience.in_(["RPC_ONLY", "ADMINS_ONLY"]))
+
+    return visibility_conditions
+
+
 
 @router.get("/Admin_Communication")
 @router.get("/communications")

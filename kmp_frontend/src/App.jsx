@@ -6,7 +6,7 @@ import {
   AlertTriangle, RadioReceiver, Eye, X, Building, Image, 
   Camera, Users, Home, Unlock, Send, Archive, PieChart,
   Bell, MessageSquare, Upload, ArrowLeft, ArrowRight, Globe, WifiOff, Wifi, FileText, Sparkles,
-  Truck, HelpCircle // 🟢 Add Truck here
+  Truck, HelpCircle, Siren // 🟢 Add Truck here
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import ReactQuill from 'react-quill-new';
@@ -38,6 +38,8 @@ import ErrorBoundary from './ErrorBoundary';
 import LoginScreen from './Login';
 import ChargeOfficeHandover from './ChargeOfficeHandover';
 import DeskConfirmationGate from './DeskConfirmationGate';
+import Eru999 from './Eru999';
+
 import { isStationEquivalent, checkClearance, isChargeOfficeAccount, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
 
 
@@ -303,6 +305,8 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
   const canExportData = checkClearance(currentUser, 'export_data', isRPC || currentUser?.permissions?.export_data);
 
   const canViewChargeOffice = canAccessChargeOfficeHandover(currentUser);
+  const canViewEru999 = checkClearance(currentUser, 'acc_eru_999', true);
+
 
   const hasUnread = adminCommsData?.hasUnread === true;
 
@@ -366,6 +370,19 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
             </div>
           </div>
         )}
+
+        {canViewEru999 && (
+          <div onClick={() => setCurrentPage('eru_999')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-red-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-red-400 dark:hover:border-red-500 dark:hover:bg-slate-800 group">
+            <div className="w-10 h-10 rounded-full bg-red-50 dark:bg-red-500/20 text-red-600 dark:text-red-400 flex items-center justify-center mr-3 group-hover:bg-red-600 group-hover:text-white dark:group-hover:bg-red-500 dark:group-hover:shadow-[0_0_15px_rgba(239,68,68,0.5)] transition-all shrink-0">
+              <Siren size={18} />
+            </div>
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">999 ERU</h3>
+              <p className="text-[11px] text-slate-500 dark:text-red-200/70 font-medium mt-0.5 leading-snug">Emergency calls &amp; patrol response.</p>
+            </div>
+          </div>
+        )}
+
 
         {/* 🟢 DAILY SUSPECTS LOCK-UP MATRIX CARD */}
         {canViewLockup && (
@@ -1562,6 +1579,12 @@ const DashboardLayout = ({
     } : null,
     checkClearance(currentUser, 'acc_crime', true) ? { name: 'Crime/Incident Registry', id: 'reports', icon: <LayoutDashboard size={20} /> } : null,
     
+    !isCOUser && checkClearance(currentUser, 'acc_eru_999', true) ? {
+      name: '999 ERU',
+      id: 'eru_999',
+      icon: <Siren size={20} className="text-red-400" />
+    } : null,
+
     checkClearance(currentUser, 'acc_lockup', true) ? { 
       name: 'Daily Lock-up Matrix', 
       id: 'lockup-matrix', 
@@ -2952,6 +2975,28 @@ if (forceReload) {
             onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
           />
         );
+
+
+      case 'eru_999':
+        return checkClearance(currentUser, 'acc_eru_999', true) ? (
+          <ErrorBoundary>
+            <Eru999
+              currentUser={currentUser}
+              isReadOnlyObserver={isReadOnlyObserver}
+            />
+          </ErrorBoundary>
+        ) : (
+          <HomeDashboard
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
+            onMasterExport={handleMasterExport}
+            onViewConsolidated={handleViewConsolidated}
+            adminCommsData={adminCommsData}
+            onAcknowledgeComm={handleAcknowledgeComm}
+            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
+          />
+        );
+
 
       default:  
         return (
