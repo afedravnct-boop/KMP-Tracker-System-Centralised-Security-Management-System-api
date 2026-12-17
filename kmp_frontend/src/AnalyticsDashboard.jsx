@@ -3,7 +3,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   BarChart3, Calendar, Shield, Filter, PieChart as PieChartIcon, Clock,
   Users, Award, MapPin, Zap, Loader2, ChevronDown, ChevronRight,
-  Download, Truck, Scale, Lock, Car, Flame
+  Download, Truck, Scale, Lock, Car, Flame, Siren, ClipboardList
 } from 'lucide-react';
 import { authFetch, hasValidSession } from './api';
 import { stripHtmlTags } from './helpers';
@@ -521,11 +521,22 @@ const AnalyticsDashboard = ({
   const [backendCrimeCategories, setBackendCrimeCategories] = useState([]);
   const [backendManpowerIntel, setBackendManpowerIntel] = useState({ general: {}, byRegion: {} });
   const [manpowerSummaryScope, setManpowerSummaryScope] = useState('GENERAL');
+  const [backendChargeOfficeIntel, setBackendChargeOfficeIntel] = useState({
+    totalHandovers: 0, activeDesks: 0, verifiedDesks: 0, shiftActionFilters: [], byGroup: [], monthlyTrend: []
+  });
+  const [backendEru999Intel, setBackendEru999Intel] = useState({
+    hasClearance: false, totalDispatches: 0, todayDispatches: 0, avgResponseMinutes: 0,
+    categoryFilters: [], unitFilters: [], regionCategoryData: [], monthlyTrend: []
+  });
 
   const [loading, setLoading] = useState(false);
   const [expandedManpowerRegion, setExpandedManpowerRegion] = useState(null);
   const [expandedCrimeRegion, setExpandedCrimeRegion] = useState(null);
+  const [expandedEruRegion, setExpandedEruRegion] = useState(null);
+  const [selectedEruCategory, setSelectedEruCategory] = useState('ALL');
+  const [selectedCoAction, setSelectedCoAction] = useState('ALL');
   const [selectedDetentionDate, setSelectedDetentionDate] = useState(null);
+
 
   const toggleManpowerRegion = (regionName) => setExpandedManpowerRegion((prev) => (prev === regionName ? null : regionName));
   const toggleCrimeRegion = (regionName) => setExpandedCrimeRegion((prev) => (prev === regionName ? null : regionName));
@@ -607,7 +618,14 @@ const AnalyticsDashboard = ({
             if (intelData.manpowerIntelligence) {
               setBackendManpowerIntel(intelData.manpowerIntelligence);
             }
+            if (intelData.chargeOfficeIntelligence) {
+              setBackendChargeOfficeIntel(intelData.chargeOfficeIntelligence);
+            }
+            if (intelData.eru999Intelligence) {
+              setBackendEru999Intel(intelData.eru999Intelligence);
+            }
           }
+
         }
       } catch (err) {
         if (err.message !== 'UNAUTHORIZED') console.error("Failed to fetch analytics data from NeonDB:", err);
@@ -1066,10 +1084,12 @@ const AnalyticsDashboard = ({
       )}
 
       {/* Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-9 gap-1">
+      <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-11 gap-1">
         {[
           { id: 'SUCCESS', label: '🌟 Success Stories' },
           { id: 'CRIME', label: '📊 Crime Categories' },
+          { id: 'CHARGE_OFFICE', label: '📘 Charge Office' },
+          ...(backendEru999Intel.hasClearance ? [{ id: 'ERU_999', label: '🚨 999 ERU' }] : []),
           { id: 'EXHIBITS', label: '🚚 Exhibits' },
           { id: 'DETENTIONS', label: '🔒 Detentions' },
           { id: 'ACCIDENTS', label: '🚓 Accidents' },
@@ -1153,8 +1173,9 @@ const AnalyticsDashboard = ({
         </div>
 
         <span className="text-[10px] font-extrabold text-[#596E47] bg-[#e9eedf] px-2 py-0.5 rounded border border-[#cfe1b9]">
-          Total Entries: {activeDomain === 'SUCCESS' ? displaySuccessStories.length : activeDomain === 'CRIME' ? crimeComparativeMatrix.totals.grandTotal : activeDomain === 'EXHIBITS' ? exhibitGroupedData.length : activeDomain === 'FIRES' ? displayFireIncidents.length : activeDomain === 'ACCIDENTS' ? displayAccidentsList.length : timeFilteredDataset.length}
+          Total Entries: {activeDomain === 'SUCCESS' ? displaySuccessStories.length : activeDomain === 'CRIME' ? crimeComparativeMatrix.totals.grandTotal : activeDomain === 'CHARGE_OFFICE' ? backendChargeOfficeIntel.totalHandovers : activeDomain === 'ERU_999' ? backendEru999Intel.totalDispatches : activeDomain === 'EXHIBITS' ? exhibitGroupedData.length : activeDomain === 'FIRES' ? displayFireIncidents.length : activeDomain === 'ACCIDENTS' ? displayAccidentsList.length : timeFilteredDataset.length}
         </span>
+
       </div>
 
       {/* SUCCESS STORIES TAB */}
@@ -1376,6 +1397,262 @@ const AnalyticsDashboard = ({
                   })}
                   {displayCrimeCategories.length === 0 && (
                     <tr><td colSpan="2" className="text-center py-6 text-[10px] text-[#736450]">No crimes logged for the selected period.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CHARGE OFFICE ANALYSIS TAB */}
+      {activeDomain === 'CHARGE_OFFICE' && (
+        <div className="space-y-3 pb-8">
+          <div className="bg-[#3a3225] rounded-xl p-3 text-[#f4eee2] shadow-sm border border-[#534735]">
+            <h2 className="text-xs font-extrabold flex items-center tracking-wide text-[#f4eee2]">
+              <ClipboardList className="mr-2 text-[#C5A880] w-3.5 h-3.5" /> Charge Office Station Diary &amp; 12-Hour Desk Analytics
+            </h2>
+            <p className="text-[10px] text-[#b8ab97] mt-0.5 leading-tight">
+              Tracking Station Diary handovers, sequential SD actions, and active OTP-verified desks across {groupLabelText.toLowerCase()}s.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="bg-white rounded-xl p-3 border border-[#e2d6c3] shadow-xs">
+              <div className="text-[9px] font-black uppercase text-[#736450]">Total SD Handovers Logged</div>
+              <div className="text-xl font-black text-[#3a3225] mt-0.5">{backendChargeOfficeIntel.totalHandovers}</div>
+            </div>
+            <div className="bg-white rounded-xl p-3 border border-[#e2d6c3] shadow-xs">
+              <div className="text-[9px] font-black uppercase text-[#736450]">Active 12-Hour Desks</div>
+              <div className="text-xl font-black text-blue-800 mt-0.5">{backendChargeOfficeIntel.activeDesks}</div>
+            </div>
+            <div className="bg-white rounded-xl p-3 border border-[#e2d6c3] shadow-xs">
+              <div className="text-[9px] font-black uppercase text-[#736450]">OTP-Verified Desks</div>
+              <div className="text-xl font-black text-emerald-700 mt-0.5">{backendChargeOfficeIntel.verifiedDesks}</div>
+            </div>
+          </div>
+
+          {/* Shift Action Filter Pills with Counts */}
+          <div className="bg-white rounded-xl p-2.5 border border-[#e2d6c3] flex flex-wrap items-center gap-1.5">
+            <span className="text-[9px] font-black uppercase text-[#736450] mr-1">SD Action Filters:</span>
+            <button
+              type="button"
+              onClick={() => setSelectedCoAction('ALL')}
+              className={`px-2.5 py-1 rounded-full text-[9.5px] font-extrabold uppercase border cursor-pointer ${
+                selectedCoAction === 'ALL' ? 'bg-[#3a3225] text-[#f4eee2] border-[#3a3225]' : 'bg-[#fbf8f3] text-[#594d3c] border-[#e2d6c3]'
+              }`}
+            >
+              ALL ({backendChargeOfficeIntel.totalHandovers})
+            </button>
+            {(backendChargeOfficeIntel.shiftActionFilters || []).map((f) => (
+              <button
+                key={f.name}
+                type="button"
+                onClick={() => setSelectedCoAction(selectedCoAction === f.name ? 'ALL' : f.name)}
+                className={`px-2.5 py-1 rounded-full text-[9.5px] font-extrabold uppercase border cursor-pointer ${
+                  selectedCoAction === f.name ? 'bg-[#596E47] text-white border-[#4A5D4E]' : 'bg-[#fbf8f3] text-[#594d3c] border-[#e2d6c3]'
+                }`}
+              >
+                {f.name} ({f.count})
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="bg-white rounded-xl shadow-xs border border-[#e2d6c3] p-3 h-[310px]">
+              <h3 className="text-[11px] font-black text-[#3a3225] uppercase mb-2">Handovers &amp; Active Desks by {groupLabelText}</h3>
+              {(backendChargeOfficeIntel.byGroup || []).length > 0 ? (
+                <ResponsiveContainer width="100%" height="90%">
+                  <BarChart data={backendChargeOfficeIntel.byGroup} margin={{ top: 10, right: 15, left: 0, bottom: 45 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2d6c3" />
+                    <XAxis dataKey="label" interval={0} angle={-20} textAnchor="end" height={55} tick={{ fontSize: 9, fontWeight: 'bold' }} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 9 }} />
+                    <Tooltip contentStyle={{ borderRadius: '8px', fontSize: '10px', fontWeight: 'bold' }} />
+                    <Legend wrapperStyle={{ fontSize: '9px', fontWeight: 'bold' }} />
+                    <Bar dataKey="handovers" name="SD Handovers" fill="#596E47" radius={[4, 4, 0, 0]} maxBarSize={28} />
+                    <Bar dataKey="activeDesks" name="Active Desks" fill="#2563EB" radius={[4, 4, 0, 0]} maxBarSize={28} />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-[10px] text-[#736450]">No Charge Office handover data available.</div>
+              )}
+            </div>
+
+            <div className="bg-white rounded-xl shadow-xs border border-[#e2d6c3] p-3 h-[310px]">
+              <h3 className="text-[11px] font-black text-[#3a3225] uppercase mb-2">Monthly SD Handover Trend</h3>
+              <ResponsiveContainer width="100%" height="90%">
+                <LineChart data={backendChargeOfficeIntel.monthlyTrend || []} margin={{ top: 10, right: 15, left: 0, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2d6c3" />
+                  <XAxis dataKey="month" tick={{ fontSize: 9, fontWeight: 'bold' }} />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 9 }} />
+                  <Tooltip contentStyle={{ borderRadius: '8px', fontSize: '10px', fontWeight: 'bold' }} />
+                  <Line type="monotone" dataKey="count" name="Handovers" stroke="#596E47" strokeWidth={3} dot={{ r: 4 }} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          <div className="bg-[#fbf8f3] rounded-xl shadow-xs border border-[#e2d6c3] overflow-hidden">
+            <div className="max-h-[380px] overflow-y-auto custom-scrollbar">
+              <table className="w-full divide-y divide-[#e2d6c3] text-[10px]">
+                <thead className="sticky top-0 z-20 bg-gradient-to-b from-[#f4eee2] to-[#e6dfd1] text-[#3a3225] font-extrabold border-b-2 border-[#d3c2a8]">
+                  <tr>
+                    <th className="px-3 py-2 text-left uppercase border-r border-[#d3c2a8]">{groupLabelText}</th>
+                    <th className="px-3 py-2 text-center uppercase border-r border-[#d3c2a8]">Handovers {selectedCoAction !== 'ALL' ? `(${selectedCoAction})` : ''}</th>
+                    <th className="px-3 py-2 text-center uppercase">Active Desks</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#e2d6c3]">
+                  {(backendChargeOfficeIntel.byGroup || []).map((row, i) => (
+                    <tr key={i} className="hover:bg-[#e9eedf]/30">
+                      <td className="px-3 py-2 font-extrabold text-[#3a3225] uppercase border-r border-[#e2d6c3]">{row.label}</td>
+                      <td className="px-3 py-2 text-center font-black text-[#596E47] border-r border-[#e2d6c3]">
+                        {selectedCoAction === 'ALL' ? row.handovers : (row.actions?.[selectedCoAction] || 0)}
+                      </td>
+                      <td className="px-3 py-2 text-center font-bold text-blue-800">{row.activeDesks}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 999 ERU ANALYSIS TAB (Replicates Crime Registry Regional Expandable Logic + ERU Filters) */}
+      {activeDomain === 'ERU_999' && backendEru999Intel.hasClearance && (
+        <div className="space-y-3 pb-8">
+          <div className="bg-slate-900 rounded-xl p-3 text-white shadow-sm border border-slate-700">
+            <h2 className="text-xs font-extrabold flex items-center tracking-wide">
+              <Siren className="mr-2 text-red-500 w-4 h-4" /> 999 ERU — Emergency Response Unit Analytics
+            </h2>
+            <p className="text-[10px] text-slate-300 mt-0.5 leading-tight">
+              Category filter counts, regional unit volumes, average response times, and monthly dispatch trends.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="bg-white rounded-xl p-3 border border-[#e2d6c3] shadow-xs">
+              <div className="text-[9px] font-black uppercase text-[#736450]">Total 999 ERU Dispatches</div>
+              <div className="text-xl font-black text-slate-900 mt-0.5">{backendEru999Intel.totalDispatches}</div>
+            </div>
+            <div className="bg-white rounded-xl p-3 border border-[#e2d6c3] shadow-xs">
+              <div className="text-[9px] font-black uppercase text-[#736450]">Today&apos;s Calls</div>
+              <div className="text-xl font-black text-red-600 mt-0.5">{backendEru999Intel.todayDispatches}</div>
+            </div>
+            <div className="bg-white rounded-xl p-3 border border-[#e2d6c3] shadow-xs">
+              <div className="text-[9px] font-black uppercase text-[#736450] flex items-center gap-1"><Clock size={11} /> Avg Response Time</div>
+              <div className="text-xl font-black text-emerald-700 mt-0.5">{backendEru999Intel.avgResponseMinutes} <span className="text-xs">mins</span></div>
+            </div>
+          </div>
+
+          {/* ERU Category Filter Pills with Exact Counts */}
+          <div className="bg-white rounded-xl p-2.5 border border-[#e2d6c3] flex flex-wrap items-center gap-1.5">
+            <span className="text-[9px] font-black uppercase text-[#736450] mr-1">ERU Categories:</span>
+            <button
+              type="button"
+              onClick={() => setSelectedEruCategory('ALL')}
+              className={`px-2.5 py-1 rounded-full text-[9.5px] font-extrabold uppercase border cursor-pointer ${
+                selectedEruCategory === 'ALL' ? 'bg-slate-900 text-white border-slate-900' : 'bg-[#fbf8f3] text-[#594d3c] border-[#e2d6c3]'
+              }`}
+            >
+              ALL ({backendEru999Intel.totalDispatches})
+            </button>
+            {(backendEru999Intel.categoryFilters || []).map((cat) => (
+              <button
+                key={cat.name}
+                type="button"
+                onClick={() => setSelectedEruCategory(selectedEruCategory === cat.name ? 'ALL' : cat.name)}
+                className={`px-2.5 py-1 rounded-full text-[9.5px] font-extrabold uppercase border cursor-pointer ${
+                  selectedEruCategory === cat.name ? 'bg-red-700 text-white border-red-700' : 'bg-[#fbf8f3] text-[#594d3c] border-[#e2d6c3]'
+                }`}
+              >
+                {cat.name} ({cat.count})
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="bg-white rounded-xl shadow-xs border border-[#e2d6c3] p-3 h-[330px]">
+              <h3 className="text-[11px] font-black text-[#3a3225] uppercase mb-2">Dispatches by ERU Category</h3>
+              {(backendEru999Intel.categoryFilters || []).length > 0 ? (
+                <ResponsiveContainer width="100%" height="90%">
+                  <BarChart data={backendEru999Intel.categoryFilters} margin={{ top: 10, right: 15, left: 0, bottom: 55 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2d6c3" />
+                    <XAxis dataKey="name" interval={0} angle={-22} textAnchor="end" height={60} tick={{ fontSize: 8.5, fontWeight: 'bold' }} />
+                    <YAxis allowDecimals={false} tick={{ fontSize: 9 }} />
+                    <Tooltip contentStyle={{ borderRadius: '8px', fontSize: '10px', fontWeight: 'bold' }} />
+                    <Bar dataKey="count" name="Dispatches" fill="#B91C1C" radius={[4, 4, 0, 0]} maxBarSize={32} />
+                  </BarChart>
+                </ResponsiveContainer>
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-[10px] text-[#736450]">No 999 ERU category data available.</div>
+              )}
+            </div>
+
+            <div className="bg-white rounded-xl shadow-xs border border-[#e2d6c3] p-3 h-[330px]">
+              <h3 className="text-[11px] font-black text-[#3a3225] uppercase mb-2">Monthly 999 ERU Dispatch Trend</h3>
+              <ResponsiveContainer width="100%" height="90%">
+                <LineChart data={backendEru999Intel.monthlyTrend || []} margin={{ top: 10, right: 15, left: 0, bottom: 5 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2d6c3" />
+                  <XAxis dataKey="month" tick={{ fontSize: 9, fontWeight: 'bold' }} />
+                  <YAxis allowDecimals={false} tick={{ fontSize: 9 }} />
+                  <Tooltip contentStyle={{ borderRadius: '8px', fontSize: '10px', fontWeight: 'bold' }} />
+                  <Line type="monotone" dataKey="count" name="ERU Dispatches" stroke="#DC2626" strokeWidth={3} dot={{ r: 4 }} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          {/* Expandable Regional / Unit ERU Breakdown (mirrors Crime Categories table) */}
+          <div className="bg-[#fbf8f3] rounded-xl shadow-xs border border-[#e2d6c3] overflow-hidden">
+            <div className="bg-[#efece6] px-3 py-1.5 border-b border-[#d3c2a8]">
+              <h3 className="text-[11px] font-black text-[#3a3225] uppercase">999 ERU Volumes &amp; Avg Response by {groupLabelText}</h3>
+            </div>
+            <div className="max-h-[420px] overflow-y-auto custom-scrollbar">
+              <table className="w-full divide-y divide-[#e2d6c3] text-[10px]">
+                <thead className="sticky top-0 z-20 bg-gradient-to-b from-[#f4eee2] to-[#e6dfd1] text-[#3a3225] font-extrabold border-b-2 border-[#d3c2a8]">
+                  <tr>
+                    <th className="px-3 py-2 text-left uppercase border-r border-[#d3c2a8]">{groupLabelText}</th>
+                    <th className="px-3 py-2 text-center uppercase border-r border-[#d3c2a8]">Total Dispatches</th>
+                    <th className="px-3 py-2 text-center uppercase">Avg Response (Mins)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#e2d6c3]">
+                  {(backendEru999Intel.regionCategoryData || []).map((reg) => {
+                    const isExpanded = expandedEruRegion === reg.region;
+                    const visibleCats = selectedEruCategory === 'ALL'
+                      ? (reg.categoryList || [])
+                      : (reg.categoryList || []).filter((c) => c.name === selectedEruCategory);
+                    const filteredTotal = selectedEruCategory === 'ALL'
+                      ? reg.totalDispatches
+                      : visibleCats.reduce((s, c) => s + c.count, 0);
+
+                    return (
+                      <React.Fragment key={reg.region}>
+                        <tr
+                          onClick={() => setExpandedEruRegion(isExpanded ? null : reg.region)}
+                          className="bg-[#efece6]/50 hover:bg-[#e9eedf]/50 cursor-pointer border-t border-[#d3c2a8]"
+                        >
+                          <td className="px-3 py-2 font-extrabold text-[#3a3225] uppercase flex items-center space-x-1.5 border-r border-[#e2d6c3]">
+                            <span className="text-red-700">{isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
+                            <span>{reg.region}</span>
+                          </td>
+                          <td className="px-3 py-2 text-center font-black text-red-700 border-r border-[#e2d6c3]">{filteredTotal}</td>
+                          <td className="px-3 py-2 text-center font-bold text-emerald-700">{reg.avgResponseMinutes} mins</td>
+                        </tr>
+                        {isExpanded && visibleCats.map((cat, idx) => (
+                          <tr key={`${reg.region}-${idx}`} className="bg-white">
+                            <td className="px-3 py-1.5 pl-8 font-semibold text-[#594d3c] uppercase border-r border-[#e2d6c3]">— {cat.name}</td>
+                            <td className="px-3 py-1.5 text-center font-bold text-red-700 border-r border-[#e2d6c3]">{cat.count}</td>
+                            <td className="px-3 py-1.5 text-center text-[#736450]">—</td>
+                          </tr>
+                        ))}
+                      </React.Fragment>
+                    );
+                  })}
+                  {(backendEru999Intel.regionCategoryData || []).length === 0 && (
+                    <tr><td colSpan={3} className="text-center py-6 text-[#736450]">No 999 ERU dispatches recorded for the selected filters.</td></tr>
                   )}
                 </tbody>
               </table>
@@ -1903,6 +2180,14 @@ const AnalyticsDashboard = ({
                   <tr className="hover:bg-[#e9eedf]/30 align-top"><td className="px-4 py-2 text-[11px] font-bold text-[#3a3225] border-r border-[#e2d6c3]">Total Fire & Arson Outbreaks Tracked</td><td className="px-4 py-2 text-right font-black text-amber-700 text-[11px]">{summaryAggregates.totalFires}</td></tr>
                   <tr className="hover:bg-[#e9eedf]/30 align-top"><td className="px-4 py-2 text-[11px] font-bold text-[#3a3225] border-r border-[#e2d6c3]">Total Suspects Arrested (Ops)</td><td className="px-4 py-2 text-right font-black text-[#596E47] text-[11px]">{summaryAggregates.totalArrests}</td></tr>
                   <tr className="hover:bg-[#e9eedf]/30 align-top"><td className="px-4 py-2 text-[11px] font-bold text-[#3a3225] border-r border-[#e2d6c3]">Total Crime Incidents Recorded</td><td className="px-4 py-2 text-right font-black text-[#3a3225] text-[11px]">{summaryAggregates.totalCrimes}</td></tr>
+                  <tr className="hover:bg-[#e9eedf]/30 align-top"><td className="px-4 py-2 text-[11px] font-bold text-[#3a3225] border-r border-[#e2d6c3]">Total Charge Office SD Handovers Logged</td><td className="px-4 py-2 text-right font-black text-indigo-800 text-[11px]">{backendChargeOfficeIntel.totalHandovers}</td></tr>
+                  <tr className="hover:bg-[#e9eedf]/30 align-top"><td className="px-4 py-2 text-[11px] font-bold text-[#3a3225] border-r border-[#e2d6c3]">Active Locked Charge Office Desks (Verified)</td><td className="px-4 py-2 text-right font-black text-emerald-700 text-[11px]">{backendChargeOfficeIntel.activeDesks} ({backendChargeOfficeIntel.verifiedDesks} Verified)</td></tr>
+                  {backendEru999Intel.hasClearance && (
+                    <>
+                      <tr className="hover:bg-[#e9eedf]/30 align-top"><td className="px-4 py-2 text-[11px] font-bold text-[#3a3225] border-r border-[#e2d6c3]">Total 999 ERU Emergency Dispatches</td><td className="px-4 py-2 text-right font-black text-red-700 text-[11px]">{backendEru999Intel.totalDispatches}</td></tr>
+                      <tr className="hover:bg-[#e9eedf]/30 align-top"><td className="px-4 py-2 text-[11px] font-bold text-[#3a3225] border-r border-[#e2d6c3]">999 ERU Average Response Time</td><td className="px-4 py-2 text-right font-black text-emerald-700 text-[11px]">{backendEru999Intel.avgResponseMinutes} mins</td></tr>
+                    </>
+                  )}
                 </tbody>
               </table>
             </div>

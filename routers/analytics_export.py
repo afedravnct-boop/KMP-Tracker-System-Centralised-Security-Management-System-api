@@ -43,6 +43,51 @@ REGIONAL_HIERARCHY = {
     "POLICE HEADQUARTERS": ["NAGURU"]
 }
 
+ERU_STANDARD_CATEGORIES = [
+    "ACCIDENT CASUALTY EVACUATION",
+    "CRIMINAL ACTIVITY",
+    "FIRE",
+    "PUBLIC DISORDER",
+    "TERRITORIAL SUPPORT",
+    "ESCORT DUTY",
+    "MEDICAL EVACUATION",
+    "FALSE ALARM",
+]
+
+def check_analytics_eru_999_clearance(current_user) -> bool:
+    if not current_user:
+        return False
+    role = (getattr(current_user, "role", "") or "").strip().upper()
+    pos = (getattr(current_user, "position", "") or "").strip().upper()
+    stn = (getattr(current_user, "station", "") or "").strip().upper()
+    fnum = (getattr(current_user, "fnum", "") or "").strip().upper()
+
+    perms = getattr(current_user, "permissions", None) or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
+    if isinstance(perms, dict) and perms.get("acc_eru_999") is True:
+        return True
+
+    if role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER"}:
+        return True
+    if any(
+        kw in pos
+        for kw in (
+            "RPC", "REGIONAL COMMANDER", "DEPUTY COMMANDER",
+            "KMP COMMANDER", "DEPUTY KMP COMMANDER", "COMD KMP",
+            "KMP ADMIN", "ADMIN KMP", "KMP OPERATIONS", "OPERATIONS KMP", "KMP OPS",
+            "DIRECTOR OPS", "DIRECTOR OPERATIONS",
+        )
+    ):
+        return True
+    if any("999" in f or "ERU" in f for f in (role, pos, stn, fnum)):
+        return True
+    return False
+
+
 RANK_HIERARCHY = [
     'IGP', 'DIGP', 'AIGP', 'SCP', 'CP', 'ACP', 'SSP', 'SP', 'SASP', 'ASP', 'IP', 'AIP',
     'HCM', 'HC', 'S/SGT', 'SSGT', 'SGT', 'CPL', 'L/CPL', 'PC', 'PPC', 'SPC'
@@ -176,7 +221,7 @@ def apply_precise_regional_scoping(query, ModelClass, selected_region: Optional[
                     func.upper(ModelClass.station) == f"{clean_sel_stn} HQ"
                 )
             )
-        return query.filter(or_(*conds))
+        return query.filter(or_(*conds)) if conds else query
 
     if sel_reg and sel_reg != "ALL REGIONS":
         conds = []
@@ -187,7 +232,7 @@ def apply_precise_regional_scoping(query, ModelClass, selected_region: Optional[
             region_stations = [s.upper() for s in REGIONAL_HIERARCHY[sel_reg]]
             conds.append(func.upper(ModelClass.station).in_(region_stations))
 
-        return query.filter(or_(*conds))
+        return query.filter(or_(*conds)) if conds else query
 
     if not is_absolute_global:
         conds = []
@@ -513,6 +558,9 @@ def get_dashboard_intelligence(
         AccidentsModel = get_model_safe('accidents_statistics', 'Accidents_Statistics', 'AccidentsStatistics')
         FireModel = get_model_safe('fire_statistics', 'Fire_Statistics', 'FireStatistics')
         NomModel = get_model_safe('Nominal_Roll', 'NominalRoll', 'nominal_roll')
+        COHandoverModel = get_model_safe('ChargeOfficeShiftHandover', 'ChargeOfficeHandovers', 'charge_office_shift_handovers')
+        CODeskModel = get_model_safe('ChargeOfficeDeskSession', 'charge_office_desk_sessions')
+        EruModel = get_model_safe('Eru999Incident', 'eru_999_incidents')
 
         def query_scoped(ModelClass):
             if not ModelClass:
@@ -533,6 +581,10 @@ def get_dashboard_intelligence(
         accidents_records = query_scoped(AccidentsModel)
         fire_records = query_scoped(FireModel)
         nom_records = [r for r in query_scoped(NomModel) if not is_invalid_roster_entry(r)]
+        co_handover_records = query_scoped(COHandoverModel)
+        co_desk_records = [d for d in query_scoped(CODeskModel) if getattr(d, 'active', False) is True]
+        has_eru_clearance = check_analytics_eru_999_clearance(current_user)
+        eru_records = query_scoped(EruModel) if (EruModel and has_eru_clearance) else []
 
         comparison_level = get_comparison_level(current_user, region)
 
@@ -858,6 +910,149 @@ def get_dashboard_intelligence(
             "availableColumns": [{"key": k, "label": lbl} for k, lbl, _ in NOMINAL_ROLL_ANALYSIS_COLUMNS]
         }
 
+        # 8. CHARGE OFFICE HANDOVER & DESK SESSION INTELLIGENCE
+        co_shift_counts = {}
+        co_group_map = {}
+        co_monthly_map = {m: 0 for m in month_names}
+        co_verified_desks = 0
+
+        for h in co_handover_records:
+            try:
+                action_lbl = str(getattr(h, 'shift_label', 'HANDOVER') or 'HANDOVER').strip().upper()
+                co_shift_counts[action_lbl] = co_shift_counts.get(action_lbl, 0) + 1
+
+                h_stn = str(getattr(h, 'station', 'UNKNOWN') or 'UNKNOWN').strip().upper()
+                h_reg = get_official_region_for_station(h_stn, getattr(h, 'region', ''))
+                grp = get_group_label(comparison_level, h_stn, h_reg)
+
+                if grp not in co_group_map:
+                    co_group_map[grp] = {"label": grp, "handovers": 0, "activeDesks": 0, "actions": {}}
+                co_group_map[grp]["handovers"] += 1
+                co_group_map[grp]["actions"][action_lbl] = co_group_map[grp]["actions"].get(action_lbl, 0) + 1
+
+                d_str = str(getattr(h, 'date_recorded', getattr(h, 'created_at', '')) or '')
+                if d_str and d_str != 'None':
+                    clean_d = d_str.split('T')[0][:10]
+                    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+                        try:
+                            dt = datetime.strptime(clean_d, fmt)
+                            co_monthly_map[month_names[dt.month - 1]] += 1
+                            break
+                        except ValueError:
+                            continue
+            except Exception:
+                continue
+
+        for d in co_desk_records:
+            try:
+                if getattr(d, 'is_verified', False):
+                    co_verified_desks += 1
+                d_stn = str(getattr(d, 'station', 'UNKNOWN') or 'UNKNOWN').strip().upper()
+                d_reg = get_official_region_for_station(d_stn, getattr(d, 'region', ''))
+                grp = get_group_label(comparison_level, d_stn, d_reg)
+                if grp not in co_group_map:
+                    co_group_map[grp] = {"label": grp, "handovers": 0, "activeDesks": 0, "actions": {}}
+                co_group_map[grp]["activeDesks"] += 1
+            except Exception:
+                continue
+
+        charge_office_intelligence = {
+            "totalHandovers": len(co_handover_records),
+            "activeDesks": len(co_desk_records),
+            "verifiedDesks": co_verified_desks,
+            "shiftActionFilters": [
+                {"name": k, "count": v}
+                for k, v in sorted(co_shift_counts.items(), key=lambda x: x[1], reverse=True)
+            ],
+            "byGroup": sorted(co_group_map.values(), key=lambda x: x["handovers"], reverse=True),
+            "monthlyTrend": [{"month": m, "count": co_monthly_map[m]} for m in month_names],
+        }
+
+        # 9. 999 ERU INTELLIGENCE (Replicates Crime Registry Category Logic + ERU Filters & Response Metrics)
+        today_eat_str = datetime.now(pytz.timezone("Africa/Nairobi")).strftime("%Y-%m-%d")
+        today_eat_dmy = datetime.now(pytz.timezone("Africa/Nairobi")).strftime("%d/%m/%Y")
+
+        eru_cat_counts = {cat: 0 for cat in ERU_STANDARD_CATEGORIES}
+        eru_unit_counts = {}
+        eru_region_map = {}
+        eru_monthly_map = {m: 0 for m in month_names}
+        eru_resp_mins = []
+        eru_today_count = 0
+
+        for er in eru_records:
+            try:
+                cat = str(getattr(er, 'category', 'CRIMINAL ACTIVITY') or 'CRIMINAL ACTIVITY').strip().upper()
+                eru_cat_counts[cat] = eru_cat_counts.get(cat, 0) + 1
+
+                unit_name = str(getattr(er, 'unit', '999 ERU') or '999 ERU').strip().upper()
+                eru_unit_counts[unit_name] = eru_unit_counts.get(unit_name, 0) + 1
+
+                er_reg = get_official_region_for_station(unit_name, getattr(er, 'region', ''))
+                grp = get_group_label(comparison_level, unit_name, er_reg)
+
+                if grp not in eru_region_map:
+                    eru_region_map[grp] = {
+                        "region": grp,
+                        "totalDispatches": 0,
+                        "respMins": [],
+                        "categories": {},
+                    }
+                eru_region_map[grp]["totalDispatches"] += 1
+                eru_region_map[grp]["categories"][cat] = eru_region_map[grp]["categories"].get(cat, 0) + 1
+
+                r_min = getattr(er, 'response_minutes', None)
+                if r_min is not None:
+                    r_min_int = safe_int(r_min)
+                    eru_resp_mins.append(r_min_int)
+                    eru_region_map[grp]["respMins"].append(r_min_int)
+
+                d_str = str(getattr(er, 'date', getattr(er, 'created_at', '')) or '')
+                if d_str and d_str != 'None':
+                    clean_d = d_str.split('T')[0][:10]
+                    if clean_d in (today_eat_str, today_eat_dmy):
+                        eru_today_count += 1
+                    for fmt in ("%Y-%m-%d", "%d/%m/%Y"):
+                        try:
+                            dt = datetime.strptime(clean_d, fmt)
+                            eru_monthly_map[month_names[dt.month - 1]] += 1
+                            break
+                        except ValueError:
+                            continue
+            except Exception:
+                continue
+
+        eru_region_category_data = []
+        for grp, obj in eru_region_map.items():
+            avg_m = round(sum(obj["respMins"]) / len(obj["respMins"]), 1) if obj["respMins"] else 0
+            cat_list = [
+                {"name": c, "count": cnt}
+                for c, cnt in sorted(obj["categories"].items(), key=lambda x: x[1], reverse=True)
+            ]
+            eru_region_category_data.append({
+                "region": grp,
+                "totalDispatches": obj["totalDispatches"],
+                "avgResponseMinutes": avg_m,
+                "categoryList": cat_list,
+            })
+        eru_region_category_data.sort(key=lambda x: x["totalDispatches"], reverse=True)
+
+        eru_999_intelligence = {
+            "hasClearance": has_eru_clearance,
+            "totalDispatches": len(eru_records),
+            "todayDispatches": eru_today_count,
+            "avgResponseMinutes": round(sum(eru_resp_mins) / len(eru_resp_mins), 1) if eru_resp_mins else 0,
+            "categoryFilters": [
+                {"name": k, "count": v}
+                for k, v in sorted(eru_cat_counts.items(), key=lambda x: (-x[1], x[0]))
+            ],
+            "unitFilters": [
+                {"name": k, "count": v}
+                for k, v in sorted(eru_unit_counts.items(), key=lambda x: x[1], reverse=True)
+            ],
+            "regionCategoryData": eru_region_category_data,
+            "monthlyTrend": [{"month": m, "count": eru_monthly_map[m]} for m in month_names],
+        }
+
         return {
             "comparisonLevel": comparison_level,
             "detentionCalendar": {
@@ -887,7 +1082,9 @@ def get_dashboard_intelligence(
             "crimeCategoryData": crime_category_data,
             "exhibitsData": exhibits_formatted,
             "accidentsData": accidents_formatted,
-            "manpowerIntelligence": manpower_intelligence
+            "manpowerIntelligence": manpower_intelligence,
+            "chargeOfficeIntelligence": charge_office_intelligence,
+            "eru999Intelligence": eru_999_intelligence,
         }
     except Exception as e:
         print(f"Dashboard Intelligence Critical Error: {e}")
@@ -903,7 +1100,9 @@ def get_dashboard_intelligence(
             "crimeCategoryData": [],
             "exhibitsData": [],
             "accidentsData": [],
-            "manpowerIntelligence": {"general": {}, "byRegion": {}, "selectedColumns": [], "availableColumns": []}
+            "manpowerIntelligence": {"general": {}, "byRegion": {}, "selectedColumns": [], "availableColumns": []},
+            "chargeOfficeIntelligence": {"totalHandovers": 0, "activeDesks": 0, "verifiedDesks": 0, "shiftActionFilters": [], "byGroup": [], "monthlyTrend": []},
+            "eru999Intelligence": {"hasClearance": False, "totalDispatches": 0, "todayDispatches": 0, "avgResponseMinutes": 0, "categoryFilters": [], "unitFilters": [], "regionCategoryData": [], "monthlyTrend": []},
         }
 
 @router.get("/export")
@@ -924,6 +1123,9 @@ def export_analytics_report(
         ExhibitModel = get_model_safe('Impounded_Exhibits', 'Exhibits', 'impounded_exhibits')
         LockupModel = get_model_safe('LockupMatrix', 'lockup_matrix', 'suspect_lockup')
         AccidentsModel = get_model_safe('Accidents_Statistics', 'AccidentsStatistics', 'accidents_statistics')
+        COHandoverModel = get_model_safe('ChargeOfficeShiftHandover', 'ChargeOfficeHandovers', 'charge_office_shift_handovers')
+        CODeskModel = get_model_safe('ChargeOfficeDeskSession', 'charge_office_desk_sessions')
+        EruModel = get_model_safe('Eru999Incident', 'eru_999_incidents')
 
         def get_scoped_records(ModelClass):
             if not ModelClass:
@@ -936,6 +1138,10 @@ def export_analytics_report(
         ops_records = get_scoped_records(StatsModel)
         ss_records = get_scoped_records(StoryModel)
         nom_records = [r for r in get_scoped_records(NomModel) if not is_invalid_roster_entry(r)]
+        co_handover_records = get_scoped_records(COHandoverModel)
+        co_desk_records = [d for d in get_scoped_records(CODeskModel) if getattr(d, 'active', False) is True]
+        has_eru_clearance = check_analytics_eru_999_clearance(current_user)
+        eru_records = get_scoped_records(EruModel) if (EruModel and has_eru_clearance) else []
         agric_records = get_scoped_records(AgricModel)
         ex_records = get_scoped_records(ExhibitModel)
         lockup_records = get_scoped_records(LockupModel)
@@ -1085,6 +1291,9 @@ def export_analytics_report(
             comp_counts[cat] = comp_counts.get(cat, 0) + 1
         comp_data = [[k, v] for k, v in sorted(comp_counts.items(), key=lambda x: x[1], reverse=True)]
 
+        eru_resp_vals = [safe_int(getattr(r, 'response_minutes', 0)) for r in eru_records if getattr(r, 'response_minutes', None) is not None]
+        eru_avg_resp = round(sum(eru_resp_vals) / len(eru_resp_vals), 1) if eru_resp_vals else 0
+
         summary_table_data = [
             ["Total General Manpower (Force-Wide)", len(nom_records)],
             ["Total General Male Personnel", total_male_general],
@@ -1101,7 +1310,11 @@ def export_analytics_report(
             ["Total Convictions Obtained Force-Wide", sum(safe_int(getattr(s, 'convicted', 0)) for s in ops_records)],
             ["Total Constitutional Overstays (3+ Days in Cells)", total_overstayed_suspects],
             ["Total Women in Custody (Adults & Juveniles)", total_female_custody],
-            ["Total Juveniles / Minors in Detention", total_juveniles_custody]
+            ["Total Juveniles / Minors in Detention", total_juveniles_custody],
+            ["Total Charge Office SD Handovers Logged", len(co_handover_records)],
+            ["Active Locked Charge Office Desks", len(co_desk_records)],
+            ["Total 999 ERU Emergency Dispatches", len(eru_records)],
+            ["999 ERU Average Response Time (Minutes)", f"{eru_avg_resp} mins"],
         ]
         
         for stn_name, count_val in overstayed_details_map.items():
@@ -1181,6 +1394,20 @@ def export_analytics_report(
                 "E22"
             )
 
+        # Charge Office Handover Sheet + Bar Chart
+        co_action_map = {}
+        for h in co_handover_records:
+            act = str(getattr(h, 'shift_label', 'HANDOVER') or 'HANDOVER').strip().upper()
+            co_action_map[act] = co_action_map.get(act, 0) + 1
+        co_action_rows = [[k, v] for k, v in sorted(co_action_map.items(), key=lambda x: x[1], reverse=True)]
+
+        ws_co = add_individual_sheet("Charge Office Handovers", ["Shift Action / SD Filter", "Total Logged"], co_action_rows)
+        if co_action_rows:
+            ws_co.add_chart(
+                build_bar_chart("Charge Office SD Actions", "Shift Action", "Count", ws_co, 3, 3, 2, 1, len(co_action_rows) + 1, show_legend=False),
+                "E2"
+            )
+
         add_individual_sheet("Master Summary Aggregates", ["Operational Metric Attribute", "Aggregate Value / Total"], summary_table_data)
 
         ws_gen = wb.create_sheet(title="General Analytics", index=0)
@@ -1213,7 +1440,8 @@ def export_analytics_report(
         append_stacked_section("6. Cell Detentions Analysis (Weekly Time-Series)", ["Time Period", "Entries Logged", "Total Suspects", "Weekly Trend", "Adult Males", "Trend", "Adult Females", "Trend", "Detained 3+ Days", "Trend"], detention_timeseries["weekly"])
         append_stacked_section("7. Traffic Accidents Analysis (Weekly Time-Series)", ["Time Period", "Entries Logged", "Minor Crashes", "Weekly Trend", "Serious Crashes", "Trend", "Fatal Crashes", "Trend", "Total Victims", "Trend", "Total Instances", "Trend"], accidents_timeseries["weekly"])
         append_stacked_section("8. Comparative Distribution & Volume Trends", ["Category / Offence", "Total Volume"], comp_data)
-        append_stacked_section("9. Master Summary Table (General & Regional Totals)", ["Operational Metric Attribute", "Aggregate Value / Total"], summary_table_data)
+        append_stacked_section("9. Charge Office SD Actions Summary", ["Shift Action / SD Filter", "Total Logged"], co_action_rows)
+        append_stacked_section("10. Master Summary Table (General & Regional Totals)", ["Operational Metric Attribute", "Aggregate Value / Total"], summary_table_data)
 
         for col in ws_gen.columns:
             max_len = max([len(str(cell.value or '')) for cell in col], default=0)
@@ -1271,9 +1499,65 @@ def export_analytics_report(
             ws_crime_comp.column_dimensions[col[0].column_letter].width = min(max_len + 3, 45)
 
         # ====================================================================
+        # A2. 999 ERU COMPARATIVE (KMP NORTH / EAST / SOUTH + CATEGORY PIE)
+        # ====================================================================
+        if has_eru_clearance:
+            ws_eru_comp = wb.create_sheet(title="999 ERU Comparative", index=2)
+            eru_comp_map = {cat: {"KMP NORTH": 0, "KMP EAST": 0, "KMP SOUTH": 0} for cat in ERU_STANDARD_CATEGORIES}
+            for er in eru_records:
+                u_stn = str(getattr(er, 'unit', '') or '').strip().upper()
+                reg = get_official_region_for_station(u_stn, getattr(er, 'region', ''))
+                if reg not in ["KMP NORTH", "KMP EAST", "KMP SOUTH"]:
+                    continue
+                cat = str(getattr(er, 'category', 'CRIMINAL ACTIVITY') or 'CRIMINAL ACTIVITY').strip().upper()
+                if cat not in eru_comp_map:
+                    eru_comp_map[cat] = {"KMP NORTH": 0, "KMP EAST": 0, "KMP SOUTH": 0}
+                eru_comp_map[cat][reg] += 1
+
+            eru_comp_rows = sorted(
+                [(cat, d["KMP NORTH"], d["KMP EAST"], d["KMP SOUTH"], d["KMP NORTH"] + d["KMP EAST"] + d["KMP SOUTH"])
+                 for cat, d in eru_comp_map.items()],
+                key=lambda x: x[4], reverse=True
+            )
+
+            ws_eru_comp.append(["S/N", "999 ERU Category", "KMP North", "KMP East", "KMP South", "Total"])
+            for cell in ws_eru_comp[1]:
+                cell.fill = header_fill; cell.font = header_font; cell.alignment = Alignment(horizontal="center", vertical="center")
+
+            for idx, (cat, n_cnt, e_cnt, s_cnt, tot) in enumerate(eru_comp_rows, 1):
+                ws_eru_comp.append([idx, cat, n_cnt, e_cnt, s_cnt, tot])
+
+            if eru_comp_rows:
+                gt_n = sum(r[1] for r in eru_comp_rows)
+                gt_e = sum(r[2] for r in eru_comp_rows)
+                gt_s = sum(r[3] for r in eru_comp_rows)
+                ws_eru_comp.append(["", "GRAND TOTAL", gt_n, gt_e, gt_s, gt_n + gt_e + gt_s])
+                for cell in ws_eru_comp[ws_eru_comp.max_row]:
+                    cell.fill = section_fill; cell.font = section_font
+
+                ws_eru_comp.add_chart(
+                    build_bar_chart(
+                        "999 ERU Dispatches by Category (KMP North vs East vs South)",
+                        "999 ERU Category",
+                        "Dispatches",
+                        ws_eru_comp, 3, 5, 2, 1, len(eru_comp_rows) + 1,
+                        width=22, height=13
+                    ),
+                    "H2"
+                )
+                ws_eru_comp.add_chart(
+                    build_pie_chart("999 ERU Category Share", ws_eru_comp, 6, 2, 1, len(eru_comp_rows) + 1, width=14, height=11),
+                    "H26"
+                )
+
+            for col in ws_eru_comp.columns:
+                max_len = max([len(str(cell.value or '')) for cell in col], default=0)
+                ws_eru_comp.column_dimensions[col[0].column_letter].width = min(max_len + 3, 45)
+
+        # ====================================================================
         # B. MANPOWER BREAKDOWNS (REGIONAL TABLES + PIE & VERTICAL BAR CHARTS)
         # ====================================================================
-        ws_mp = wb.create_sheet(title="Manpower Charts & Tables", index=2)
+        ws_mp = wb.create_sheet(title="Manpower Charts & Tables", index=3 if has_eru_clearance else 2)
 
         def build_mp_counts(records_subset, extractor_fn):
             counts = {}
@@ -1391,7 +1675,7 @@ def export_analytics_report(
             ws_mp.column_dimensions[col[0].column_letter].width = min(max(max_len + 3, 12), 40)
 
         # Free ORM lists from RAM before serializing Excel + ZIP
-        del cr_records, ops_records, ss_records, nom_records, agric_records, ex_records, lockup_records, accidents_records, reg_grouped_export
+        del cr_records, ops_records, ss_records, nom_records, agric_records, ex_records, lockup_records, accidents_records, co_handover_records, co_desk_records, eru_records, reg_grouped_export
         gc.collect()
 
         excel_stream = io.BytesIO()
@@ -1418,7 +1702,7 @@ def export_analytics_report(
             action_type="UPDATE",
             module="ANALYTICS_EXPORT",
             target_id="MASTER_ANALYTICS_REPORT",
-            changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} securely downloaded time-series encrypted Master Analytics & Operations Report with Vertical Charts, Fire Concentration, and Detention Age Comparison."
+            changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} securely downloaded time-series encrypted Master Analytics & Operations Report with Charge Office, 999 ERU, Vertical Charts, Fire Concentration, and Detention Age Comparison."
         )
 
         return StreamingResponse(
