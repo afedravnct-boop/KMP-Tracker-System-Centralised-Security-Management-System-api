@@ -83,7 +83,8 @@ from routers import (
     consolidated_ledger,
     admin_users,
     charge_office_handover,
-    account_activity_history
+    account_activity_history,
+    eru_999,
 )
 
 # ==========================================
@@ -109,6 +110,7 @@ app.include_router(consolidated_ledger.router)
 app.include_router(admin_users.router)
 app.include_router(charge_office_handover.router)
 app.include_router(account_activity_history.router)
+app.include_router(eru_999.router)
 
 # ==========================================
 # GLOBAL EXCEPTION HANDLER
@@ -482,7 +484,7 @@ try:
                 ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
         """))
         conn.execute(text("""
-            ALTER TABLE charge_office_shift_handovers
+            ALTER TABLE charge_office_handovers
                 ADD COLUMN IF NOT EXISTS desk_label VARCHAR(32),
                 ADD COLUMN IF NOT EXISTS officer_fnum VARCHAR(64),
                 ADD COLUMN IF NOT EXISTS officer_rank VARCHAR(32),

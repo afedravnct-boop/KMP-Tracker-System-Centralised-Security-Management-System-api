@@ -740,6 +740,35 @@ class ChargeOfficeShiftState(Base):
     desk_officers_json = Column(Text, nullable=True)  # {"1": {...}, ..., "5": {...}}
     updated_at = Column(DateTime, default=get_eat_time, nullable=False)
 
+# ==========================================
+# 18. 999 EMERGENCY RESPONSE UNIT (ERU)
+# ==========================================
+class Eru999Incident(Base):
+    __tablename__ = "eru_999_incidents"
+    __table_args__ = {'extend_existing': True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    sn = Column(Integer, index=True, nullable=True)
+    date = Column(String(20), index=True, nullable=False)                 # DD/MM/YYYY
+    time_of_reporting = Column(String(20), nullable=False)               # e.g. 1310hrs
+    eru_ref = Column(String(100), index=True, nullable=False)            # ERU reference
+    incident = Column(String(255), nullable=False)                       # Crime scene, accident scene, etc.
+    place_location = Column(String(255), nullable=False)                 # Place / location
+    response_time = Column(String(20), nullable=False)                   # Actual arrival time e.g. 1335hrs
+    response_minutes = Column(Integer, nullable=True)                    # Auto-calculated minutes to scene
+    action_taken = Column(Text, nullable=False)
+    responsible_officer = Column(String(255), nullable=False)
+
+    region = Column(String(120), index=True, nullable=True)
+    unit = Column(String(120), index=True, nullable=True)
+    patrol_vehicle = Column(String(100), nullable=True)
+    recorded_by = Column(String(160), nullable=True)
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+
+
+Eru999Incidents = Eru999Incident
+eru_999_incidents = Eru999Incident
+
 
 # =====================================================================
 # CROSS-ROUTER COMPATIBILITY ALIASES (COMPREHENSIVE)

@@ -341,9 +341,14 @@ def can_user_view_compliance_alert(user, target_region: Optional[str], target_fn
             if any(_station_matches_jurisdiction(st, cand, user_reg) for cand in station_candidates):
                 return True
 
-        # Match if target_fnum listed the station name directly without "STATION:" prefix
-        if any(_normalize_station_name(t) in norm_user_stns for t in raw_targets):
+        # Match if target_fnum listed the station name or CO-<STATION> directly
+        if any(
+            _normalize_station_name(t) in norm_user_stns
+            or _normalize_station_name(t.replace("CO-", "").replace("CO_", "")) in norm_user_stns
+            for t in raw_targets
+        ):
             return True
+
 
         return False
 
@@ -803,7 +808,6 @@ def _build_base_visibility_conditions(CommModel, current_user):
 
     visibility_conditions = [
         CommModel.sender_fnum == current_user.fnum,
-        CommModel.message_type == "COMPLIANCE_ALERT",
         and_(
             CommModel.target_audience.in_(["SPECIFIC_USER", "MY_ADMIN_TIERS"]),
             or_(*individual_match_conditions)
@@ -811,6 +815,13 @@ def _build_base_visibility_conditions(CommModel, current_user):
     ]
 
     if _is_charge_office_account(current_user):
+        co_stn_raw = str(getattr(current_user, "station", "") or "").strip().upper()
+        if not co_stn_raw and "-" in clean_user_fnum:
+            co_stn_raw = clean_user_fnum.split("-", 1)[1].strip()
+        elif not co_stn_raw and "_" in clean_user_fnum:
+            co_stn_raw = clean_user_fnum.split("_", 1)[1].strip()
+        co_stn_norm = _normalize_station_name(co_stn_raw)
+
         visibility_conditions.append(CommModel.target_audience == "ALL_CHARGE_OFFICES")
         if user_region:
             visibility_conditions.append(
@@ -819,44 +830,17 @@ def _build_base_visibility_conditions(CommModel, current_user):
                     func.upper(CommModel.target_region) == user_region
                 )
             )
-
-    if check_global_view(current_user):
-        visibility_conditions.append(
-            or_(
-                CommModel.target_audience == "ALL",
-                CommModel.target_audience == "ALL_USERS",
-                CommModel.target_audience == "ALL_REGIONS",
-                CommModel.target_audience == "ADMINS_ONLY",
-                CommModel.target_audience == "RPC_ONLY",
-                CommModel.target_audience == "REGIONAL_BROADCAST",
-                CommModel.target_audience == "SPECIFIC_REGION",
-                CommModel.target_audience == "ALL_CHARGE_OFFICES",
-                CommModel.target_audience == "REGION_CHARGE_OFFICES",
-            )
-        )
+        if co_stn_raw or co_stn_norm:
+            co_stn_conds = []
+            if co_stn_raw:
+                co_stn_conds.append(CommModel.target_fnum.ilike(f"%STATION:{co_stn_raw}%"))
+                co_stn_conds.append(CommModel.target_fnum.ilike(f"%{co_stn_raw}%"))
+            if co_stn_norm and co_stn_norm != co_stn_raw:
+                co_stn_conds.append(CommModel.target_fnum.ilike(f"%STATION:{co_stn_norm}%"))
+                co_stn_conds.append(CommModel.target_fnum.ilike(f"%{co_stn_norm}%"))
+            visibility_conditions.append(or_(*co_stn_conds))
     else:
-        visibility_conditions.extend([
-            or_(
-                CommModel.target_audience == "ALL",
-                CommModel.target_audience == "ALL_USERS",
-                CommModel.target_audience == "ALL_REGIONS"
-            ),
-            and_(
-                CommModel.target_audience == "SPECIFIC_REGION", 
-                func.upper(CommModel.target_region) == user_region
-            ),
-            and_(
-                CommModel.target_audience == "REGIONAL_BROADCAST",
-                func.upper(CommModel.target_region) == user_region
-            )
-        ])
-        if user_role in ["ADMIN", "SYSTEM_ADMIN"]:
-            visibility_conditions.append(CommModel.target_audience == "ADMINS_ONLY")
-        if user_role in ["RPC", "DEPUTY COMMANDER"]:
-            visibility_conditions.append(CommModel.target_audience.in_(["RPC_ONLY", "ADMINS_ONLY"]))
-
-
-    return visibility_conditions
+        visibility_conditions.append(CommModel.message_type == "COMPLIANCE_ALERT")
 
 
 @router.get("/Admin_Communication")
