@@ -253,6 +253,8 @@ def get_current_user(
                 "/desks/status",
                 "/desks/select-and-send-code",
                 "/desks/verify-code",
+                "/desks/request-regain-otp",
+                "/desks/verify-regain-otp",
                 "/charge-office/context",
                 "/log-logout",
                 "/log-timeout",
@@ -263,6 +265,7 @@ def get_current_user(
                 "/ping-unread",
                 "/api/v1/users",
             ]
+
             if not any(p in req_path for p in unverified_allowed_paths):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -285,7 +288,10 @@ def get_current_user(
             "/activity-logs",
             "/desks/select-and-send-code",
             "/desks/verify-code",
+            "/desks/request-regain-otp",
+            "/desks/verify-regain-otp",
         ]
+
 
         if not any(safe_path in request.url.path for safe_path in safe_paths):
             perms = user.permissions or {}
@@ -1497,7 +1503,7 @@ def log_user_logout(
         current_sess = getattr(current_user, "_charge_office_session", None)
         if current_sess and current_sess.get("officer_signature"):
             desk_sig = f" [{current_sess['officer_signature']}]"
-        close_charge_office_session(db, current_user, co_jti, reason="LOGOUT")
+        close_charge_office_session(current_user, co_jti, reason="LOGOUT")
 
     log_independent_activity(
         logs_db=logs_db,

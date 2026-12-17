@@ -1,11 +1,13 @@
 # routers/charge_office_handover.py
 import hmac
+import io
 import json
 import re
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -22,6 +24,7 @@ from services.charge_office_handover import (
     _serialize_desk_session,
     _station_variants,
     apply_charge_office_handover,
+    build_encrypted_charge_office_zip,
     build_station_desks_board,
     close_charge_office_session,
     generate_desk_otp,
@@ -42,6 +45,7 @@ router = APIRouter(prefix="/api/v1/charge-office", tags=["Charge Office Handover
 DESK_OTP_RESEND_COOLDOWN_SECONDS = 60
 DESK_OTP_MAX_ATTEMPTS = 5
 _OTP_FAILED_ATTEMPTS: Dict[str, int] = {}
+RECLAIMABLE_TIMEOUT_REASONS = ("SESSION_INACTIVITY_TIMEOUT",)
 
 REGIONAL_HIERARCHY: Dict[str, List[str]] = {
     "KMP NORTH": [
@@ -91,6 +95,37 @@ def _current_user_dep(
     return auth_module.get_current_user(request=request, token=None, db=db, logs_db=logs_db)
 
 
+def _find_reclaimable_desk_row(
+    db: Session, station: str, desk_number: int, now_dt: datetime
+) -> Optional[models.ChargeOfficeDeskSession]:
+    active_rows = _prune_expired_db_sessions(db, station, now_dt)
+    active_locked = next(
+        (
+            r for r in active_rows
+            if int(r.desk_number) == int(desk_number)
+            and r.is_verified
+            and (not r.shift_expires_at or now_dt < r.shift_expires_at)
+        ),
+        None,
+    )
+    if active_locked:
+        return active_locked
+
+    return (
+        db.query(models.ChargeOfficeDeskSession)
+        .filter(
+            func.upper(models.ChargeOfficeDeskSession.station) == station,
+            models.ChargeOfficeDeskSession.desk_number == int(desk_number),
+            models.ChargeOfficeDeskSession.active == False,
+            models.ChargeOfficeDeskSession.is_verified == True,
+            models.ChargeOfficeDeskSession.ended_reason.in_(RECLAIMABLE_TIMEOUT_REASONS),
+            models.ChargeOfficeDeskSession.shift_expires_at > now_dt,
+        )
+        .order_by(models.ChargeOfficeDeskSession.id.desc())
+        .first()
+    )
+
+
 # ====================================================================
 # GATEWAY 1 & GATEWAY 2 ENDPOINTS (DESK TOGGLE + PERSONAL PHONE CODE)
 # ====================================================================
@@ -99,9 +134,11 @@ class DeskToggleRequest(BaseModel):
     force_resend: bool = False
     officer_email: Optional[str] = None
 
+
 class DeskVerifyCodeRequest(BaseModel):
     desk_number: int
     code: str
+
 
 @router.get("/desks/status")
 def get_station_desks_status(
@@ -117,6 +154,7 @@ def get_station_desks_status(
         "active_session": sess,
         "desks_board": build_station_desks_board(db, current_user.station, (sess or {}).get("jti")),
     }
+
 
 @router.post("/desks/select-and-send-code")
 def select_desk_and_send_code(
@@ -139,12 +177,8 @@ def select_desk_and_send_code(
 
     now_dt = get_eat_now_naive()
     station = str(current_user.station or "HQ").strip().upper()
-    active_rows = _prune_expired_db_sessions(db, station, now_dt)
 
-    locked_row = next(
-        (r for r in active_rows if int(r.desk_number) == int(payload.desk_number) and r.is_verified),
-        None,
-    )
+    locked_row = _find_reclaimable_desk_row(db, station, payload.desk_number, now_dt)
     if locked_row and locked_row.jti != sess["jti"]:
         raise HTTPException(
             status_code=409,
@@ -310,18 +344,8 @@ def verify_desk_personal_code(
     station = str(current_user.station or "HQ").strip().upper()
 
     with _CHARGE_OFFICE_LOCK:
-        active_rows = _prune_expired_db_sessions(db, station, now_dt)
-
-        other_locked = next(
-            (
-                r for r in active_rows
-                if int(r.desk_number) == int(payload.desk_number)
-                and r.is_verified
-                and r.jti != sess["jti"]
-            ),
-            None,
-        )
-        if other_locked:
+        other_locked = _find_reclaimable_desk_row(db, station, payload.desk_number, now_dt)
+        if other_locked and other_locked.jti != sess["jti"]:
             raise HTTPException(
                 status_code=409,
                 detail=f"{station} DESK {payload.desk_number} was already locked by {other_locked.desk_officer_name}.",
@@ -437,17 +461,8 @@ def request_desk_regain_otp(
 
     now_dt = get_eat_now_naive()
     station = str(current_user.station or "HQ").strip().upper()
-    active_rows = _prune_expired_db_sessions(db, station, now_dt)
 
-    locked_row = next(
-        (
-            r for r in active_rows
-            if int(r.desk_number) == int(payload.desk_number)
-            and r.is_verified
-            and (not r.shift_expires_at or now_dt < r.shift_expires_at)
-        ),
-        None,
-    )
+    locked_row = _find_reclaimable_desk_row(db, station, payload.desk_number, now_dt)
     if not locked_row:
         raise HTTPException(
             status_code=404,
@@ -576,17 +591,7 @@ def verify_desk_regain_otp(
     station = str(current_user.station or "HQ").strip().upper()
 
     with _CHARGE_OFFICE_LOCK:
-        active_rows = _prune_expired_db_sessions(db, station, now_dt)
-
-        locked_row = next(
-            (
-                r for r in active_rows
-                if int(r.desk_number) == int(payload.desk_number)
-                and r.is_verified
-                and (not r.shift_expires_at or now_dt < r.shift_expires_at)
-            ),
-            None,
-        )
+        locked_row = _find_reclaimable_desk_row(db, station, payload.desk_number, now_dt)
         if not locked_row:
             raise HTTPException(
                 status_code=404,
@@ -642,24 +647,34 @@ def verify_desk_regain_otp(
 
         _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
 
-        # Transfer the running 12-hour shift to my_row WITHOUT resetting shift_expires_at
+        # Transfer the running 12-hour shift to my_row WITHOUT resetting shift_started_at or shift_expires_at
         my_row.desk_number = int(locked_row.desk_number)
         my_row.desk_label = locked_row.desk_label or f"DESK {int(locked_row.desk_number)}"
         my_row.desk_officer_fnum = locked_row.desk_officer_fnum
         my_row.desk_officer_rank = locked_row.desk_officer_rank
         my_row.desk_officer_name = locked_row.desk_officer_name
         my_row.desk_officer_phone = locked_row.desk_officer_phone
-        if hasattr(my_row, "duty_officer_fnum"):
-            my_row.duty_officer_fnum = getattr(locked_row, "duty_officer_fnum", None)
-        if hasattr(my_row, "duty_officer_rank"):
-            my_row.duty_officer_rank = getattr(locked_row, "duty_officer_rank", None)
-        if hasattr(my_row, "duty_officer_name"):
-            my_row.duty_officer_name = getattr(locked_row, "duty_officer_name", None)
-        if hasattr(my_row, "duty_officer_json"):
-            my_row.duty_officer_json = getattr(locked_row, "duty_officer_json", None)
 
+        for col_name in (
+            "oc_fnum", "oc_rank", "oc_name", "oc_station_json",
+            "duty_officer_fnum", "duty_officer_rank", "duty_officer_name",
+            "duty_cadence", "duty_officer_json",
+            "sd_constable_1_fnum", "sd_constable_1_rank", "sd_constable_1_name",
+            "sd_constable_2_fnum", "sd_constable_2_rank", "sd_constable_2_name",
+            "sd_constable_json", "additional_personnel_json",
+        ):
+            if hasattr(my_row, col_name) and hasattr(locked_row, col_name):
+                val = getattr(locked_row, col_name, None)
+                if val is not None:
+                    setattr(my_row, col_name, val)
+
+        if locked_row.shift_started_at:
+            my_row.shift_started_at = locked_row.shift_started_at
         my_row.shift_expires_at = locked_row.shift_expires_at
         my_row.is_verified = True
+        my_row.active = True
+        my_row.ended_at = None
+        my_row.ended_reason = None
         my_row.verified_at = locked_row.verified_at or now_dt
         my_row.last_seen_at = now_dt
         my_row.otp_code = None
@@ -718,6 +733,11 @@ class ChargeOfficeHandoverCreate(BaseModel):
     shift_label: Optional[str] = "DUTY HANDOVER"
     handover_narrative: str
     created_by_account: Optional[str] = None
+    entered_by_fnum: Optional[str] = None
+    entered_by_rank: Optional[str] = None
+    entered_by_name: Optional[str] = None
+    entered_by_phone: Optional[str] = None
+    entered_by_email: Optional[str] = None
     open_exhibits_after_save: Optional[bool] = False
 
 
@@ -1128,6 +1148,45 @@ def list_charge_office_handovers(
     ]
 
 
+@router.get("/handovers/export")
+def export_charge_office_handovers_encrypted_zip(
+    period: str = Query(
+        default="30_DAYS",
+        description="DAY, WEEK, 30_DAYS, 60_DAYS, 90_DAYS, 120_DAYS, 360_DAYS, CUSTOM, or ALL",
+    ),
+    start_date: Optional[str] = Query(default=None, description="Start date YYYY-MM-DD or DD/MM/YYYY for CUSTOM"),
+    end_date: Optional[str] = Query(default=None, description="End date YYYY-MM-DD or DD/MM/YYYY for CUSTOM"),
+    region: str = Query(default="ALL REGIONS"),
+    station: str = Query(default="ALL STATIONS"),
+    search: str = Query(default=""),
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(_current_user_dep),
+):
+    _require_handover_access(current_user)
+
+    zip_bytes, zip_filename = build_encrypted_charge_office_zip(
+        db=db,
+        current_user=current_user,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+        region=region,
+        station=station,
+        search=search,
+        logs_db=logs_db,
+    )
+
+    return StreamingResponse(
+        io.BytesIO(zip_bytes),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{zip_filename}"',
+            "Access-Control-Expose-Headers": "Content-Disposition",
+        },
+    )
+
+
 @router.post("/handovers", status_code=status.HTTP_201_CREATED)
 def create_charge_office_handover(
     payload: ChargeOfficeHandoverCreate,
@@ -1196,16 +1255,31 @@ def create_charge_office_handover(
         )
 
     current_sess = getattr(current_user, "_charge_office_session", None)
-    if current_sess and current_sess.get("officer_signature"):
-        created_account = str(current_sess["officer_signature"]).strip()[:160]
-    else:
-        created_account = normalize_co_fnum(current_user.fnum or payload.created_by_account or "CHARGE_OFFICE")
-
     desk_officer = (current_sess or {}).get("desk_officer") or {}
     entry_desk_label = str((current_sess or {}).get("desk_label") or "").strip().upper() or None
-    entry_officer_fnum = str(desk_officer.get("fnum") or current_user.fnum or "").strip().upper()
-    entry_officer_rank = str(desk_officer.get("rank") or getattr(current_user, "rank", "") or "").strip().upper()
-    entry_officer_name = str(desk_officer.get("name") or getattr(current_user, "name", "") or "").strip().upper()
+
+    entry_officer_fnum = str(
+        payload.entered_by_fnum or desk_officer.get("fnum") or current_user.fnum or ""
+    ).strip().upper()
+    entry_officer_rank = str(
+        payload.entered_by_rank or desk_officer.get("rank") or getattr(current_user, "rank", "") or ""
+    ).strip().upper()
+    entry_officer_name = str(
+        payload.entered_by_name or desk_officer.get("name") or getattr(current_user, "name", "") or ""
+    ).strip().upper()
+
+    explicit_actor = str(payload.created_by_account or "").strip()
+    if explicit_actor:
+        if entry_desk_label and entry_desk_label not in explicit_actor.upper():
+            created_account = f"{entry_desk_label} • {explicit_actor}"
+        else:
+            created_account = explicit_actor
+    elif current_sess and current_sess.get("officer_signature"):
+        created_account = str(current_sess["officer_signature"]).strip()
+    else:
+        created_account = normalize_co_fnum(current_user.fnum or "CHARGE_OFFICE")
+
+    created_account = created_account[:160]
 
     new_entry = HandoverModel(
         sd_ref=clean_sd_ref,

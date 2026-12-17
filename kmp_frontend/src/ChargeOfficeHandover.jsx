@@ -34,6 +34,17 @@ const TIME_PERIOD_OPTIONS = [
   { value: '1_YEAR', label: 'Up to 1 Year (365 Days)' }
 ];
 
+const EXPORT_PERIOD_OPTIONS = [
+  { value: 'DAY', label: 'Day (Today)' },
+  { value: 'WEEK', label: 'Week (7 Days)' },
+  { value: '30_DAYS', label: '30 Days' },
+  { value: '60_DAYS', label: '60 Days' },
+  { value: '90_DAYS', label: '90 Days' },
+  { value: '120_DAYS', label: '120 Days' },
+  { value: '360_DAYS', label: '360 Days' },
+  { value: 'CUSTOM', label: 'Custom Period' }
+];
+
 const isDutyHandoverLabel = (lbl = '') =>
   String(lbl || '').trim().toUpperCase().includes('DUTY HANDOVER');
 
@@ -162,6 +173,82 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   const [targetDesk, setTargetDesk] = useState('ALL / COMMAND');
   const [establishmentsList, setEstablishmentsList] = useState([]);
 
+  // 🟢 ENTERED BY / LOGGER IDENTIFICATION GATE
+  const [selectedLoggerKey, setSelectedLoggerKey] = useState('');
+  const [otherOfficer, setOtherOfficer] = useState({
+    fnum: '',
+    rank: '',
+    name: '',
+    phone: '',
+    email: ''
+  });
+
+  // 🔒 SECURE AES-256 ENCRYPTED ZIP EXPORT STATE
+  const [exportPeriod, setExportPeriod] = useState('30_DAYS');
+  const [exportStartDate, setExportStartDate] = useState('');
+  const [exportEndDate, setExportEndDate] = useState('');
+  const [downloadingExport, setDownloadingExport] = useState(false);
+
+  const handleSecureChargeOfficeExport = async () => {
+    if (downloadingExport) return;
+    if (exportPeriod === 'CUSTOM' && (!exportStartDate || !exportEndDate)) {
+      setFeedback({ type: 'error', text: 'Select both Start Date and End Date for a Custom Period export.' });
+      return;
+    }
+
+    setDownloadingExport(true);
+    setFeedback(null);
+    try {
+      const params = new URLSearchParams({
+        period: exportPeriod,
+        region: isGodMode ? filterRegion : (currentUser?.region || 'ALL REGIONS'),
+        station: isGodMode ? filterStation : (isRegionalCommand ? 'ALL STATIONS' : (currentUser?.station || 'ALL STATIONS')),
+        search: searchTerm.trim()
+      });
+
+      if (exportPeriod === 'CUSTOM') {
+        params.set('start_date', exportStartDate);
+        params.set('end_date', exportEndDate);
+      }
+
+      const res = await authFetch(`/api/v1/charge-office/handovers/export?${params.toString()}`, {
+        method: 'GET'
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Encrypted export failed (HTTP ${res.status})`);
+      }
+
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="?([^";]+)"?/i);
+      const filename = match?.[1]?.trim() || `SECURE_CHARGE_OFFICE_LEDGER_${todayEAT().replace(/\//g, '-')}.zip`;
+
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.style.display = 'none';
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+
+      setTimeout(() => {
+        document.body.removeChild(link);
+        window.URL.revokeObjectURL(url);
+      }, 2000);
+
+      setFeedback({
+        type: 'success',
+        text: `Encrypted ZIP downloaded (${filename}). Password: your Force Number (${currentUser?.fnum}).`
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', text: `Secure Export Failed: ${err.message}` });
+    } finally {
+      setDownloadingExport(false);
+    }
+  };
+
   const isActionEnabled = useCallback(
     (actionValue) => {
       const { totalMinutes } = getEatClockMinutes();
@@ -281,7 +368,6 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       }, 50);
     }
   };
-
 
   useEffect(() => {
     setFormData((prev) => {
@@ -569,11 +655,148 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     currentUser?.charge_office?.additional_personnel ||
     [];
 
+  // Build deduplicated list of personnel currently on duty for this shift
+  const onDutyPersonnelOptions = useMemo(() => {
+    const rawList = [];
+
+    if (activeDeskOfficer?.fnum || activeDeskOfficer?.name) {
+      rawList.push({
+        roleTag: 'DESK OFFICER',
+        fnum: activeDeskOfficer.fnum || '',
+        rank: activeDeskOfficer.rank || '',
+        name: activeDeskOfficer.name || '',
+        phone: activeDeskOfficer.phone || activeDeskOfficer.masked_phone || '',
+        email: activeDeskOfficer.email || ''
+      });
+    }
+
+    if (activeSdConstable?.fnum || activeSdConstable?.name) {
+      rawList.push({
+        roleTag: 'SD CONSTABLE',
+        fnum: activeSdConstable.fnum || '',
+        rank: activeSdConstable.rank || '',
+        name: activeSdConstable.name || '',
+        phone: activeSdConstable.phone || '',
+        email: activeSdConstable.email || ''
+      });
+    }
+
+    const shiftSdConstables = coContext?.sd_constables || currentUser?.charge_office?.sd_constables || [];
+    (Array.isArray(shiftSdConstables) ? shiftSdConstables : []).forEach((c) => {
+      if (c?.fnum || c?.name) {
+        rawList.push({
+          roleTag: 'SD CONSTABLE',
+          fnum: c.fnum || '',
+          rank: c.rank || '',
+          name: c.name || '',
+          phone: c.phone || '',
+          email: c.email || ''
+        });
+      }
+    });
+
+    if (activeDutyOfficer?.fnum || activeDutyOfficer?.name) {
+      rawList.push({
+        roleTag: 'DUTY OFFICER',
+        fnum: activeDutyOfficer.fnum || '',
+        rank: activeDutyOfficer.rank || '',
+        name: activeDutyOfficer.name || '',
+        phone: activeDutyOfficer.phone || '',
+        email: activeDutyOfficer.email || ''
+      });
+    }
+
+    (Array.isArray(activeAdditionalPersonnel) ? activeAdditionalPersonnel : []).forEach((p) => {
+      if (p?.fnum || p?.name) {
+        rawList.push({
+          roleTag: String(p.responsibility || 'ON DUTY').toUpperCase(),
+          fnum: p.fnum || '',
+          rank: p.rank || '',
+          name: p.name || '',
+          phone: p.phone || p.contact || '',
+          email: p.email || ''
+        });
+      }
+    });
+
+    const seen = new Set();
+    return rawList
+      .filter((p) => {
+        const key = `${p.fnum}|${p.name}`.trim().toUpperCase();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .map((p, idx) => ({
+        ...p,
+        key: `DUTY_${idx}_${p.fnum || p.name}`,
+        displayLabel: `${p.roleTag}: ${[p.rank, p.fnum, p.name].filter(Boolean).join(' ')}`
+      }));
+  }, [
+    activeDeskOfficer,
+    activeSdConstable,
+    coContext?.sd_constables,
+    currentUser?.charge_office?.sd_constables,
+    activeDutyOfficer,
+    activeAdditionalPersonnel
+  ]);
+
+  // Check if the Log/Record button is unlocked
+  const isOtherLoggerValid = Boolean(
+    otherOfficer.fnum.trim() &&
+    otherOfficer.rank.trim() &&
+    otherOfficer.name.trim() &&
+    otherOfficer.phone.trim()
+  );
+
+  const isLoggerUnlocked =
+    isGodMode ||
+    (selectedLoggerKey === 'OTHER'
+      ? isOtherLoggerValid
+      : Boolean(selectedLoggerKey));
+
+  // Format the final Desk + Officer Particulars string stamped on the entry
+  const resolvedLoggerSignature = useMemo(() => {
+    const deskPrefix = activeDeskLabel || (isGodMode ? targetDesk : 'CHARGE OFFICE');
+
+    if (selectedLoggerKey === 'OTHER') {
+      const parts = [
+        `${deskPrefix} [OTHER OFFICER]`,
+        `${otherOfficer.rank.trim().toUpperCase()} ${otherOfficer.fnum.trim().toUpperCase()} ${otherOfficer.name.trim().toUpperCase()}`,
+        `TEL: ${otherOfficer.phone.trim()}`,
+        otherOfficer.email.trim() ? `EMAIL: ${otherOfficer.email.trim()}` : ''
+      ].filter(Boolean);
+      return parts.join(' • ');
+    }
+
+    const picked = onDutyPersonnelOptions.find((p) => p.key === selectedLoggerKey);
+    if (picked) {
+      const parts = [
+        deskPrefix,
+        `${[picked.rank, picked.fnum, picked.name].filter(Boolean).join(' ').toUpperCase()}`,
+        picked.phone ? `TEL: ${picked.phone}` : '',
+        picked.email ? `EMAIL: ${picked.email}` : ''
+      ].filter(Boolean);
+      return parts.join(' • ');
+    }
+
+    return activeOfficerSignature || currentUser?.fnum || '';
+  }, [
+    activeDeskLabel,
+    isGodMode,
+    targetDesk,
+    selectedLoggerKey,
+    otherOfficer,
+    onDutyPersonnelOptions,
+    activeOfficerSignature,
+    currentUser?.fnum
+  ]);
+
   const handleReleaseDeskShift = async () => {
     if (!isChargeOffice || isReadOnlyObserver || releasingDesk) return;
-  const confirmed = window.confirm(
-  `Confirm Shift Handover & Release ${activeDeskLabel || 'Desk'}?\n\nThis will unlock ${activeDeskLabel || 'this desk'} so the incoming shift officer can sign in and verify via Duty Officer Email/SMS OTP.`
-);
+    const confirmed = window.confirm(
+      `Confirm Shift Handover & Release ${activeDeskLabel || 'Desk'}?\n\nThis will unlock ${activeDeskLabel || 'this desk'} so the incoming shift officer can sign in and verify via Duty Officer Email/SMS OTP.`
+    );
 
     if (!confirmed) return;
 
@@ -612,6 +835,14 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       return;
     }
 
+    if (!isLoggerUnlocked) {
+      setFeedback({
+        type: 'error',
+        text: 'Select the officer on duty (or fill all required OTHER officer particulars) to unlock logging.'
+      });
+      return;
+    }
+
     setSubmitting(true);
     setFeedback(null);
     try {
@@ -645,7 +876,18 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         ? (targetDesk && targetDesk !== 'ALL / COMMAND'
             ? `${currentUser?.fnum || 'SUPER_ADMIN'} • ${targetDesk}`
             : (currentUser?.fnum || 'SUPER_ADMIN'))
-        : (activeOfficerSignature || currentUser?.fnum || '');
+        : resolvedLoggerSignature;
+
+      const pickedOfficer =
+        selectedLoggerKey === 'OTHER'
+          ? {
+              fnum: otherOfficer.fnum.trim().toUpperCase(),
+              rank: otherOfficer.rank.trim().toUpperCase(),
+              name: otherOfficer.name.trim().toUpperCase(),
+              phone: otherOfficer.phone.trim(),
+              email: otherOfficer.email.trim()
+            }
+          : onDutyPersonnelOptions.find((p) => p.key === selectedLoggerKey) || null;
 
       const shouldOpenExhibits = pendingExhibitRedirect || isExhibitLabel(formData.shift_label);
 
@@ -659,6 +901,11 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         shift_label: formData.shift_label,
         handover_narrative: composedNarrative,
         created_by_account: actorSignature,
+        entered_by_fnum: pickedOfficer?.fnum || undefined,
+        entered_by_rank: pickedOfficer?.rank || undefined,
+        entered_by_name: pickedOfficer?.name || undefined,
+        entered_by_phone: pickedOfficer?.phone || undefined,
+        entered_by_email: pickedOfficer?.email || undefined,
         open_exhibits_after_save: shouldOpenExhibits
       };
 
@@ -681,6 +928,10 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       setCustomTags([]);
       setCustomTagDraft('');
       setShowCustomInput(false);
+      if (selectedLoggerKey === 'OTHER') {
+        setSelectedLoggerKey('');
+        setOtherOfficer({ fnum: '', rank: '', name: '', phone: '', email: '' });
+      }
       setFormData((prev) => ({
         ...prev,
         date_recorded: todayEAT(),
@@ -812,7 +1063,6 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         </div>
       </div>
 
-
       {/* ACTIVE CHARGE OFFICE DESKS BAR + HORIZONTAL LEFT-TO-RIGHT DROPDOWN */}
       {canViewActiveDesks && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-amber-300 dark:border-amber-700/60 shadow-sm overflow-hidden">
@@ -848,7 +1098,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
           </button>
 
           {desksExpanded && (
-            <div className="p-4">
+            <div className="p-4 space-y-4">
               {activeStationsGodView.length === 0 ? (
                 <p className="text-xs text-slate-500 text-center py-3">
                   No active Charge Office desks currently reported.
@@ -882,20 +1132,20 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                           </span>
                         </div>
 
-<div className="text-[11px] text-slate-700 dark:text-slate-300">
-  <span className="font-bold">Duty Officer (Supervisor):</span>{' '}
-  {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}{' '}
-  {(st.duty_officer?.email || st.duty_officer?.phone) && (
-    <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
-      • {st.duty_officer?.email || 'NO EMAIL'} • {st.duty_officer?.phone || 'NO PHONE'}
-    </span>
-  )}
-  {st.duty_officer?.cadence && (
-    <span className="ml-1 bg-blue-100 text-blue-800 border border-blue-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
-      {st.duty_officer.cadence}
-    </span>
-  )}
-</div>
+                        <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                          <span className="font-bold">Duty Officer (Supervisor):</span>{' '}
+                          {st.duty_officer?.fnum} {st.duty_officer?.rank} {st.duty_officer?.name || 'N/A'}{' '}
+                          {(st.duty_officer?.email || st.duty_officer?.phone) && (
+                            <span className="font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                              • {st.duty_officer?.email || 'NO EMAIL'} • {st.duty_officer?.phone || 'NO PHONE'}
+                            </span>
+                          )}
+                          {st.duty_officer?.cadence && (
+                            <span className="ml-1 bg-blue-100 text-blue-800 border border-blue-300 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">
+                              {st.duty_officer.cadence}
+                            </span>
+                          )}
+                        </div>
 
                         <div className="text-[11px] text-slate-700 dark:text-slate-300">
                           <span className="font-bold">SD Constable(s):</span>{' '}
@@ -944,11 +1194,79 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   })}
                 </div>
               )}
+
+              {/* 🔒 HIDDEN SECURE AES-ZIP EXPORT BAR (INSIDE OC DETAILS / DESKS DRAWER) */}
+              <div className="pt-3 border-t border-amber-200 dark:border-slate-700 flex flex-wrap items-end justify-between gap-3 bg-slate-50 dark:bg-slate-800/60 p-3.5 rounded-xl">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-black uppercase tracking-wider text-slate-800 dark:text-amber-300 flex items-center gap-1.5">
+                    <Lock size={13} className="text-amber-600" />
+                    Secure Charge Office Archive (AES-256 Encrypted ZIP • XLSX)
+                  </div>
+                  <p className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                    Password: Your Force Number ({currentUser?.fnum}) • Embedded User Audit Metadata
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-end gap-2">
+                  <div>
+                    <label className="block text-[9px] font-black uppercase text-slate-500 mb-1">
+                      Export Period
+                    </label>
+                    <select
+                      value={exportPeriod}
+                      onChange={(e) => setExportPeriod(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-white"
+                    >
+                      {EXPORT_PERIOD_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {exportPeriod === 'CUSTOM' && (
+                    <>
+                      <div>
+                        <label className="block text-[9px] font-black uppercase text-slate-500 mb-1">
+                          Start Date
+                        </label>
+                        <input
+                          type="date"
+                          value={exportStartDate}
+                          onChange={(e) => setExportStartDate(e.target.value)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[9px] font-black uppercase text-slate-500 mb-1">
+                          End Date
+                        </label>
+                        <input
+                          type="date"
+                          value={exportEndDate}
+                          onChange={(e) => setExportEndDate(e.target.value)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-white"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={downloadingExport}
+                    onClick={handleSecureChargeOfficeExport}
+                    className="px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition shadow-sm"
+                  >
+                    <Lock size={13} />
+                    {downloadingExport ? 'Encrypting ZIP...' : 'Export Encrypted ZIP'}
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </div>
       )}
-
 
       {/* Non-interfering 23:59 / 00:00 EAT SD Lifecycle Notice */}
       {(sdLifecycle?.warning_message || getEatClockMinutes().totalMinutes === 1439) && (
@@ -1007,55 +1325,54 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             )}
 
-{/* Verified Terminal, Duty Officer & Digital Signature Card */}
-{isChargeOffice && activeDeskLabel && (
-  <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-700/60 rounded-xl p-3 text-xs space-y-2">
-    <div className="flex items-center justify-between gap-2">
-      <span className="text-[10px] font-black uppercase text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
-        <CheckCircle size={12} /> Verified Terminal &amp; Digital Signature
-      </span>
-      <button
-        type="button"
-        disabled={releasingDesk || isReadOnlyObserver}
-        onClick={handleReleaseDeskShift}
-        className="px-2 py-1 rounded bg-slate-900 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition"
-        title="End shift and release this desk lock for the incoming officer"
-      >
-        <Unlock size={11} />
-        {releasingDesk ? 'Releasing...' : 'Release Desk'}
-      </button>
-    </div>
+            {/* Verified Terminal, Duty Officer & Digital Signature Card */}
+            {isChargeOffice && activeDeskLabel && (
+              <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-700/60 rounded-xl p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-black uppercase text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+                    <CheckCircle size={12} /> Verified Terminal &amp; Digital Signature
+                  </span>
+                  <button
+                    type="button"
+                    disabled={releasingDesk || isReadOnlyObserver}
+                    onClick={handleReleaseDeskShift}
+                    className="px-2 py-1 rounded bg-slate-900 hover:bg-red-700 disabled:opacity-50 text-white text-[10px] font-extrabold uppercase flex items-center gap-1 cursor-pointer transition"
+                    title="End shift and release this desk lock for the incoming officer"
+                  >
+                    <Unlock size={11} />
+                    {releasingDesk ? 'Releasing...' : 'Release Desk'}
+                  </button>
+                </div>
 
-    <div className="font-black text-slate-900 dark:text-white leading-snug">
-      {activeOfficerSignature}
-    </div>
+                <div className="font-black text-slate-900 dark:text-white leading-snug">
+                  {activeOfficerSignature}
+                </div>
 
-    {activeDutyOfficer?.name && (
-      <div className="text-[10px] font-semibold text-slate-700 dark:text-slate-300">
-        Duty Officer (Supervisor):{' '}
-        <span className="font-bold">
-          {activeDutyOfficer.rank} {activeDutyOfficer.name}
-        </span>
-        {activeDutyOfficer.email && (
-          <span className="font-mono text-emerald-700 dark:text-emerald-300">
-            {' '}• {activeDutyOfficer.email}
-          </span>
-        )}
-      </div>
-    )}
+                {activeDutyOfficer?.name && (
+                  <div className="text-[10px] font-semibold text-slate-700 dark:text-slate-300">
+                    Duty Officer (Supervisor):{' '}
+                    <span className="font-bold">
+                      {activeDutyOfficer.rank} {activeDutyOfficer.name}
+                    </span>
+                    {activeDutyOfficer.email && (
+                      <span className="font-mono text-emerald-700 dark:text-emerald-300">
+                        {' '}• {activeDutyOfficer.email}
+                      </span>
+                    )}
+                  </div>
+                )}
 
-    {(activeDutyOfficer?.email || activeDutyOfficer?.phone || activeDeskOfficer?.masked_phone) && (
-      <div className="text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
-        OTP Verified:{' '}
-        <span className="font-mono">
-          {activeDutyOfficer?.email || activeDutyOfficer?.phone || activeDeskOfficer?.masked_phone}
-        </span>{' '}
-        • Auto-stamped on all SD entries
-      </div>
-    )}
-  </div>
-)}
-
+                {(activeDutyOfficer?.email || activeDutyOfficer?.phone || activeDeskOfficer?.masked_phone) && (
+                  <div className="text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+                    OTP Verified:{' '}
+                    <span className="font-mono">
+                      {activeDutyOfficer?.email || activeDutyOfficer?.phone || activeDeskOfficer?.masked_phone}
+                    </span>{' '}
+                    • Auto-stamped on all SD entries
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Derived SD Ref & ACTION / NATURE OF REPORT */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1339,13 +1656,116 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               />
             </div>
 
+            {/* 🟢 OFFICER LOGGING GATE (UNLOCKS SUBMIT BUTTON) */}
+            {!isGodMode && (
+              <div className="p-3.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/60 dark:bg-slate-800/70 space-y-3">
+                <div>
+                  <label className="block text-[11px] font-black text-blue-900 dark:text-blue-300 uppercase mb-1">
+                    Entered By (Select Officer on Duty or Other) *
+                  </label>
+                  <select
+                    value={selectedLoggerKey}
+                    onFocus={() => setIsTyping(true)}
+                    onBlur={() => setIsTyping(false)}
+                    onChange={(e) => setSelectedLoggerKey(e.target.value)}
+                    className="w-full p-2.5 rounded-lg border border-blue-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                  >
+                    <option value="">-- Select Officer to Unlock Log Button --</option>
+                    {onDutyPersonnelOptions.map((person) => (
+                      <option key={person.key} value={person.key}>
+                        {person.displayLabel}
+                      </option>
+                    ))}
+                    <option value="OTHER">OTHER (Transfer / Different Beat / Visiting Officer)</option>
+                  </select>
+                </div>
+
+                {selectedLoggerKey === 'OTHER' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-blue-200 dark:border-slate-700">
+                    <div>
+                      <label className="block text-[10px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                        Force Number *
+                      </label>
+                      <input
+                        type="text"
+                        value={otherOfficer.fnum}
+                        onFocus={() => setIsTyping(true)}
+                        onBlur={() => setIsTyping(false)}
+                        onChange={(e) => setOtherOfficer({ ...otherOfficer, fnum: e.target.value })}
+                        placeholder="e.g. 63034 / A/2408"
+                        className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                        Rank *
+                      </label>
+                      <input
+                        type="text"
+                        value={otherOfficer.rank}
+                        onFocus={() => setIsTyping(true)}
+                        onBlur={() => setIsTyping(false)}
+                        onChange={(e) => setOtherOfficer({ ...otherOfficer, rank: e.target.value })}
+                        placeholder="e.g. PC, CPL, SGT, AIP"
+                        className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[10px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                        Full Name *
+                      </label>
+                      <input
+                        type="text"
+                        value={otherOfficer.name}
+                        onFocus={() => setIsTyping(true)}
+                        onBlur={() => setIsTyping(false)}
+                        onChange={(e) => setOtherOfficer({ ...otherOfficer, name: e.target.value })}
+                        placeholder="Officer's full name"
+                        className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                        Phone Contact *
+                      </label>
+                      <input
+                        type="tel"
+                        value={otherOfficer.phone}
+                        onFocus={() => setIsTyping(true)}
+                        onBlur={() => setIsTyping(false)}
+                        onChange={(e) => setOtherOfficer({ ...otherOfficer, phone: e.target.value })}
+                        placeholder="+2567XXXXXXXX"
+                        className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-extrabold text-slate-600 dark:text-slate-300 uppercase mb-1">
+                        Email (Optional)
+                      </label>
+                      <input
+                        type="email"
+                        value={otherOfficer.email}
+                        onFocus={() => setIsTyping(true)}
+                        onBlur={() => setIsTyping(false)}
+                        onChange={(e) => setOtherOfficer({ ...otherOfficer, email: e.target.value })}
+                        placeholder="officer@upf.go.ug"
+                        className="w-full p-2 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <button
               type="submit"
-              disabled={submitting || isReadOnlyObserver}
-              className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow cursor-pointer transition"
+              disabled={submitting || isReadOnlyObserver || !isLoggerUnlocked}
+              className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-black text-xs uppercase tracking-wider flex items-center justify-center gap-2 shadow cursor-pointer transition"
             >
-              <Send size={14} />
-              {submitting
+              {!isLoggerUnlocked ? <Lock size={14} /> : <Send size={14} />}
+              {!isLoggerUnlocked
+                ? 'Select Officer Particulars Above to Unlock'
+                : submitting
                 ? 'Recording...'
                 : pendingExhibitRedirect || isExhibitLabel(formData.shift_label)
                 ? 'Save Charge Office Entry & Open Exhibits'
@@ -1356,7 +1776,6 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
 
         {/* Right Side: Instant Red-Ink Display + CHARGE OFFICE ENTRIES (N) */}
         <div className="lg:col-span-7 space-y-4">
-
           {/* Live right-side display turning RED immediately when DUTY HANDOVER is selected */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-4">
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-700">
@@ -1462,11 +1881,16 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                   return (
                     <div
                       key={item.id || `${item.sd_ref}-${item.time_recorded}`}
-                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 space-y-2"
+                      onClick={() => {
+                        setActiveDossier(item);
+                        setDossierExpanded(false);
+                      }}
+                      title="Click to open full A4 Charge Office Dossier"
+                      className="p-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 hover:bg-blue-50/50 dark:hover:bg-slate-800 hover:border-blue-400 dark:hover:border-blue-500 space-y-2 cursor-pointer transition-all group"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-xs font-black text-blue-700 dark:text-blue-400 uppercase">
+                          <span className="text-xs font-black text-blue-700 dark:text-blue-400 uppercase group-hover:underline">
                             SD REF: {item.sd_ref}
                           </span>
                           <span
@@ -1482,21 +1906,9 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                             {item.station} ({item.region})
                           </span>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[11px] font-mono font-bold text-slate-500 dark:text-slate-400">
-                            {item.date_recorded} • {item.time_recorded}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setActiveDossier(item);
-                              setDossierExpanded(false);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-slate-200 hover:bg-slate-300 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-[10px] font-black uppercase cursor-pointer"
-                          >
-                            Dossier
-                          </button>
-                        </div>
+                        <span className="text-[11px] font-mono font-bold text-slate-500 dark:text-slate-400">
+                          {item.date_recorded} • {item.time_recorded}
+                        </span>
                       </div>
 
                       <p
@@ -1520,34 +1932,53 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         </div>
       </div>
 
-      {/* Expandable / Collapsible Wider Dossier View */}
+      {/* A4 Size Expandable / Collapsible Dossier Modal */}
       {activeDossier && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-[250] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => {
+            setActiveDossier(null);
+            setDossierExpanded(false);
+          }}
+        >
           <div
-            className={`bg-white dark:bg-slate-900 rounded-2xl border border-slate-300 dark:border-slate-700 shadow-2xl flex flex-col overflow-hidden transition-all ${
-              dossierExpanded ? 'w-full max-w-6xl h-[88vh]' : 'w-full max-w-3xl max-h-[75vh]'
+            className={`bg-white dark:bg-slate-900 rounded-xl border border-slate-300 dark:border-slate-700 shadow-2xl flex flex-col overflow-hidden transition-all duration-300 max-h-[95vh] ${
+              dossierExpanded ? 'w-full max-w-[1200px]' : 'w-full max-w-[210mm]'
             }`}
+            onClick={(e) => e.stopPropagation()}
           >
-            <div className="bg-slate-900 text-white px-5 py-3.5 flex items-center justify-between gap-3">
+            {/* Modal Toolbar */}
+            <div className="bg-slate-900 text-white px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0 print:hidden">
               <div>
-                <div className="text-[10px] font-black uppercase tracking-wider text-amber-400">
-                  Charge Office Dossier • SD REF: {activeDossier.sd_ref}
+                <div className="text-[10px] font-black uppercase tracking-wider text-amber-400 flex items-center gap-2">
+                  <span>SD REF: {activeDossier.sd_ref}</span>
+                  <span className="bg-slate-700 text-slate-200 px-2 py-0.5 rounded">
+                    {dossierExpanded ? 'Expanded View' : 'A4 Sheet View'}
+                  </span>
                 </div>
                 <div
-                  className={`text-sm font-black uppercase ${
+                  className={`text-sm font-black uppercase mt-0.5 ${
                     isRedInkLabel(activeDossier.shift_label) ? 'text-red-400' : 'text-white'
                   }`}
                 >
                   {activeDossier.shift_label} — {activeDossier.station} ({activeDossier.region})
                 </div>
               </div>
+
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setDossierExpanded((prev) => !prev)}
                   className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold border border-slate-600 cursor-pointer"
                 >
-                  {dossierExpanded ? 'Collapse View' : 'Expand View'}
+                  {dossierExpanded ? 'Collapse to A4' : 'Expand View'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  Print A4
                 </button>
                 <button
                   type="button"
@@ -1562,25 +1993,92 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             </div>
 
-            <div className="px-5 py-2.5 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex flex-wrap gap-4 text-[11px] font-bold text-slate-700 dark:text-slate-300">
-              <span>Date: {activeDossier.date_recorded}</span>
-              <span>Time: {activeDossier.time_recorded}</span>
-              <span>Division: {activeDossier.division || activeDossier.station}</span>
-              <span>Signed By: {activeDossier.created_by_account || 'CHARGE_OFFICE'}</span>
-            </div>
-
-            <div className="p-5 flex-1 overflow-y-auto">
-              <p
-                className={`text-sm whitespace-pre-wrap leading-relaxed ${
-                  isRedInkLabel(activeDossier.shift_label)
-                    ? 'text-red-600 font-semibold'
-                    : 'text-slate-800 dark:text-slate-200'
-                } ${isDutyHandoverLabel(activeDossier.shift_label) ? 'uppercase font-bold' : ''}`}
+            {/* A4 Document Sheet */}
+            <div className="overflow-y-auto bg-slate-100 dark:bg-slate-950 p-4 sm:p-6 flex justify-center flex-1">
+              <div
+                className={`bg-white text-slate-900 border border-slate-300 shadow-md p-8 sm:p-10 transition-all duration-300 flex flex-col justify-between ${
+                  dossierExpanded ? 'w-full' : 'w-[210mm] min-h-[297mm]'
+                }`}
               >
-                {isDutyHandoverLabel(activeDossier.shift_label)
-                  ? String(activeDossier.handover_narrative || '').toUpperCase()
-                  : activeDossier.handover_narrative}
-              </p>
+                <div>
+                  {/* Official A4 Header */}
+                  <div className="border-b-2 border-slate-900 pb-4 mb-6 flex flex-wrap justify-between items-start gap-4">
+                    <div>
+                      <h2 className="text-lg font-black uppercase tracking-wide text-slate-900">
+                        Uganda Police Force — Charge Office Station Diary
+                      </h2>
+                      <p className="text-xs font-bold text-slate-600 uppercase mt-1">
+                        {activeDossier.region} • Division: {activeDossier.division || activeDossier.station} • Station: {activeDossier.station}
+                      </p>
+                    </div>
+                    <div className="text-right font-mono text-xs">
+                      <div className="font-black text-blue-800">
+                        SD REF: {activeDossier.sd_ref}
+                      </div>
+                      <div className="text-slate-600 font-bold mt-0.5">
+                        {activeDossier.date_recorded} • {activeDossier.time_recorded}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Classification & Signatory Box */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-50 border border-slate-200 p-4 rounded-lg mb-6 text-xs">
+                    <div>
+                      <span className="block text-[10px] font-bold uppercase text-slate-500">
+                        Action / Nature of Report
+                      </span>
+                      <span
+                        className={`font-black uppercase ${
+                          isRedInkLabel(activeDossier.shift_label) ? 'text-red-600' : 'text-slate-900'
+                        }`}
+                      >
+                        {activeDossier.shift_label}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="block text-[10px] font-bold uppercase text-slate-500">
+                        Signed By / Verified Desk
+                      </span>
+                      <span className="font-bold text-slate-900">
+                        {activeDossier.created_by_account || 'CHARGE_OFFICE'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Detailed Charge Office Facts */}
+                  <div className="mb-8">
+                    <h3 className="text-xs font-black uppercase tracking-wider text-slate-600 border-b border-slate-200 pb-1.5 mb-3">
+                      Detailed Charge Office Facts / SD Remarks
+                    </h3>
+                    <p
+                      className={`text-sm whitespace-pre-wrap leading-relaxed ${
+                        isRedInkLabel(activeDossier.shift_label)
+                          ? 'text-red-600 font-semibold'
+                          : 'text-slate-900'
+                      } ${isDutyHandoverLabel(activeDossier.shift_label) ? 'uppercase font-bold' : ''}`}
+                    >
+                      {isDutyHandoverLabel(activeDossier.shift_label)
+                        ? String(activeDossier.handover_narrative || '').toUpperCase()
+                        : activeDossier.handover_narrative}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Official A4 Footer */}
+                <div className="mt-12 pt-4 border-t border-slate-300 flex flex-wrap justify-between items-end gap-4 text-xs text-slate-600">
+                  <div>
+                    <span className="block text-[10px] font-bold uppercase text-slate-400">
+                      Digital Signature / Desk Stamp
+                    </span>
+                    <span className="font-bold text-slate-900">
+                      {activeDossier.created_by_account || 'CHARGE_OFFICE'}
+                    </span>
+                  </div>
+                  <div className="text-right font-mono text-[10px] text-slate-500">
+                    KMP Centralised Security Data Management System
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>

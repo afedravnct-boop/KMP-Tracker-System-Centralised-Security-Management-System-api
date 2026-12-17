@@ -190,9 +190,9 @@ def send_charge_office_desk_otp(
         f"UPF {clean_station} {clean_desk}: {clean_officer}, your desk verification "
         f"code is {otp_code}. Valid for {expiry_minutes} mins."
     )
-    email_subject = f"UPF CSDMS — {clean_station} {clean_desk} Desk Verification Code"
+    email_subject = f"UPF - KMP - CSDMS — {clean_station} {clean_desk} Desk Verification Code"
     email_body = "\n".join([
-        "UGANDA POLICE FORCE - CSDMS",
+        "UPF - KMP - CSDMS",
         f"Station / Region: {clean_station} ({clean_region})",
         f"Desk: {clean_desk}",
         f"Officer: {clean_officer}",

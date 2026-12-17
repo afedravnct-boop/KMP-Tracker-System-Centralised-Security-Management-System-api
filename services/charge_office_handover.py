@@ -1,5 +1,6 @@
-# services/charge_office_handover.py
 import base64
+import hashlib
+import io
 import json
 import os
 import re
@@ -8,10 +9,11 @@ import threading
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
+import pyzipper
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -736,7 +738,42 @@ def _prune_expired_db_sessions(
     return active
 
 
+RECLAIMABLE_TIMEOUT_REASONS = ("SESSION_INACTIVITY_TIMEOUT",)
+
+
+def _find_reclaimable_locked_desks(
+    db: Session, station: str, now_dt: datetime
+) -> Dict[int, models.ChargeOfficeDeskSession]:
+    clean_stn = str(station or "HQ").strip().upper()
+    active_rows = _prune_expired_db_sessions(db, clean_stn, now_dt)
+    locked_by_desk: Dict[int, models.ChargeOfficeDeskSession] = {}
+
+    for row in active_rows:
+        if row.is_verified and (not row.shift_expires_at or now_dt < row.shift_expires_at):
+            locked_by_desk[int(row.desk_number)] = row
+
+    timed_out_rows = (
+        db.query(models.ChargeOfficeDeskSession)
+        .filter(
+            func.upper(models.ChargeOfficeDeskSession.station) == clean_stn,
+            models.ChargeOfficeDeskSession.active == False,
+            models.ChargeOfficeDeskSession.is_verified == True,
+            models.ChargeOfficeDeskSession.ended_reason.in_(RECLAIMABLE_TIMEOUT_REASONS),
+            models.ChargeOfficeDeskSession.shift_expires_at > now_dt,
+        )
+        .order_by(models.ChargeOfficeDeskSession.id.desc())
+        .all()
+    )
+    for row in timed_out_rows:
+        d_num = int(row.desk_number)
+        if d_num not in locked_by_desk:
+            locked_by_desk[d_num] = row
+
+    return locked_by_desk
+
+
 def _serialize_desk_session(row: models.ChargeOfficeDeskSession) -> Dict[str, Any]:
+
     desk_officer = {
         "fnum": row.desk_officer_fnum or "",
         "rank": row.desk_officer_rank or "",
@@ -809,9 +846,11 @@ def build_station_desks_board(
 ) -> List[Dict[str, Any]]:
     now_dt = get_eat_now_naive()
     active_rows = _prune_expired_db_sessions(db, station, now_dt)
+    locked_by_desk = _find_reclaimable_locked_desks(db, station, now_dt)
 
-    by_desk: Dict[int, models.ChargeOfficeDeskSession] = {}
+    by_desk: Dict[int, models.ChargeOfficeDeskSession] = dict(locked_by_desk)
     for r in active_rows:
+
         d_num = int(r.desk_number)
         existing = by_desk.get(d_num)
         if existing is None:
@@ -880,11 +919,11 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
     region = str(user.region or "KMP HEADQUARTERS").strip().upper()
 
     with _CHARGE_OFFICE_LOCK:
-        active_rows = _prune_expired_db_sessions(db, station, now_dt)
-        verified_rows = [r for r in active_rows if r.is_verified]
+        locked_by_desk = _find_reclaimable_locked_desks(db, station, now_dt)
+        verified_rows = list(locked_by_desk.values())
         incoming_fnum = normalize_co_fnum(body.get("desk_officer_fnum"))
 
-        occupied_verified_desks = {int(r.desk_number) for r in verified_rows}
+        occupied_verified_desks = set(locked_by_desk.keys())
         requested_desk_raw = body.get("desk_number")
         if requested_desk_raw is not None and str(requested_desk_raw).strip().isdigit():
             desk_number = int(str(requested_desk_raw).strip())
@@ -908,15 +947,11 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
                 "detail": f"Invalid Desk Number. Select Desk 1 to Desk {CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS}.",
             }
 
+        reclaim_holder = None
         if desk_number in occupied_verified_desks:
-            holder = next(r for r in verified_rows if int(r.desk_number) == desk_number)
-            if incoming_fnum and normalize_co_fnum(holder.desk_officer_fnum) == incoming_fnum:
-                holder.active = False
-                holder.ended_at = now_dt
-                holder.ended_reason = "SAME_OFFICER_RELOGIN"
-                verified_rows = [r for r in verified_rows if r.jti != holder.jti]
-                occupied_verified_desks.discard(desk_number)
-            else:
+            holder = locked_by_desk[desk_number]
+            holder_fnum = normalize_co_fnum(holder.desk_officer_fnum)
+            if incoming_fnum and incoming_fnum != holder_fnum:
                 return {
                     "allowed": False,
                     "detail": (
@@ -925,8 +960,9 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
                         f"until {holder.shift_expires_at.strftime('%H:%M')} EAT. It cannot be toggled again until shift expiry or handover."
                     ),
                 }
+            reclaim_holder = holder
 
-        if len(verified_rows) >= CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS:
+        if not reclaim_holder and len(verified_rows) >= CHARGE_OFFICE_MAX_CONCURRENT_SESSIONS:
             return {
                 "allowed": False,
                 "detail": (
@@ -934,6 +970,7 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
                     f"are currently locked by active officers. Hand over or sign out a desk first."
                 ),
             }
+
 
         oc_info = resolve_station_oc_from_nominal_roll(db, station, region)
         candidates = get_station_nominal_candidates(db, station)
@@ -944,6 +981,28 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
         last_additional = _json_load_list(shift_state.additional_personnel_json)
         last_desks_map = _json_load_dict(shift_state.desk_officers_json)
         last_this_desk = last_desks_map.get(str(desk_number), {})
+
+        if reclaim_holder:
+            holder_duty = _json_load_dict(reclaim_holder.duty_officer_json)
+            holder_sdc = _json_load_dict(reclaim_holder.sd_constable_json)
+            holder_add = _json_load_list(reclaim_holder.additional_personnel_json)
+            if holder_duty:
+                last_duty = holder_duty
+            if holder_sdc:
+                last_constable = holder_sdc
+            if holder_add:
+                last_additional = holder_add
+            if reclaim_holder.desk_officer_fnum or reclaim_holder.desk_officer_name:
+                last_this_desk = {
+                    "fnum": reclaim_holder.desk_officer_fnum or "",
+                    "rank": reclaim_holder.desk_officer_rank or "",
+                    "name": reclaim_holder.desk_officer_name or "",
+                    "phone": reclaim_holder.desk_officer_phone or "",
+                    "email": last_this_desk.get("email", ""),
+                }
+
+        # 1. Resolve Duty Officer (Supervisor — Primary OTP Recipient)
+
 
         # 1. Resolve Duty Officer (Supervisor — Primary OTP Recipient)
         use_last_do = _to_optional_bool(body.get("use_last_duty_officer"))
@@ -1069,8 +1128,9 @@ def open_charge_office_session(db: Session, user: Any, body: Dict[str, Any]) -> 
             sd_constable=sd_constable,
             additional_personnel=additional_personnel,
         )
-        if not sd_constable_check.get("allowed"):
+        if not sd_constable_check.get("allowed") and not reclaim_holder:
             return sd_constable_check
+
 
         sd_constables_list = sd_constable_check.get("sd_constables", [])
         required_sd_constables = sd_constable_check.get("required_sd_constables", 1)
@@ -1510,3 +1570,532 @@ def get_all_active_charge_office_stations(
 
     return sorted(summaries, key=lambda item: (item["region"], item["station"]))
 
+# ====================================================================
+# CHARGE OFFICE SECURE ENCRYPTED EXPORT (STANDALONE + MASTER ZIP)
+# ====================================================================
+EXPORT_PERIOD_DAYS = {
+    "DAY": 0,
+    "TODAY": 0,
+    "WEEK": 7,
+    "7_DAYS": 7,
+    "30_DAYS": 30,
+    "60_DAYS": 60,
+    "90_DAYS": 90,
+    "120_DAYS": 120,
+    "360_DAYS": 360,
+    "1_YEAR": 365,
+}
+
+
+def _get_charge_office_handover_model():
+    for name in (
+        "ChargeOfficeShiftHandover",
+        "ChargeOfficeHandovers",
+        "ChargeOfficeHandover",
+        "ChargeOfficeEntry",
+        "ChargeOfficeSDEntry",
+    ):
+        mdl = getattr(models, name, None)
+        if mdl is not None:
+            return mdl
+    raise RuntimeError("ChargeOfficeShiftHandover model not found in app/models.py")
+
+
+def _can_see_division_or_oc_desks(user: Any) -> bool:
+    if not user:
+        return False
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    return (
+        role in ["STATION_ADMIN", "DIVISION_ADMIN", "DPC"]
+        or "OC STATION" in pos
+        or "OC STN" in pos
+        or "OC DIV" in pos
+        or "DIVISION COMMANDER" in pos
+        or "DIV COMDR" in pos
+        or "DPC" in pos
+    )
+
+
+def _parse_any_date(val: Any) -> Optional[date]:
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    raw = str(val or "").strip()
+    if not raw:
+        return None
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(raw[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _resolve_export_date_bounds(
+    period: str, start_date: Optional[str] = None, end_date: Optional[str] = None
+) -> Tuple[Optional[date], Optional[date], str]:
+    today = get_eat_now_naive().date()
+    key = str(period or "30_DAYS").strip().upper()
+
+    if key == "CUSTOM":
+        s_dt = _parse_any_date(start_date)
+        e_dt = _parse_any_date(end_date) or today
+        if s_dt and e_dt and s_dt > e_dt:
+            s_dt, e_dt = e_dt, s_dt
+        label = f"CUSTOM ({s_dt.strftime('%d/%m/%Y') if s_dt else 'START'} to {e_dt.strftime('%d/%m/%Y')})"
+        return s_dt, e_dt, label
+
+    if key == "ALL":
+        return None, None, "ALL RECORDS"
+
+    days = EXPORT_PERIOD_DAYS.get(key, 30)
+    if days == 0:
+        return today, today, f"DAY ({today.strftime('%d/%m/%Y')})"
+
+    start_bound = today - timedelta(days=days)
+    return start_bound, today, f"{key} ({start_bound.strftime('%d/%m/%Y')} to {today.strftime('%d/%m/%Y')})"
+
+
+def _build_export_user_metadata(
+    current_user: Any,
+    period_label: str,
+    region_scope: str,
+    station_scope: str,
+    record_count: int,
+) -> Dict[str, Any]:
+    return {
+        "system": "KMP Centralised Security Data Management System (UPF)",
+        "module": "CHARGE_OFFICE_STATION_DIARY",
+        "exported_at_eat": get_eat_time_str(),
+        "exported_by_fnum": normalize_co_fnum(getattr(current_user, "fnum", "")),
+        "exported_by_rank": str(getattr(current_user, "rank", "") or "").strip().upper(),
+        "exported_by_name": str(getattr(current_user, "name", "") or "").strip().upper(),
+        "exported_by_role": str(getattr(current_user, "role", "") or "").strip().upper(),
+        "exported_by_position": str(getattr(current_user, "position", "") or "").strip().upper(),
+        "exported_by_station": str(getattr(current_user, "station", "") or "").strip().upper(),
+        "exported_by_region": str(getattr(current_user, "region", "") or "").strip().upper(),
+        "filter_period": period_label,
+        "filter_region": region_scope,
+        "filter_station": station_scope,
+        "total_records": record_count,
+        "encryption": "AES-256 ZIP (Password: Exporting Officer Force Number)",
+    }
+
+
+def query_charge_office_handovers_for_export(
+    db: Session,
+    current_user: Any,
+    period: str = "30_DAYS",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    region: str = "ALL REGIONS",
+    station: str = "ALL STATIONS",
+    search: str = "",
+) -> Tuple[List[Any], Dict[str, Any]]:
+    HandoverModel = _get_charge_office_handover_model()
+    query = db.query(HandoverModel)
+
+    is_global = _can_see_global_desks(current_user)
+    is_regional = _can_see_regional_desks(current_user)
+
+    clean_region = str(region or "ALL REGIONS").strip().upper()
+    clean_station = str(station or "ALL STATIONS").strip().upper()
+
+    if is_global:
+        if clean_region and clean_region != "ALL REGIONS":
+            query = query.filter(func.upper(HandoverModel.region) == clean_region)
+        if clean_station and clean_station != "ALL STATIONS":
+            query = query.filter(func.upper(HandoverModel.station).in_(_station_variants(clean_station)))
+    elif is_regional:
+        user_reg = str(getattr(current_user, "region", "") or "").strip().upper()
+        clean_region = user_reg or clean_region
+        if user_reg:
+            query = query.filter(func.upper(HandoverModel.region) == user_reg)
+        if clean_station and clean_station != "ALL STATIONS":
+            query = query.filter(func.upper(HandoverModel.station).in_(_station_variants(clean_station)))
+    elif _can_see_division_or_oc_desks(current_user):
+        user_stn = str(getattr(current_user, "station", "") or "").strip().upper()
+        user_reg = str(getattr(current_user, "region", "") or "").strip().upper()
+        user_div = str(getattr(current_user, "division", "") or user_stn).strip().upper()
+        clean_station = user_stn or clean_station
+        clean_region = user_reg or clean_region
+        query = query.filter(
+            or_(
+                func.upper(HandoverModel.station).in_(_station_variants(user_stn)),
+                func.upper(HandoverModel.division) == user_div,
+                func.upper(HandoverModel.division) == user_stn,
+            )
+        )
+    else:
+        user_stn = str(getattr(current_user, "station", "") or "").strip().upper()
+        user_reg = str(getattr(current_user, "region", "") or "").strip().upper()
+        clean_station = user_stn or clean_station
+        clean_region = user_reg or clean_region
+        if user_stn:
+            query = query.filter(func.upper(HandoverModel.station).in_(_station_variants(user_stn)))
+
+
+    rows = query.order_by(HandoverModel.id.desc()).all()
+
+    start_bound, end_bound, period_label = _resolve_export_date_bounds(period, start_date, end_date)
+    if start_bound or end_bound:
+        filtered_by_date = []
+        for r in rows:
+            rec_date = _parse_any_date(getattr(r, "date_recorded", None)) or _parse_any_date(
+                getattr(r, "created_at", None)
+            )
+            if not rec_date:
+                continue
+            if start_bound and rec_date < start_bound:
+                continue
+            if end_bound and rec_date > end_bound:
+                continue
+            filtered_by_date.append(r)
+        rows = filtered_by_date
+
+    q = str(search or "").strip().upper()
+    if q:
+        rows = [
+            r for r in rows
+            if q in (
+                f"{getattr(r, 'sd_ref', '')} {getattr(r, 'station', '')} {getattr(r, 'region', '')} "
+                f"{getattr(r, 'shift_label', '')} {getattr(r, 'handover_narrative', '')} "
+                f"{getattr(r, 'created_by_account', '')}"
+            ).upper()
+        ]
+
+    meta = _build_export_user_metadata(
+        current_user=current_user,
+        period_label=period_label,
+        region_scope=clean_region,
+        station_scope=clean_station,
+        record_count=len(rows),
+    )
+    return rows, meta
+
+
+def build_charge_office_ledger_bytes(
+    db: Session,
+    current_user: Any,
+    period: str = "30_DAYS",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    region: str = "ALL REGIONS",
+    station: str = "ALL STATIONS",
+    search: str = "",
+) -> Tuple[bytes, str, Dict[str, Any]]:
+    """
+    Generates the Charge Office ledger strictly as an Excel (.xlsx) workbook
+    with embedded user metadata. Directly reusable by standalone ZIP and Master Export.
+    """
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError as exc:
+        raise RuntimeError(
+            "openpyxl is required to generate Charge Office .xlsx exports. "
+            "Ensure 'openpyxl' is installed in requirements.txt."
+        ) from exc
+
+    rows, meta = query_charge_office_handovers_for_export(
+        db=db,
+        current_user=current_user,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+        region=region,
+        station=station,
+        search=search,
+    )
+
+    headers = [
+        "SN",
+        "DATE",
+        "TIME",
+        "SD REF",
+        "ACTION/NATURE OF REPORT",
+        "ENTERED BY (DESK NUMBER & FULL PARTICULARS OF SD CONSTABLE)",
+        "DETAILED FACTS / SD REMARKS",
+    ]
+
+    stn_slug = re.sub(r"[^A-Z0-9_-]+", "_", meta["filter_station"]).strip("_") or "ALL_STATIONS"
+    date_slug = get_eat_now_naive().strftime("%Y%m%d_%H%M")
+
+    wb = openpyxl.Workbook()
+    wb.properties.creator = f"{meta['exported_by_fnum']} {meta['exported_by_rank']} {meta['exported_by_name']}".strip()
+    wb.properties.title = f"Charge Office Station Diary Ledger - {meta['filter_station']}"
+    wb.properties.description = json.dumps(meta)
+
+    ws = wb.active
+    ws.title = "Charge Office Ledger"
+
+    # Embedded User Metadata Banner
+    ws.append(["UGANDA POLICE FORCE — KMP CHARGE OFFICE STATION DIARY EXPORT"])
+    ws.append([
+        f"Exported By: {meta['exported_by_fnum']} | {meta['exported_by_rank']} {meta['exported_by_name']} "
+        f"({meta['exported_by_role']} - {meta['exported_by_station']}, {meta['exported_by_region']})"
+    ])
+    ws.append([
+        f"Exported At (EAT): {meta['exported_at_eat']} | Scope: {meta['filter_station']} ({meta['filter_region']}) "
+        f"| Period: {meta['filter_period']} | Total Entries: {meta['total_records']}"
+    ])
+    ws.append([])
+
+    ws["A1"].font = Font(bold=True, size=13, color="0F172A")
+    ws["A2"].font = Font(bold=True, size=10, color="1E3A8A")
+    ws["A3"].font = Font(italic=True, size=9, color="475569")
+
+    ws.append(headers)
+    header_row = ws.max_row
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=header_row, column=col_idx)
+        cell.font = Font(bold=True, color="FFFFFF", size=10)
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for idx, item in enumerate(rows, start=1):
+        action_lbl = str(getattr(item, "shift_label", "DUTY HANDOVER") or "DUTY HANDOVER").strip().upper()
+        is_red = ("DUTY HANDOVER" in action_lbl) or ("EXHIBIT" in action_lbl)
+        narrative = str(getattr(item, "handover_narrative", "") or "")
+        if "DUTY HANDOVER" in action_lbl:
+            narrative = narrative.upper()
+
+        ws.append([
+            idx,
+            getattr(item, "date_recorded", "") or "",
+            getattr(item, "time_recorded", "") or "",
+            getattr(item, "sd_ref", "") or "",
+            action_lbl,
+            _format_entered_by_particulars(item),
+            narrative,
+        ])
+
+        curr_row = ws.max_row
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=curr_row, column=col_idx)
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+            if is_red and col_idx in (5, 7):
+                c.font = Font(color="DC2626", bold=("DUTY HANDOVER" in action_lbl))
+
+    col_widths = {1: 7, 2: 14, 3: 12, 4: 18, 5: 26, 6: 46, 7: 65}
+    for c_idx, width in col_widths.items():
+        ws.column_dimensions[get_column_letter(c_idx)].width = width
+
+    # Dedicated Metadata Sheet inside the workbook
+    meta_ws = wb.create_sheet(title="Export Metadata")
+    meta_ws.append(["FIELD", "VALUE"])
+    for k, v in meta.items():
+        meta_ws.append([str(k).upper(), str(v)])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    file_bytes = buf.getvalue()
+    filename = f"CHARGE_OFFICE_LEDGER_{stn_slug}_{date_slug}.xlsx"
+    return file_bytes, filename, meta
+
+def _format_entered_by_particulars(item: Any) -> str:
+    base = str(getattr(item, "created_by_account", "") or "").strip()
+    desk = str(getattr(item, "desk_label", "") or "").strip().upper()
+    rank = str(getattr(item, "officer_rank", "") or "").strip().upper()
+    fnum = str(getattr(item, "officer_fnum", "") or "").strip().upper()
+    name = str(getattr(item, "officer_name", "") or "").strip().upper()
+
+    officer_full = " ".join(p for p in (rank, fnum, name) if p)
+
+    if base:
+        upper_base = base.upper()
+        parts = [base]
+        if desk and desk not in upper_base:
+            parts.insert(0, desk)
+        if officer_full and name and name not in upper_base:
+            parts.append(f"[{officer_full}]")
+        return " • ".join(parts)
+
+    fallback_parts = [p for p in (desk, officer_full) if p]
+    return " • ".join(fallback_parts) if fallback_parts else "CHARGE_OFFICE"
+
+
+def build_charge_office_ledger_bytes(
+    db: Session,
+    current_user: Any,
+    period: str = "30_DAYS",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    region: str = "ALL REGIONS",
+    station: str = "ALL STATIONS",
+    search: str = "",
+) -> Tuple[bytes, str, Dict[str, Any]]:
+    """
+    Generates the Charge Office ledger strictly as an Excel (.xlsx) workbook
+    with embedded user metadata. Directly reusable by standalone ZIP and Master Export.
+    """
+    try:
+        import openpyxl
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+    except ImportError as exc:
+        raise RuntimeError(
+            "openpyxl is required to generate Charge Office .xlsx exports. "
+            "Ensure 'openpyxl' is installed in requirements.txt."
+        ) from exc
+
+    rows, meta = query_charge_office_handovers_for_export(
+        db=db,
+        current_user=current_user,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+        region=region,
+        station=station,
+        search=search,
+    )
+
+    headers = [
+        "SN",
+        "DATE",
+        "TIME",
+        "SD REF",
+        "ACTION/NATURE OF REPORT",
+        "ENTERED BY (DESK NUMBER & FULL PARTICULARS OF SD CONSTABLE)",
+        "DETAILED FACTS / SD REMARKS",
+    ]
+
+    stn_slug = re.sub(r"[^A-Z0-9_-]+", "_", meta["filter_station"]).strip("_") or "ALL_STATIONS"
+    date_slug = get_eat_now_naive().strftime("%Y%m%d_%H%M")
+
+    wb = openpyxl.Workbook()
+    wb.properties.creator = f"{meta['exported_by_fnum']} {meta['exported_by_rank']} {meta['exported_by_name']}".strip()
+    wb.properties.title = f"Charge Office Station Diary Ledger - {meta['filter_station']}"
+    wb.properties.description = json.dumps(meta)
+
+    ws = wb.active
+    ws.title = "Charge Office Ledger"
+
+    ws.append(["UGANDA POLICE FORCE — KMP CHARGE OFFICE STATION DIARY EXPORT"])
+    ws.append([
+        f"Exported By: {meta['exported_by_fnum']} | {meta['exported_by_rank']} {meta['exported_by_name']} "
+        f"({meta['exported_by_role']} - {meta['exported_by_station']}, {meta['exported_by_region']})"
+    ])
+    ws.append([
+        f"Exported At (EAT): {meta['exported_at_eat']} | Scope: {meta['filter_station']} ({meta['filter_region']}) "
+        f"| Period: {meta['filter_period']} | Total Entries: {meta['total_records']}"
+    ])
+    ws.append([])
+
+    ws["A1"].font = Font(bold=True, size=13, color="0F172A")
+    ws["A2"].font = Font(bold=True, size=10, color="1E3A8A")
+    ws["A3"].font = Font(italic=True, size=9, color="475569")
+
+    ws.append(headers)
+    header_row = ws.max_row
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=header_row, column=col_idx)
+        cell.font = Font(bold=True, color="FFFFFF", size=10)
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    for idx, item in enumerate(rows, start=1):
+        action_lbl = str(getattr(item, "shift_label", "DUTY HANDOVER") or "DUTY HANDOVER").strip().upper()
+        is_red = ("DUTY HANDOVER" in action_lbl) or ("EXHIBIT" in action_lbl)
+        narrative = str(getattr(item, "handover_narrative", "") or "")
+        if "DUTY HANDOVER" in action_lbl:
+            narrative = narrative.upper()
+
+        ws.append([
+            idx,
+            getattr(item, "date_recorded", "") or "",
+            getattr(item, "time_recorded", "") or "",
+            getattr(item, "sd_ref", "") or "",
+            action_lbl,
+            _format_entered_by_particulars(item),
+            narrative,
+        ])
+
+        curr_row = ws.max_row
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=curr_row, column=col_idx)
+            c.alignment = Alignment(vertical="top", wrap_text=True)
+            if is_red and col_idx in (5, 7):
+                c.font = Font(color="DC2626", bold=("DUTY HANDOVER" in action_lbl))
+
+    col_widths = {1: 7, 2: 14, 3: 12, 4: 18, 5: 26, 6: 46, 7: 65}
+    for c_idx, width in col_widths.items():
+        ws.column_dimensions[get_column_letter(c_idx)].width = width
+
+    meta_ws = wb.create_sheet(title="Export Metadata")
+    meta_ws.append(["FIELD", "VALUE"])
+    for k, v in meta.items():
+        meta_ws.append([str(k).upper(), str(v)])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    file_bytes = buf.getvalue()
+    filename = f"CHARGE_OFFICE_LEDGER_{stn_slug}_{date_slug}.xlsx"
+    return file_bytes, filename, meta
+
+
+def build_encrypted_charge_office_zip(
+    db: Session,
+    current_user: Any,
+    period: str = "30_DAYS",
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    region: str = "ALL REGIONS",
+    station: str = "ALL STATIONS",
+    search: str = "",
+    logs_db: Optional[Session] = None,
+) -> Tuple[bytes, str]:
+    """
+    Wraps the Charge Office Ledger (.xlsx) + EXPORT_METADATA.json into an AES-256
+    encrypted ZIP protected with the exporting user's Force Number as password.
+    """
+    ledger_bytes, ledger_filename, meta = build_charge_office_ledger_bytes(
+        db=db,
+        current_user=current_user,
+        period=period,
+        start_date=start_date,
+        end_date=end_date,
+        region=region,
+        station=station,
+        search=search,
+    )
+
+    meta["ledger_filename"] = ledger_filename
+    meta["ledger_sha256"] = hashlib.sha256(ledger_bytes).hexdigest()
+
+    password_str = str(getattr(current_user, "fnum", "") or "").strip() or "UPF"
+    password_bytes = password_str.encode("utf-8")
+
+    zip_buf = io.BytesIO()
+    with pyzipper.AESZipFile(
+        zip_buf,
+        "w",
+        compression=pyzipper.ZIP_DEFLATED,
+        encryption=pyzipper.WZ_AES,
+    ) as zf:
+        zf.setpassword(password_bytes)
+        zf.setencryption(pyzipper.WZ_AES, nbits=256)
+        zf.comment = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        zf.writestr(ledger_filename, ledger_bytes)
+        zf.writestr("EXPORT_METADATA.json", json.dumps(meta, indent=2).encode("utf-8"))
+
+    stn_slug = re.sub(r"[^A-Z0-9_-]+", "_", meta["filter_station"]).strip("_") or "ALL_STATIONS"
+    date_slug = get_eat_now_naive().strftime("%Y%m%d_%H%M")
+    zip_filename = f"SECURE_CHARGE_OFFICE_LEDGER_{stn_slug}_{date_slug}.zip"
+
+    if logs_db is not None:
+        _log_activity(
+            logs_db,
+            password_str.upper(),
+            "EXPORT_CHARGE_OFFICE_ZIP",
+            "CHARGE_OFFICE",
+            f"Exported AES-encrypted Charge Office ledger ({meta['total_records']} entries, "
+            f"period={meta['filter_period']}, station={meta['filter_station']}).",
+        )
+
+    return zip_buf.getvalue(), zip_filename

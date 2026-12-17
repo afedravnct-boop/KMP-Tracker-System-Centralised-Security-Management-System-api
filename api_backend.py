@@ -6,8 +6,8 @@ import re
 import html
 import uuid
 import asyncio
-import secrets  
-import string   
+import secrets
+import string
 import json
 import base64
 from datetime import datetime, timedelta
@@ -117,9 +117,9 @@ app.include_router(account_activity_history.router)
 async def global_exception_handler(request: Request, exc: Exception):
     import traceback
     traceback.print_exc()
-    
+
     origin = request.headers.get("origin", "*")
-    
+
     return JSONResponse(
         status_code=500,
         content={"detail": f"Backend System Crash: {str(exc)}"},
@@ -188,7 +188,7 @@ def is_station_equivalent(stat_a: Optional[str], stat_b: Optional[str]) -> bool:
 def apply_opsec_scope(current_user, query, ModelClass):
     if not ModelClass or not current_user:
         return query.filter(text("1=0"))
-    
+
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
     user_pos = str(current_user.position).strip().upper() if current_user.position else ""
     user_reg = str(current_user.region).strip().upper() if current_user.region else ""
@@ -221,12 +221,12 @@ def apply_opsec_scope(current_user, query, ModelClass):
 
     if is_absolute_global or is_kmp_sys_mgr:
         return query
-        
+
     elif is_regional_command or user_reg in REGIONAL_HIERARCHY:
         conds = []
         if hasattr(ModelClass, 'region'):
             conds.append(func.upper(ModelClass.region) == user_reg)
-        
+
         if hasattr(ModelClass, 'station') and user_reg in REGIONAL_HIERARCHY:
             expanded_stns = set()
             for s in REGIONAL_HIERARCHY[user_reg]:
@@ -234,13 +234,13 @@ def apply_opsec_scope(current_user, query, ModelClass):
                 expanded_stns.add(s.replace(' HEADQUARTERS', '').replace(' HQ', ''))
                 expanded_stns.add(s + ' HEADQUARTERS')
                 expanded_stns.add(s + ' HQ')
-            
+
             conds.append(func.upper(ModelClass.station).in_(list(expanded_stns)))
-            
+
         if conds:
             return query.filter(or_(*conds))
         return query.filter(text("1=0"))
-        
+
     elif hasattr(ModelClass, 'station'):
         if perms.get("acc_documents") is True or perms.get("global_observer") is True:
             return query
@@ -351,10 +351,10 @@ def require_export_privilege(current_user: models.Users = Depends(get_current_us
     if isinstance(perms, str):
         try: perms = json.loads(perms)
         except Exception: perms = {}
-        
+
     if (
-        user_role not in ["ADMIN", "SUPER_ADMIN", "RPC"] and 
-        not perms.get("export_data", False) and 
+        user_role not in ["ADMIN", "SUPER_ADMIN", "RPC"] and
+        not perms.get("export_data", False) and
         not perms.get("global_observer", False) and
         not perms.get("view_global_roster", False)
     ):
@@ -368,7 +368,7 @@ def require_export_privilege(current_user: models.Users = Depends(get_current_us
 @app.head("/")
 def health_check():
     return {
-        "status": "online", 
+        "status": "online",
         "message": "KMP Centralised Security API is running securely."
     }
 
@@ -429,13 +429,13 @@ try:
                     SELECT 1 FROM information_schema.columns
                     WHERE table_name = 'charge_office_handovers' AND column_name = 'created_by_account'
                 ) THEN
-                    ALTER TABLE charge_office_handovers ALTER COLUMN created_by_account TYPE VARCHAR(160);
+                    ALTER TABLE charge_office_handovers ALTER COLUMN created_by_account TYPE VARCHAR(255);
                 END IF;
                 IF EXISTS (
                     SELECT 1 FROM information_schema.columns
                     WHERE table_name = 'charge_office_shift_handovers' AND column_name = 'created_by_account'
                 ) THEN
-                    ALTER TABLE charge_office_shift_handovers ALTER COLUMN created_by_account TYPE VARCHAR(160);
+                    ALTER TABLE charge_office_shift_handovers ALTER COLUMN created_by_account TYPE VARCHAR(255);
                 END IF;
             END $$;
         """))
@@ -504,7 +504,7 @@ install_universal_forensic_hooks()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:5173", 
+        "http://localhost:5173",
         "http://127.0.0.1:5173",
         "https://kmp-tracker-system-csdms.vercel.app",
         "https://kmp-tracker-system-centralised-secu.vercel.app",
@@ -525,25 +525,25 @@ app.add_middleware(
 def is_lockdown_exempt(user: models.Users) -> bool:
     if not user:
         return False
-    
+
     role = str(user.role or "").strip().upper()
     pos = str(user.position or "").strip().upper()
-    
+
     if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
         return True
-    
+
     exempt_positions = [
-        "KMP COMMANDER", 
-        "DEPUTY KMP COMMANDER", 
-        "KMP ADMIN", 
+        "KMP COMMANDER",
+        "DEPUTY KMP COMMANDER",
+        "KMP ADMIN",
         "KMP ADMIN OFFICER",
         "PRINCIPAL SUPER ADMIN"
     ]
-    
+
     for exempt_pos in exempt_positions:
         if exempt_pos in pos:
             return True
-            
+
     return False
 
 def enforce_system_lockdown(db: Session, current_user: models.Users):
@@ -575,7 +575,7 @@ def enforce_system_lockdown(db: Session, current_user: models.Users):
 
 
 def get_secure_current_user(
-    db: Session = Depends(get_db), 
+    db: Session = Depends(get_db),
     current_user: models.Users = Depends(get_current_user)
 ):
     enforce_system_lockdown(db, current_user)
@@ -586,7 +586,7 @@ def get_secure_current_user(
 # ==========================================
 @app.get("/api/v1/audit-logs")
 def get_audit_logs(
-    db: Session = Depends(get_db), 
+    db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(require_admin_or_observer)
 ):
@@ -601,22 +601,22 @@ def get_audit_logs(
         ActivityModel = getattr(models, 'Activity_Logs', getattr(models, 'ActivityLogs', None))
         if not ActivityModel:
             return []
-            
+
         admin_auth_modules = [
-            "USER_AUTHENTICATION", 
-            "SESSION", 
+            "USER_AUTHENTICATION",
+            "SESSION",
             "SESSION_TELEMETRY",
-            "USER_ACCOUNTS", 
-            "PASSWORD_RESETS", 
-            "SECURITY_VAULT", 
+            "USER_ACCOUNTS",
+            "PASSWORD_RESETS",
+            "SECURITY_VAULT",
             "ACCESS_MATRIX",
-            "CHARGE_OFFICE_HANDOVER"  
+            "CHARGE_OFFICE_HANDOVER"
         ]
-        
+
         logs = logs_db.query(ActivityModel).filter(
             ActivityModel.module.in_(admin_auth_modules)
         ).order_by(ActivityModel.id.desc()).limit(100).all()
-        
+
         return [
             {
                 "id": log.id,
@@ -625,7 +625,7 @@ def get_audit_logs(
                 "status": "SUCCESS",
                 "details": getattr(log, 'details', ''),
                 "user_fnum": getattr(log, 'fnum', ''),
-                "user_name": "", 
+                "user_name": "",
                 "created_at": str(getattr(log, 'created_at', ''))
             } for log in logs
         ]
@@ -635,7 +635,7 @@ def get_audit_logs(
 
 @app.get("/api/v1/audit-logs/export")
 def export_audit_logs_excel(
-    db: Session = Depends(get_db), 
+    db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(require_export_privilege)
 ):
@@ -676,7 +676,7 @@ def export_audit_logs_excel(
 
         for log in logs:
             details_clean = clean_html_for_export(getattr(log, 'details', ''))
-            
+
             raw_time = getattr(log, 'created_at', '')
             if hasattr(raw_time, 'strftime'):
                 formatted_time = raw_time.strftime("%Y-%m-%d %H:%M:%S")
@@ -687,12 +687,12 @@ def export_audit_logs_excel(
             user_name = users_map.get(user_fnum, "SYSTEM" if user_fnum in ("", "SYSTEM", "SYSTEM_CRON") else "N/A")
 
             ws.append([
-                getattr(log, 'id', ''), 
-                getattr(log, 'action', 'ACTION'), 
-                getattr(log, 'module', 'SYSTEM'), 
-                "SUCCESS", 
-                details_clean, 
-                formatted_time, 
+                getattr(log, 'id', ''),
+                getattr(log, 'action', 'ACTION'),
+                getattr(log, 'module', 'SYSTEM'),
+                "SUCCESS",
+                details_clean,
+                formatted_time,
                 user_fnum or "SYSTEM",
                 user_name
             ])
@@ -714,11 +714,11 @@ def export_audit_logs_excel(
         excel_stream = io.BytesIO()
         wb.save(excel_stream)
         excel_stream.seek(0)
-        
+
         zip_stream = io.BytesIO()
         eat_time = datetime.now(pytz.timezone("Africa/Nairobi")).replace(tzinfo=None)
         fnum_clean = str(current_user.fnum).replace('/', '_').upper()
-        
+
         with pyzipper.AESZipFile(zip_stream, 'w', compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
             zf.setpassword(str(current_user.fnum).strip().encode('utf-8'))
             zf.writestr(f"{fnum_clean}_Audit_Logs_{eat_time.strftime('%Y%m%d')}.xlsx", excel_stream.getvalue())
@@ -730,6 +730,8 @@ def export_audit_logs_excel(
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to export audit logs: {str(e)}")
+
+
 @app.get("/api/v1/requests")
 def get_global_hr_requests_fallback(
     db: Session = Depends(get_db),
@@ -798,24 +800,27 @@ def heartbeat(
         if co_jti and hasattr(models, "ChargeOfficeDeskSession"):
             desk_sess = (
                 db.query(models.ChargeOfficeDeskSession)
-                .filter(
-                    models.ChargeOfficeDeskSession.jti == co_jti,
-                    models.ChargeOfficeDeskSession.active == True,
-                )
+                .filter(models.ChargeOfficeDeskSession.jti == co_jti)
                 .first()
             )
-            if not desk_sess or (desk_sess.shift_expires_at and now_eat >= desk_sess.shift_expires_at):
-                if desk_sess and desk_sess.active:
+            if not desk_sess or not desk_sess.active or (desk_sess.shift_expires_at and now_eat >= desk_sess.shift_expires_at):
+                if desk_sess and desk_sess.active and desk_sess.shift_expires_at and now_eat >= desk_sess.shift_expires_at:
                     desk_sess.active = False
                     desk_sess.ended_at = now_eat
                     desk_sess.ended_reason = "12_HOUR_SHIFT_COMPLETED"
                     db.commit()
+                if desk_sess and desk_sess.ended_reason == "SESSION_INACTIVITY_TIMEOUT" and desk_sess.shift_expires_at and now_eat < desk_sess.shift_expires_at:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Session timed out due to inactivity. Sign in and use Regain Access OTP to reclaim your locked desk.",
+                    )
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Charge Office shift ended or handed over. Please sign in again.",
                 )
             if is_user_active:
                 desk_sess.last_seen_at = now_eat
+
 
         user.last_active_at = now_eat
         db.commit()
@@ -838,7 +843,6 @@ def heartbeat(
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
-
 
 
 @app.get("/api/v1/users/online")
@@ -891,7 +895,7 @@ def trigger_scheduled_briefing():
         print(f"🚨 Scheduled Tactical Briefing Failed: {e}")
 
 scheduler.add_job(
-    trigger_scheduled_briefing, 
+    trigger_scheduled_briefing,
     CronTrigger(day_of_week='mon', hour=6, minute=0, timezone=eat_tz),
     id='monday_tactical_briefing',
     replace_existing=True,
@@ -912,6 +916,10 @@ def export_master_database(
 ):
     import tempfile
     from routers.nominal_roll import hierarchical_sort_key, is_invalid_roster_entry
+    from services.charge_office_handover import (
+        _format_entered_by_particulars,
+        build_charge_office_ledger_bytes,
+    )
 
     xlsx_path = None
     zip_path = None
@@ -940,8 +948,11 @@ def export_master_database(
         "initial_notification_text", "last_updated_by"
     ]
 
-    # Internal technical columns excluded from all sheets unless explicitly wanted
-    ALWAYS_DROP_COLS = {"id", "profile_photo_path", "fingerprints", "created_at", "updated_at"}
+    # Internal technical & sensitive OTP columns excluded from all sheets
+    ALWAYS_DROP_COLS = {
+        "id", "profile_photo_path", "fingerprints", "created_at", "updated_at",
+        "otp_code", "otp_expires_at",
+    }
 
     def build_ordered_headers(available_keys: list[str], preferred_order: Optional[list[str]] = None) -> list[str]:
         avail_lower_map = {k.lower(): k for k in available_keys}
@@ -996,6 +1007,24 @@ def export_master_database(
 
         # write_only=True streams rows directly to XML without holding cell objects in RAM
         wb = openpyxl.Workbook(write_only=True)
+
+        eat_time = datetime.now(pytz.timezone("Africa/Nairobi")).replace(tzinfo=None)
+        export_user_meta = {
+            "system": "KMP Centralised Security Data Management System (UPF)",
+            "export_type": "MASTER_DATABASE_EXPORT",
+            "exported_at_eat": eat_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "exported_by_fnum": str(current_user.fnum or "").strip().upper(),
+            "exported_by_rank": str(getattr(current_user, "rank", "") or "").strip().upper(),
+            "exported_by_name": str(getattr(current_user, "name", "") or "").strip().upper(),
+            "exported_by_role": str(getattr(current_user, "role", "") or "").strip().upper(),
+            "exported_by_position": str(getattr(current_user, "position", "") or "").strip().upper(),
+            "exported_by_station": str(getattr(current_user, "station", "") or "").strip().upper(),
+            "exported_by_region": str(getattr(current_user, "region", "") or "").strip().upper(),
+            "encryption": "AES-256 ZIP (Password: Exporting Officer Force Number)",
+        }
+        wb.properties.creator = f"{export_user_meta['exported_by_fnum']} {export_user_meta['exported_by_rank']} {export_user_meta['exported_by_name']}".strip()
+        wb.properties.title = "KMP Master Security Database Export"
+        wb.properties.description = json.dumps(export_user_meta)
 
         header_fill = PatternFill(start_color="002060", end_color="002060", fill_type="solid")
         header_font = Font(color="FFFFFF", bold=True)
@@ -1122,13 +1151,87 @@ def export_master_database(
 
         create_sheets("Impounded Exhibits", "Exhibits", "Impounded_Exhibits", "ImpoundedExhibits")
 
-        # Charge Office sheets
-        create_sheets(
-            "Charge Office Handovers",
-            "ChargeOfficeHandover", "ChargeOfficeHandovers", "ChargeOfficeShiftHandover",
-            print_title="Charge Office Handovers (Print)",
-            print_exclude_cols=["handover_narrative"]
+        # Charge Office Station Diary sheets (aligned to official SD export columns)
+        COHandoverModel = get_model_safe(
+            "ChargeOfficeShiftHandover", "ChargeOfficeHandovers", "ChargeOfficeHandover"
         )
+        if COHandoverModel:
+            ws_co_print = wb.create_sheet(title="Charge Office Handovers (Print)")
+            ws_co_full = wb.create_sheet(title="Charge Office Handovers")
+
+            co_print_cols = [
+                "SN",
+                "DATE",
+                "TIME",
+                "SD REF",
+                "ACTION/NATURE OF REPORT",
+                "ENTERED BY (DESK NUMBER & FULL PARTICULARS OF SD CONSTABLE)",
+                "STATION",
+                "REGION",
+            ]
+            co_full_cols = [
+                "SN",
+                "DATE",
+                "TIME",
+                "SD REF",
+                "ACTION/NATURE OF REPORT",
+                "ENTERED BY (DESK NUMBER & FULL PARTICULARS OF SD CONSTABLE)",
+                "DETAILED FACTS / SD REMARKS",
+                "STATION",
+                "REGION",
+            ]
+
+            ws_co_print.append(make_header_cells(ws_co_print, co_print_cols))
+            ws_co_full.append(make_header_cells(ws_co_full, co_full_cols))
+
+            red_bold_font = Font(color="DC2626", bold=True)
+            red_font = Font(color="DC2626")
+
+            co_query = apply_opsec_scope(current_user, db.query(COHandoverModel), COHandoverModel)
+            if hasattr(COHandoverModel, "id"):
+                co_query = co_query.order_by(COHandoverModel.id.desc())
+
+            co_seq = 0
+            for rec in co_query.yield_per(500):
+                co_seq += 1
+                action_lbl = str(getattr(rec, "shift_label", "DUTY HANDOVER") or "DUTY HANDOVER").strip().upper()
+                is_red = ("DUTY HANDOVER" in action_lbl) or ("EXHIBIT" in action_lbl)
+                is_duty_ho = "DUTY HANDOVER" in action_lbl
+                narrative = format_cell_val(getattr(rec, "handover_narrative", ""))
+                if is_duty_ho:
+                    narrative = narrative.upper()
+
+                date_val = format_cell_val(getattr(rec, "date_recorded", ""))
+                time_val = format_cell_val(getattr(rec, "time_recorded", ""))
+                sd_ref_val = format_cell_val(getattr(rec, "sd_ref", ""))
+                entered_by_val = _format_entered_by_particulars(rec)
+                stn_val = format_cell_val(getattr(rec, "station", ""))
+                reg_val = format_cell_val(getattr(rec, "region", ""))
+
+                p_action_cell = openpyxl.cell.WriteOnlyCell(ws_co_print, value=action_lbl)
+                if is_red:
+                    p_action_cell.font = red_bold_font if is_duty_ho else red_font
+                ws_co_print.append([
+                    co_seq, date_val, time_val, sd_ref_val, p_action_cell,
+                    entered_by_val, stn_val, reg_val
+                ])
+
+                f_action_cell = openpyxl.cell.WriteOnlyCell(ws_co_full, value=action_lbl)
+                f_narr_cell = openpyxl.cell.WriteOnlyCell(ws_co_full, value=narrative)
+                if is_red:
+                    f_action_cell.font = red_bold_font if is_duty_ho else red_font
+                    f_narr_cell.font = red_bold_font if is_duty_ho else red_font
+                ws_co_full.append([
+                    co_seq, date_val, time_val, sd_ref_val, f_action_cell,
+                    entered_by_val, f_narr_cell, stn_val, reg_val
+                ])
+
+            if co_seq == 0:
+                empty_msg = ["No Charge Office Entries Found in Your Authorized Jurisdiction."]
+                ws_co_print.append(empty_msg)
+                ws_co_full.append(empty_msg)
+
+            gc.collect()
 
         create_sheets(
             "Charge Office Desks",
@@ -1142,6 +1245,120 @@ def export_master_database(
             print_exclude_cols=["duty_officer_json", "sd_constable_json", "additional_personnel_json", "desk_officers_json"]
         )
 
+        # Prisoner Property APP sheets (aligned to PrisonerPropertyAPP model columns)
+        PrisonerPropModel = get_model_safe("PrisonerPropertyAPP", "Prisoner_Property_APP", "PrisonerProperty")
+        if PrisonerPropModel:
+            ws_pp_print = wb.create_sheet(title="Prisoner Property (Print)")
+            ws_pp_full = wb.create_sheet(title="Prisoner Property APP")
+
+            pp_print_cols = [
+                "SN",
+                "SD REF",
+                "SUSPECT NAME",
+                "SEX",
+                "AGE",
+                "RESIDENCE",
+                "NATIONALITY",
+                "PROPERTY TAGS",
+                "RELEASE STATUS",
+                "STATION",
+                "REGION",
+                "CREATED AT",
+            ]
+            pp_full_cols = [
+                "SN",
+                "SD REF",
+                "REPORT ID",
+                "SUSPECT ID",
+                "SUSPECT NAME",
+                "SEX",
+                "AGE",
+                "RESIDENCE",
+                "NATIONALITY",
+                "PROPERTY TAGS",
+                "PROPERTY DETAILS",
+                "SUSPECT SIGN",
+                "OFFICER SIGN",
+                "RELEASE SIGN",
+                "RELEASE STATUS",
+                "ENTERED BY",
+                "STATION",
+                "REGION",
+                "CREATED AT",
+            ]
+
+            ws_pp_print.append(make_header_cells(ws_pp_print, pp_print_cols))
+            ws_pp_full.append(make_header_cells(ws_pp_full, pp_full_cols))
+
+            pp_query = apply_opsec_scope(current_user, db.query(PrisonerPropModel), PrisonerPropModel)
+            if hasattr(PrisonerPropModel, "id"):
+                pp_query = pp_query.order_by(PrisonerPropModel.id.desc())
+
+            pp_seq = 0
+            for rec in pp_query.yield_per(500):
+                pp_seq += 1
+                raw_tags = getattr(rec, "property_tags", "")
+                if isinstance(raw_tags, (list, tuple)):
+                    tags_str = ", ".join(str(t).strip().upper() for t in raw_tags if str(t).strip())
+                else:
+                    tags_txt = str(raw_tags or "").strip()
+                    if tags_txt.startswith("["):
+                        try:
+                            parsed_tags = json.loads(tags_txt)
+                            tags_str = (
+                                ", ".join(str(t).strip().upper() for t in parsed_tags if str(t).strip())
+                                if isinstance(parsed_tags, list)
+                                else format_cell_val(tags_txt)
+                            )
+                        except Exception:
+                            tags_str = format_cell_val(tags_txt)
+                    else:
+                        tags_str = format_cell_val(tags_txt)
+
+                sd_ref_val = format_cell_val(getattr(rec, "sd_ref", ""))
+                report_id_val = format_cell_val(getattr(rec, "report_id", ""))
+                suspect_id_val = format_cell_val(getattr(rec, "suspect_id", ""))
+                suspect_name_val = format_cell_val(getattr(rec, "suspect_name", ""))
+                sex_val = format_cell_val(getattr(rec, "sex", ""))
+                age_val = format_cell_val(getattr(rec, "age", ""))
+                residence_val = format_cell_val(getattr(rec, "residence", ""))
+                nationality_val = format_cell_val(getattr(rec, "nationality", ""))
+                details_val = format_cell_val(getattr(rec, "property_details", ""))
+                suspect_sign_val = format_cell_val(getattr(rec, "suspect_sign", ""))
+                officer_sign_val = format_cell_val(getattr(rec, "officer_sign", ""))
+                release_sign_val = format_cell_val(getattr(rec, "release_sign", ""))
+                release_status_val = format_cell_val(getattr(rec, "release_status", ""))
+                entered_by_val = format_cell_val(getattr(rec, "entered_by", ""))
+                stn_val = format_cell_val(getattr(rec, "station", ""))
+                reg_val = format_cell_val(getattr(rec, "region", ""))
+                created_at_val = format_cell_val(getattr(rec, "created_at", ""))
+
+                ws_pp_print.append([
+                    pp_seq, sd_ref_val, suspect_name_val, sex_val, age_val,
+                    residence_val, nationality_val, tags_str, release_status_val,
+                    stn_val, reg_val, created_at_val,
+                ])
+
+                ws_pp_full.append([
+                    pp_seq, sd_ref_val, report_id_val, suspect_id_val, suspect_name_val,
+                    sex_val, age_val, residence_val, nationality_val, tags_str,
+                    details_val, suspect_sign_val, officer_sign_val, release_sign_val,
+                    release_status_val, entered_by_val, stn_val, reg_val, created_at_val,
+                ])
+
+            if pp_seq == 0:
+                empty_msg = ["No Prisoner Property Records Found in Your Authorized Jurisdiction."]
+                ws_pp_print.append(empty_msg)
+                ws_pp_full.append(empty_msg)
+
+            gc.collect()
+
+
+        # Embedded User Metadata Sheet inside Master Workbook
+        ws_meta = wb.create_sheet(title="Export Metadata")
+        ws_meta.append(make_header_cells(ws_meta, ["FIELD", "VALUE"]))
+        for k, v in export_user_meta.items():
+            ws_meta.append([str(k).upper(), str(v)])
 
         # Stream workbook to temp disk file instead of RAM
         with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp_xlsx:
@@ -1150,7 +1367,6 @@ def export_master_database(
         del wb
         gc.collect()
 
-        eat_time = datetime.now(pytz.timezone("Africa/Nairobi")).replace(tzinfo=None)
         fnum_clean = str(current_user.fnum).replace('/', '_').upper()
         inner_xlsx_name = f"{fnum_clean}_Master_Database_{eat_time.strftime('%Y%m%d')}.xlsx"
         zip_filename = f"SECURE_MASTER_DATABASE_{eat_time.strftime('%y%m%d')}.zip"
@@ -1158,9 +1374,25 @@ def export_master_database(
         with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp_zip:
             zip_path = tmp_zip.name
 
-        with pyzipper.AESZipFile(zip_path, 'w', compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
+        with pyzipper.AESZipFile(
+            zip_path, 'w', compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES
+        ) as zf:
             zf.setpassword(str(current_user.fnum).strip().encode('utf-8'))
+            zf.setencryption(pyzipper.WZ_AES, nbits=256)
+            zf.comment = json.dumps(export_user_meta, ensure_ascii=False).encode("utf-8")
             zf.write(xlsx_path, arcname=inner_xlsx_name)
+            zf.writestr("EXPORT_METADATA.json", json.dumps(export_user_meta, indent=2).encode("utf-8"))
+
+            # Bundle standalone formatted Charge Office Station Diary (.xlsx) via shared service helper
+            try:
+                co_xlsx_bytes, co_xlsx_filename, _ = build_charge_office_ledger_bytes(
+                    db=db,
+                    current_user=current_user,
+                    period="ALL",
+                )
+                zf.writestr(f"Charge_Office_Station_Diary/{co_xlsx_filename}", co_xlsx_bytes)
+            except Exception as co_exc:
+                print(f"⚠️ Master Export Charge Office standalone workbook warning: {co_exc}")
 
         # Remove raw .xlsx immediately; schedule .zip deletion after download completes
         cleanup_file(xlsx_path)
@@ -1193,11 +1425,11 @@ CRON_SECRET = os.getenv("CRON_SECRET_KEY", "kmp-cron-secure-key-2026")
 def external_trigger_compliance(db: Session = Depends(get_db), key: str = Query(None)):
     if key != CRON_SECRET:
         raise HTTPException(status_code=403, detail="Unauthorized Cron Trigger")
-    
+
     try:
         from routers.lockup_matrix import run_core_compliance_sweep
         result = run_core_compliance_sweep(db)
-        
+
         return {"status": "success", "message": "Compliance sweep executed successfully.", "details": result}
     except Exception as e:
         import traceback
@@ -1209,7 +1441,7 @@ def external_trigger_compliance(db: Session = Depends(get_db), key: str = Query(
 def external_trigger_briefing(key: str = Query(None)):
     if key != CRON_SECRET:
         raise HTTPException(status_code=403, detail="Unauthorized Cron Trigger")
-    
+
     try:
         # Directly call the core engine
         run_weekly_tactical_briefing_job(conf=conf, manual_dispatcher=None, brief_type="ALL")
