@@ -396,18 +396,18 @@ const Eru999 = ({ currentUser, isReadOnlyObserver = false }) => {
 
   const renderLedgerContent = () => (
     <>
-      {/* Category Filter Pills inside Ledger */}
-      <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-1.5">
+      {/* Compact Category Filter Pills inside Ledger */}
+      <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-1">
         <button
           type="button"
           onClick={() => setFilterCategory('ALL')}
-          className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase border transition cursor-pointer ${
+          className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase border transition cursor-pointer ${
             filterCategory === 'ALL'
               ? 'bg-slate-900 text-white border-slate-900 dark:bg-blue-600 dark:border-blue-500'
               : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:bg-slate-100'
           }`}
         >
-          All Categories ({metrics.total_incidents})
+          All ({metrics.total_incidents})
         </button>
         {allLedgerCategories.map((cat) => {
           const active = filterCategory === cat;
@@ -416,7 +416,7 @@ const Eru999 = ({ currentUser, isReadOnlyObserver = false }) => {
               key={cat}
               type="button"
               onClick={() => setFilterCategory(active ? 'ALL' : cat)}
-              className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase border transition cursor-pointer ${
+              className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase border transition cursor-pointer ${
                 active
                   ? 'bg-red-700 text-white border-red-700 shadow-sm'
                   : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-600 hover:bg-slate-100'
@@ -427,6 +427,7 @@ const Eru999 = ({ currentUser, isReadOnlyObserver = false }) => {
           );
         })}
       </div>
+
 
       <div className="overflow-x-auto custom-scrollbar">
         <table className="w-full text-left border-collapse text-xs">
@@ -513,67 +514,78 @@ const Eru999 = ({ currentUser, isReadOnlyObserver = false }) => {
   );
 
   return (
-    <div className="p-4 md:p-6 max-w-[1600px] mx-auto space-y-6">
-      {/* Header */}
-      <div className="bg-slate-900 text-white rounded-2xl p-5 border border-slate-700 flex flex-wrap items-center justify-between gap-4">
-        <div>
+    <div className="min-h-full bg-slate-100 dark:bg-slate-950 p-3 md:p-4 max-w-[1600px] mx-auto space-y-3.5 relative z-10">
+      {/* Compact Header */}
+      <div className="bg-slate-900 text-white rounded-xl px-4 py-2.5 border border-slate-700 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+        <div className="min-w-0">
           <div className="flex items-center gap-2">
-            <Siren className="text-red-500" size={22} />
-            <h1 className="text-lg md:text-xl font-black uppercase tracking-wide">
+            <Siren className="text-red-500 shrink-0" size={17} />
+            <h1 className="text-sm md:text-base font-black uppercase tracking-wide truncate">
               999 ERU — Emergency Response Unit
             </h1>
           </div>
-          <p className="text-xs text-slate-300 mt-1">
-            Police line emergency calls, patrol vehicle dispatches, response-category tracking, and auto-calculated response minutes.
+          <p className="text-[11px] text-slate-300 mt-0.5 truncate">
+            Emergency calls, patrol dispatches, response-category tracking &amp; auto-calculated response minutes.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={loadData}
-            className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold border border-slate-600 flex items-center gap-1.5 cursor-pointer"
+            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-bold border border-slate-600 flex items-center gap-1 cursor-pointer"
           >
-            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
+            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} /> Refresh
           </button>
           <button
             type="button"
             disabled={exporting}
             onClick={handleExportXlsx}
-            className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-black uppercase flex items-center gap-1.5 cursor-pointer"
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-[11px] font-black uppercase flex items-center gap-1 cursor-pointer"
           >
-            <Download size={14} /> {exporting ? 'Exporting...' : 'Export XLSX'}
+            <Download size={12} /> {exporting ? 'Exporting...' : 'Export XLSX'}
           </button>
         </div>
       </div>
 
-      {/* Metrics Row */}
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        <div className="bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-700">
-          <div className="text-[10px] font-black uppercase text-slate-500">Total ERU Dispatches</div>
-          <div className="text-2xl font-black text-slate-900 dark:text-white mt-1">{metrics.total_incidents}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-700">
-          <div className="text-[10px] font-black uppercase text-slate-500">Today&apos;s Calls</div>
-          <div className="text-2xl font-black text-red-600 mt-1">{metrics.today_incidents}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-700">
-          <div className="text-[10px] font-black uppercase text-slate-500">Criminal Activity</div>
-          <div className="text-2xl font-black text-blue-700 dark:text-blue-400 mt-1">{metrics.crime_scene_dispatches}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-700">
-          <div className="text-[10px] font-black uppercase text-slate-500">Accident Evacuations</div>
-          <div className="text-2xl font-black text-amber-600 mt-1">{metrics.accident_scene_dispatches}</div>
-        </div>
-        <div className="bg-white dark:bg-slate-900 rounded-xl p-4 border border-slate-200 dark:border-slate-700 col-span-2 md:col-span-1">
-          <div className="text-[10px] font-black uppercase text-slate-500 flex items-center gap-1">
-            <Clock size={12} /> Avg Response Time
+      {/* Compact Metrics Row */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+        <div className="bg-white dark:bg-slate-900 rounded-lg px-3 py-2 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+          <div>
+            <div className="text-[9px] font-black uppercase text-slate-500">Total ERU Dispatches</div>
+            <div className="text-base md:text-lg font-black text-slate-900 dark:text-white leading-tight">{metrics.total_incidents}</div>
           </div>
-          <div className="text-2xl font-black text-emerald-700 dark:text-emerald-400 mt-1">
-            {metrics.avg_response_minutes} <span className="text-xs font-bold">mins</span>
+        </div>
+        <div className="bg-white dark:bg-slate-900 rounded-lg px-3 py-2 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+          <div>
+            <div className="text-[9px] font-black uppercase text-slate-500">Today&apos;s Calls</div>
+            <div className="text-base md:text-lg font-black text-red-600 leading-tight">{metrics.today_incidents}</div>
+          </div>
+        </div>
+        <div className="bg-white dark:bg-slate-900 rounded-lg px-3 py-2 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+          <div>
+            <div className="text-[9px] font-black uppercase text-slate-500">Criminal Activity</div>
+            <div className="text-base md:text-lg font-black text-blue-700 dark:text-blue-400 leading-tight">{metrics.crime_scene_dispatches}</div>
+          </div>
+        </div>
+        <div className="bg-white dark:bg-slate-900 rounded-lg px-3 py-2 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+          <div>
+            <div className="text-[9px] font-black uppercase text-slate-500">Accident Evacuations</div>
+            <div className="text-base md:text-lg font-black text-amber-600 leading-tight">{metrics.accident_scene_dispatches}</div>
+          </div>
+        </div>
+        <div className="bg-white dark:bg-slate-900 rounded-lg px-3 py-2 border border-slate-200 dark:border-slate-700 col-span-2 sm:col-span-1 flex items-center justify-between">
+          <div>
+            <div className="text-[9px] font-black uppercase text-slate-500 flex items-center gap-1">
+              <Clock size={10} /> Avg Response
+            </div>
+            <div className="text-base md:text-lg font-black text-emerald-700 dark:text-emerald-400 leading-tight">
+              {metrics.avg_response_minutes} <span className="text-[10px] font-bold">mins</span>
+            </div>
           </div>
         </div>
       </div>
+
 
       {/* Filter & Search Bar */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-700 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
@@ -660,7 +672,7 @@ const Eru999 = ({ currentUser, isReadOnlyObserver = false }) => {
       </div>
 
       {/* Main Layout: Log/Update Form (Left) + Register Table (Right) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         <div className="lg:col-span-4 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden h-fit">
           <div
             className={`${
@@ -909,16 +921,16 @@ const Eru999 = ({ currentUser, isReadOnlyObserver = false }) => {
         </div>
 
         {/* Register Table with Expand / Collapse Button */}
-        <div className="lg:col-span-8 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col">
-          <div className="bg-slate-900 text-white px-5 py-3.5 text-xs font-black uppercase tracking-wider flex items-center justify-between">
+        <div className="lg:col-span-8 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col shadow-sm">
+          <div className="bg-slate-900 text-white px-4 py-2 text-[11px] font-black uppercase tracking-wider flex items-center justify-between">
             <span>999 ERU Dispatch Ledger ({incidents.length})</span>
             <button
               type="button"
               onClick={() => setIsLedgerExpanded(true)}
-              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 flex items-center gap-1.5 text-[10px] font-bold cursor-pointer"
+              className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600 flex items-center gap-1 text-[9.5px] font-bold cursor-pointer"
               title="Expand Ledger to Full Screen"
             >
-              <Maximize2 size={14} /> Expand
+              <Maximize2 size={12} /> Expand
             </button>
           </div>
           {renderLedgerContent()}

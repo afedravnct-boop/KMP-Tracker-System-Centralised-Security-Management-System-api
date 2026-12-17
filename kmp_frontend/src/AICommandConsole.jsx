@@ -468,7 +468,147 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     }
   };
 
-handleSendQuery
+  const handleSendQuery = async (e, overridePrompt = null) => {
+    e?.preventDefault?.();
+    const cleanPrompt = (overridePrompt !== null ? overridePrompt : inputQuery).trim();
+    if ((!cleanPrompt && !selectedFile) || isLoading) return;
+
+    const userMessage = {
+      id: `usr-${Date.now()}`,
+      sender: 'user',
+      text: cleanPrompt || '[Attached Screenshot/Photo]',
+      image: overridePrompt ? null : filePreview,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      metadata: null
+    };
+
+    const historyPayload = messages
+      .filter((m) => m.id !== 'init-1' && !m.isError && m.text)
+      .slice(-10)
+      .map((m) => ({
+        role: m.sender === 'user' ? 'user' : 'assistant',
+        content: m.text,
+      }));
+
+    const aiMsgId = `ai-${Date.now()}`;
+    setMessages((prev) => [
+      ...prev,
+      userMessage,
+      {
+        id: aiMsgId,
+        sender: 'ai',
+        text: '',
+        suggested_followups: [],
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        metadata: null,
+      },
+    ]);
+
+    if (overridePrompt === null) setInputQuery('');
+    const currentFile = overridePrompt ? null : selectedFile;
+    if (overridePrompt === null) clearAttachment();
+    setIsLoading(true);
+    setStreamStatus('Connecting to Tactical AI...');
+
+    try {
+      const formData = new FormData();
+      formData.append('prompt', cleanPrompt || 'Analyze this attached image/screenshot.');
+      formData.append('target_region', currentUser?.region || 'ALL REGIONS');
+      formData.append('target_station', currentUser?.station || 'ALL STATIONS');
+      if (historyPayload.length > 0) {
+        formData.append('history', JSON.stringify(historyPayload));
+      }
+      if (currentFile) {
+        formData.append('file', currentFile);
+      }
+
+      const response = await authFetch('/api/v1/ai/query/stream', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok || !response.body) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.detail || `Server responded with ${response.status}`);
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+
+        for (const rawEvent of events) {
+          const dataLine = rawEvent
+            .split('\n')
+            .find((l) => l.startsWith('data: '));
+          if (!dataLine) continue;
+
+          let evt;
+          try {
+            evt = JSON.parse(dataLine.slice(6));
+          } catch {
+            continue;
+          }
+
+          if (evt.type === 'status') {
+            setStreamStatus(evt.text || 'Processing...');
+          } else if (evt.type === 'token') {
+            setStreamStatus('');
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId ? { ...m, text: (m.text || '') + evt.text } : m
+              )
+            );
+          } else if (evt.type === 'done') {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId
+                  ? {
+                      ...m,
+                      text: evt.response ?? m.text,
+                      suggested_followups: evt.suggested_followups || [],
+                      metadata: {
+                        database_query_status:
+                          (evt.tools_used || []).length > 0
+                            ? `Active (${evt.tools_used.join(', ')})`
+                            : 'Conversational (0 DB Queries)',
+                        structured_records_count: evt.records_scanned || 0,
+                        ai_model_used: evt.ai_model_used || null,
+                      },
+                    }
+                  : m
+              )
+            );
+          } else if (evt.type === 'error') {
+            throw new Error(evt.text || 'Streaming error');
+          }
+        }
+      }
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === aiMsgId
+            ? {
+                ...m,
+                isError: true,
+                text: `⚠️ **Tactical Processing Error**: ${err.message}`,
+              }
+            : m
+        )
+      );
+    } finally {
+      setIsLoading(false);
+      setStreamStatus('');
+    }
+  };
+
 
   const quickPrompts = [
     "Summarize today's 999 ERU dispatches and average response time",
@@ -642,22 +782,6 @@ handleSendQuery
               title="Toggle System-Wide AI DB Query (Super Admin remains exempt)"
             >
               <Power className="w-3.5 h-3.5" />
-              <span>{dbQueryStatus.global_db_query_enabled ? 'Kill System AI DB' : 'Enable System AI DB'}</span>
-            </button>
-          )}
-
-          {/* 2. Principal Super Admin ONLY: Second Button for Universal Kill */}
-          {dbQueryStatus.can_toggle_universal && (
-            <button
-              onClick={() => handleKillSwitchToggle('UNIVERSAL')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-extrabold flex items-center gap-1.5 transition-colors cursor-pointer border ${
-                dbQueryStatus.universal_kill_active
-                  ? 'bg-amber-950 border-amber-500 text-amber-200 hover:bg-amber-900 animate-pulse'
-                  : 'bg-rose-950 border-rose-500 text-rose-200 hover:bg-rose-900'
-              }`}
-              title="Super Admin Master Override: Blocks AI DB Query for ALL other accounts including High Command"
-            >
-              <Shield className="w-3.5 h-3.5" />
               <span>{dbQueryStatus.universal_kill_active ? 'Lift Universal Kill' : 'Universal Kill'}</span>
             </button>
           )}
@@ -696,7 +820,7 @@ handleSendQuery
         </div>
       </div>
 
-           {/* Message Stream */}
+      {/* Message Stream */}
       <div className="flex-1 overflow-y-auto p-6 sm:px-12 space-y-6 bg-[#020617] custom-scrollbar">
         {messages.map((msg) => (
           <div key={msg.id} className={`flex items-start gap-3.5 ${msg.sender === 'user' ? 'flex-row-reverse' : 'flex-row'}`}>
@@ -743,7 +867,6 @@ handleSendQuery
                 </div>
               )}
 
-
               {msg.metadata && (
                 <div className="flex flex-wrap gap-2 mt-2">
                   <span className="inline-flex items-center gap-1 text-[10px] font-mono bg-[#0f172a] text-sky-200 border border-slate-600 px-2 py-0.5 rounded-md font-bold">
@@ -766,17 +889,6 @@ handleSendQuery
           </div>
         ))}
 
-        {isLoading && (
-          <div className="flex items-start gap-3.5">
-            <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 bg-[#0f172a] border-2 border-sky-500 text-sky-400">
-              <Loader2 className="w-4 h-4 animate-spin" />
-            </div>
-            <div className="bg-[#0f172a] border-2 border-slate-700 rounded-2xl rounded-tl-none p-4 text-xs text-slate-200 font-bold flex items-center gap-2 shadow-lg">
-              <span className="inline-block w-2.5 h-2.5 rounded-full bg-sky-400 animate-ping" />
-              Processing Gemini intelligence metrics...
-            </div>
-          </div>
-        )}
         <div ref={chatEndRef} />
       </div>
 

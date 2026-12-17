@@ -1076,8 +1076,11 @@ async def stream_tactical_query(
 
         yield f"data: {json.dumps({'type': 'done', 'response': clean_reply, 'suggested_followups': followups, 'tools_used': tracker['tools_used'], 'records_scanned': tracker['records_scanned'], 'ai_model_used': used_model})}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
-
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+    )
 
 # ====================================================================
 # 7. CRASH TELEMETRY & BACKGROUND PROCESSING
