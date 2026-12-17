@@ -3,41 +3,33 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Sparkles, Send, Bot, User, Loader2, Minimize2, Maximize2, ChevronDown, Wrench, X, Database } from 'lucide-react';
 import { authFetch } from './api';
 
-const FormattedMessage = ({ content }) => {
-  const lines = content.split('\n');
-  return (
-    <div className="space-y-1.5 leading-relaxed break-words font-sans">
-      {lines.map((line, idx) => {
-        if (line.startsWith('### ') || (line.startsWith('**') && line.endsWith('**'))) {
-          const text = line.replace(/^###\s*/, '').replace(/\*\*/g, '');
-          return (
-            <div
-              key={idx}
-              className="font-bold text-slate-900 dark:text-slate-100 mt-2 text-[11.5px] tracking-wide border-b border-slate-200 dark:border-slate-800 pb-0.5"
-            >
-              {text}
-            </div>
-          );
-        }
-        if (line.trim().startsWith('•') || line.trim().startsWith('-') || line.trim().startsWith('*')) {
-          const text = line.replace(/^[\s•\-\*]+/, '');
-          return (
-            <div key={idx} className="flex items-start space-x-1.5 pl-1.5">
-              <span className="text-amber-600 dark:text-amber-400 font-black shrink-0">•</span>
-              <span>{renderInlineStyles(text)}</span>
-            </div>
-          );
-        }
-        if (!line.trim()) return <div key={idx} className="h-1" />;
-        return <div key={idx}>{renderInlineStyles(line)}</div>;
-      })}
-    </div>
-  );
+const OPEN_ROUTE_LABELS = {
+  eru_999: 'Open 999 ERU',
+  charge_office_handover: 'Open Charge Office Handover',
+  'lockup-matrix': 'Open Daily Lock-up Matrix',
+  reports: 'Open Crime Registry',
+  'nominal-roll': 'Open Nominal Roll',
+  Admin_Communication: 'Open Command Comms',
+  exhibits: 'Open Impounded Exhibits',
 };
 
-const renderInlineStyles = (text) => {
-  const parts = text.split(/(\*\*.*?\*\*|`.*?`)/g);
+const renderInlineStyles = (text, onNavigate) => {
+  const parts = String(text || '').split(/(\*\*.*?\*\*|`.*?`|\[OPEN:[A-Za-z0-9_-]+\])/g);
   return parts.map((part, index) => {
+    if (part.startsWith('[OPEN:') && part.endsWith(']')) {
+      const targetPage = part.slice(6, -1).trim();
+      const label = OPEN_ROUTE_LABELS[targetPage] || `Open ${targetPage}`;
+      return (
+        <button
+          key={index}
+          type="button"
+          onClick={() => onNavigate?.(targetPage)}
+          className="inline-flex items-center gap-1 mx-1 px-2 py-0.5 rounded-full bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold transition-colors cursor-pointer align-middle"
+        >
+          {label} →
+        </button>
+      );
+    }
     if (part.startsWith('**') && part.endsWith('**')) {
       return (
         <strong key={index} className="font-bold text-slate-900 dark:text-slate-100">
@@ -59,7 +51,39 @@ const renderInlineStyles = (text) => {
   });
 };
 
-const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false }) => {
+const FormattedMessage = ({ content, onNavigate }) => {
+  const lines = String(content || '').split('\n');
+  return (
+    <div className="space-y-1.5 leading-relaxed break-words font-sans">
+      {lines.map((line, idx) => {
+        if (line.startsWith('### ') || (line.startsWith('**') && line.endsWith('**'))) {
+          const text = line.replace(/^###\s*/, '').replace(/\*\*/g, '');
+          return (
+            <div
+              key={idx}
+              className="font-bold text-slate-900 dark:text-slate-100 mt-2 text-[11.5px] tracking-wide border-b border-slate-200 dark:border-slate-800 pb-0.5"
+            >
+              {text}
+            </div>
+          );
+        }
+        if (line.trim().startsWith('•') || line.trim().startsWith('-') || line.trim().startsWith('*')) {
+          const text = line.replace(/^[\s•\-\*]+/, '');
+          return (
+            <div key={idx} className="flex items-start space-x-1.5 pl-1.5">
+              <span className="text-amber-600 dark:text-amber-400 font-black shrink-0">•</span>
+              <span>{renderInlineStyles(text, onNavigate)}</span>
+            </div>
+          );
+        }
+        if (!line.trim()) return <div key={idx} className="h-1" />;
+        return <div key={idx}>{renderInlineStyles(line, onNavigate)}</div>;
+      })}
+    </div>
+  );
+};
+
+const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, onNavigate }) => {
   const [isOpen, setIsOpen] = useState(embedded || false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
@@ -90,15 +114,18 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
 
   const [messages, setMessages] = useState([
     {
+      id: 'init-1',
       sender: 'ai',
       text: limitedMode
-        ? 'Greetings, Officer. I am your KMP Access Assistant. Tap a quick query below or type your question regarding individual credentials, Charge Office desk logins (OTP), and portal access.'
+        ? 'Greetings, Officer. I am your KMP Access Assistant. Tap a quick query below or type your question regarding individual credentials, Charge Office desk logins (OTP), 999 ERU clearance, and portal access.'
         : `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant**\n\nWelcome, ${currentUser?.rank || 'Officer'} ${currentUser?.name || ''}. How may I assist your command jurisdiction today?`,
+      suggested_followups: [],
       metadata: null
     }
   ]);
   const [inputPrompt, setInputPrompt] = useState('');
   const [loading, setLoading] = useState(false);
+  const [streamStatus, setStreamStatus] = useState('');
 
   const chatScrollRef = useRef(null);
 
@@ -161,18 +188,18 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
   const quickPrompts = limitedMode
     ? [
         'How do Charge Office desk logins work?',
+        'Who can access 999 ERU?',
         'How do I request access?',
         'What format is my Force Number?',
         'Password requirements',
         'Account approval status'
       ]
     : [
+        "Today's 999 ERU dispatches & avg response",
         'Active Charge Office desks & Duty Officers',
         'Recent Charge Office handovers',
-        'Recent case statements & client notifications',
         'Full rank census breakdown',
         'Officers overdue for rotation (5+ yrs)',
-        'Data completeness audit (NIN/IPPS/TIN)',
         'Regional manpower count'
       ];
 
@@ -180,6 +207,14 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
   const getLocalLoginAnswer = (query) => {
     const lower = query.toLowerCase();
 
+    if (lower.includes('999') || lower.includes('eru') || lower.includes('emergency response')) {
+      return (
+        "### 999 ERU (Emergency Response Unit)\n" +
+        "• **Express Default Access:** ERU Regional Personnel, Commander ERU 999, KMP Commander, Deputy KMP Commander, KMP Admin, KMP Operations, RPCs, Deputy RPCs, Super Admins, and Assistant Super Admins.\n" +
+        "• **Other Officers:** Subject to clearance (`acc_eru_999`) granted under **Admin Approvals → Clearance Matrix**.\n" +
+        "• **Capabilities:** Logs emergency calls, patrol vehicle dispatches, auto-calculated response minutes, 8 standard categories plus custom manual categories, New/Update reclassification, and XLSX export."
+      );
+    }
     if (
       lower.includes('charge office') ||
       lower.includes('desk') ||
@@ -192,9 +227,9 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
       return (
         "### Charge Office Accounts & Desk Login (OTP)\n" +
         "• **Shared Station Terminals:** Charge Office accounts use the `CO-<STATION>` login ID and support up to **5 concurrent desks (`DESK 1`–`DESK 5`)** on a **12-hour shift lock**.\n" +
-        "• **Two-Gateway Verification (Inbuilt OTP):** After signing in, you must toggle an available desk (`DESK 1`–`DESK 5`) and enter the **inbuilt SMS OTP** sent to your personal phone number. Once verified, that desk is locked to your personal digital signature (`F/No, Rank, Name`) until shift expiry or handover.\n" +
-        "• **Mandatory Shift Roster:** Every shift displays the imprinted **OC Station / OC Post** and requires the **Duty Officer**, **SD Constable**, and any additional on-duty personnel with their **Force Numbers, Ranks, Names, and phone contacts**.\n" +
-        "• **Dedicated Dashboard & Permitted Pages:** Charge Office accounts bypass the standard Home Dashboard and open directly on **Charge Office Handover**. Access is strictly scoped to **Charge Office Handover**, **Command Communications**, **Crime/Incident Registry**, **Daily Lock-up Matrix**, **OPS Statistics**, and **Impounded Exhibits**."
+        "• **Two-Gateway Verification (Inbuilt OTP):** After signing in, toggle an available desk (`DESK 1`–`DESK 5`) and enter the **OTP** sent to your personal phone/email. If a session times out from inactivity, use **Regain Access OTP** to resume your running 12-hour shift.\n" +
+        "• **Mandatory Shift Roster:** Every shift displays the imprinted **OC Station / OC Post** and requires the **Duty Officer**, **SD Constable**, and any additional on-duty personnel with their **Force Numbers, Ranks, Names, and contacts**.\n" +
+        "• **Sequential SD Locks:** Enforces `CLOSE SD` → `OPEN SD` at 23:59/00:00 and `DUTY HANDOVER` → `DUTY TAKEOVER`."
       );
     }
     if (lower.includes('statement') || lower.includes('sms') || lower.includes('email') || lower.includes('client')) {
@@ -235,53 +270,133 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
 
     const currentPrompt = queryText.trim();
     setInputPrompt('');
-    setMessages((prev) => [...prev, { sender: 'user', text: currentPrompt, metadata: null }]);
     setLoading(true);
 
-    try {
-      if (limitedMode) {
-        await new Promise((resolve) => setTimeout(resolve, 300));
-        const localAnswer = getLocalLoginAnswer(currentPrompt);
-        setMessages((prev) => [...prev, { sender: 'ai', text: localAnswer, metadata: { ai_model_used: 'Local Rule Engine' } }]);
-        setLoading(false);
-        return;
-      }
+    if (limitedMode) {
+      setMessages((prev) => [
+        ...prev,
+        { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, metadata: null }
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const localAnswer = getLocalLoginAnswer(currentPrompt);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `ai-${Date.now()}`,
+          sender: 'ai',
+          text: localAnswer,
+          suggested_followups: [],
+          metadata: { ai_model_used: 'Local Rule Engine' }
+        }
+      ]);
+      setLoading(false);
+      return;
+    }
 
+    // Build last 10 turns of conversation memory
+    const historyPayload = messages
+      .filter((m) => m.id !== 'init-1' && m.text)
+      .slice(-10)
+      .map((m) => ({
+        role: m.sender === 'user' ? 'user' : 'assistant',
+        content: m.text
+      }));
+
+    const aiMsgId = `ai-${Date.now()}`;
+    setMessages((prev) => [
+      ...prev,
+      { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, metadata: null },
+      { id: aiMsgId, sender: 'ai', text: '', suggested_followups: [], metadata: null }
+    ]);
+    setStreamStatus('Analyzing request...');
+
+    try {
       const formData = new FormData();
       formData.append('prompt', currentPrompt);
       formData.append('target_region', currentUser?.region || 'ALL REGIONS');
       formData.append('target_station', currentUser?.station || 'ALL STATIONS');
+      if (historyPayload.length > 0) {
+        formData.append('history', JSON.stringify(historyPayload));
+      }
 
-      const res = await authFetch('/api/v1/ai/query', {
+      const res = await authFetch('/api/v1/ai/query/stream', {
         method: 'POST',
         body: formData
       });
 
-      const contentType = res.headers.get('content-type');
-      if (!res.ok || !contentType || !contentType.includes('application/json')) {
-        throw new Error(`Server returned status ${res.status}`);
+      if (!res.ok || !res.body) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Server returned status ${res.status}`);
       }
 
-      const data = await res.json();
-      setMessages((prev) => [
-        ...prev,
-        {
-          sender: 'ai',
-          text: data.response || 'Query executed with zero records returned.',
-          metadata: data.metadata || null
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
+
+        for (const rawEvent of events) {
+          const dataLine = rawEvent.split('\n').find((l) => l.startsWith('data: '));
+          if (!dataLine) continue;
+
+          let evt;
+          try {
+            evt = JSON.parse(dataLine.slice(6));
+          } catch {
+            continue;
+          }
+
+          if (evt.type === 'status') {
+            setStreamStatus(evt.text || 'Processing...');
+          } else if (evt.type === 'token') {
+            setStreamStatus('');
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId ? { ...m, text: (m.text || '') + evt.text } : m
+              )
+            );
+          } else if (evt.type === 'done') {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === aiMsgId
+                  ? {
+                      ...m,
+                      text: evt.response ?? m.text,
+                      suggested_followups: evt.suggested_followups || [],
+                      metadata: {
+                        tools_used: evt.tools_used || [],
+                        records_scanned: evt.records_scanned || 0,
+                        ai_model_used: evt.ai_model_used || null
+                      }
+                    }
+                  : m
+              )
+            );
+          } else if (evt.type === 'error') {
+            throw new Error(evt.text || 'Streaming error');
+          }
         }
-      ]);
+      }
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          sender: 'ai',
-          text: `⚠️ **System Intelligence Notice:** Connection to server delayed (${err.message}). Please try your prompt again in a moment.`,
-          metadata: null
-        }
-      ]);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === aiMsgId
+            ? {
+                ...m,
+                text: `⚠️ **System Intelligence Notice:** Connection to server delayed (${err.message}). Please try your prompt again in a moment.`
+              }
+            : m
+        )
+      );
     } finally {
       setLoading(false);
+      setStreamStatus('');
     }
   };
 
@@ -323,6 +438,52 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
     executeQuery(inputPrompt);
   };
 
+  const renderMessageBubble = (m, idx, isCompact = false) => (
+    <div key={m.id || idx} className={`flex flex-col ${m.sender === 'user' ? 'items-end' : 'items-start'}`}>
+      <div className={`flex items-start space-x-2 ${isCompact ? 'max-w-[92%]' : 'max-w-[90%]'} ${m.sender === 'user' ? 'flex-row-reverse space-x-reverse' : ''}`}>
+        <div
+          className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
+            m.sender === 'user' ? 'bg-[#3a3225] text-white' : 'bg-slate-900 text-amber-400'
+          }`}
+        >
+          {m.sender === 'user' ? <User size={isCompact ? 10 : 11} /> : <Bot size={isCompact ? 10 : 11} />}
+        </div>
+        <div
+          className={`${isCompact ? 'p-2.5 rounded-xl' : 'p-3 rounded-2xl relative group space-y-2'} ${
+            m.sender === 'user'
+              ? 'bg-[#596E47] text-white rounded-tr-none'
+              : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-tl-none'
+          }`}
+        >
+          {m.text ? (
+            <FormattedMessage content={m.text} onNavigate={onNavigate} />
+          ) : (
+            <span className="text-slate-400 italic flex items-center gap-1.5 text-[10px]">
+              <Loader2 size={11} className="animate-spin text-amber-500" />
+              {streamStatus || 'Thinking...'}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {m.sender === 'ai' && Array.isArray(m.suggested_followups) && m.suggested_followups.length > 0 && (
+        <div className="flex flex-wrap gap-1 mt-1.5 pl-7">
+          {m.suggested_followups.map((chip, cIdx) => (
+            <button
+              key={cIdx}
+              type="button"
+              disabled={loading}
+              onClick={() => executeQuery(chip)}
+              className="text-[9.5px] font-bold bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-900 text-sky-700 dark:text-sky-300 px-2.5 py-0.5 rounded-full border border-sky-300 dark:border-sky-700 transition cursor-pointer disabled:opacity-40"
+            >
+              {chip}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+
   if (embedded) {
     return (
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-300 dark:border-slate-700 overflow-hidden flex flex-col h-full shadow-inner font-sans">
@@ -349,34 +510,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
         </div>
 
         <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-slate-50 dark:bg-slate-950 text-[11px] max-h-48">
-          {messages.map((m, idx) => (
-            <div key={idx} className={`flex flex-col ${m.sender === 'user' ? 'items-end' : 'items-start'}`}>
-              <div className={`flex items-start space-x-2 max-w-[92%] ${m.sender === 'user' ? 'flex-row-reverse space-x-reverse' : ''}`}>
-                <div
-                  className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
-                    m.sender === 'user' ? 'bg-[#3a3225] text-white' : 'bg-slate-900 text-amber-400'
-                  }`}
-                >
-                  {m.sender === 'user' ? <User size={10} /> : <Bot size={10} />}
-                </div>
-                <div
-                  className={`p-2.5 rounded-xl ${
-                    m.sender === 'user'
-                      ? 'bg-[#596E47] text-white rounded-tr-none'
-                      : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-tl-none'
-                  }`}
-                >
-                  <FormattedMessage content={m.text} />
-                </div>
-              </div>
-            </div>
-          ))}
-          {loading && (
-            <div className="flex items-center space-x-1.5 text-slate-500 italic text-[10px] bg-slate-100 dark:bg-slate-800 p-2 rounded-lg w-fit">
-              <Loader2 size={12} className="animate-spin text-amber-600" />
-              <span>Querying intelligence engine...</span>
-            </div>
-          )}
+          {messages.map((m, idx) => renderMessageBubble(m, idx, true))}
         </div>
 
         <form onSubmit={handleSendMessage} className="p-2 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center space-x-1 shrink-0">
@@ -485,34 +619,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
           </div>
 
           <div ref={chatScrollRef} className="flex-1 overflow-y-auto p-3.5 space-y-3 bg-slate-50 dark:bg-slate-950 text-[11px]">
-            {messages.map((m, idx) => (
-              <div key={idx} className={`flex flex-col ${m.sender === 'user' ? 'items-end' : 'items-start'}`}>
-                <div className={`flex items-start space-x-2 max-w-[90%] ${m.sender === 'user' ? 'flex-row-reverse space-x-reverse' : ''}`}>
-                  <div
-                    className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
-                      m.sender === 'user' ? 'bg-[#3a3225] text-white' : 'bg-slate-900 text-amber-400'
-                    }`}
-                  >
-                    {m.sender === 'user' ? <User size={11} /> : <Bot size={11} />}
-                  </div>
-                  <div
-                    className={`p-3 rounded-2xl relative group space-y-2 ${
-                      m.sender === 'user'
-                        ? 'bg-[#596E47] text-white rounded-tr-none'
-                        : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-tl-none'
-                    }`}
-                  >
-                    <FormattedMessage content={m.text} />
-                  </div>
-                </div>
-              </div>
-            ))}
-            {loading && (
-              <div className="flex items-center space-x-1.5 text-slate-500 italic text-[10px] bg-slate-100 dark:bg-slate-800 p-2 rounded-lg w-fit">
-                <Loader2 size={12} className="animate-spin text-amber-600" />
-                <span>Querying intelligence engine...</span>
-              </div>
-            )}
+            {messages.map((m, idx) => renderMessageBubble(m, idx, false))}
           </div>
 
           <form onSubmit={handleSendMessage} className="p-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center space-x-1.5 shrink-0">
@@ -587,7 +694,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false })
               </button>
               {verificationResult && (
                 <div className="mt-2 p-3 bg-slate-100 dark:bg-slate-800 rounded-lg max-h-48 overflow-y-auto text-[11px]">
-                  <FormattedMessage content={verificationResult} />
+                  <FormattedMessage content={verificationResult} onNavigate={onNavigate} />
                 </div>
               )}
             </form>

@@ -4,16 +4,18 @@ import json
 import re
 import time
 import traceback
+from datetime import datetime
+from typing import Optional, List, Dict, Any
+
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Request, BackgroundTasks
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from sqlalchemy import text, inspect, func, or_
+from sqlalchemy import text, func, or_
 from google import genai
 from google.genai import types
-from typing import Optional
-from datetime import datetime
 
-from app.database import get_db, get_logs_db, engine
+from app.database import get_db, get_logs_db
 from app import models
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
@@ -29,7 +31,7 @@ from routers.nominal_roll import (
     normalize_education_level,
     normalize_section_unit,
     normalize_station_name,
-    is_invalid_roster_entry
+    is_invalid_roster_entry,
 )
 
 try:
@@ -39,13 +41,24 @@ except ImportError:
 
 router = APIRouter(prefix="/api/v1/ai", tags=["Tactical AI Console"])
 
+CANDIDATE_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+]
+
+
 class QueryPayload(BaseModel):
     prompt: str
     target_region: str = "ALL REGIONS"
     target_station: str = "ALL STATIONS"
 
+
 class PublicQueryPayload(BaseModel):
     prompt: str
+    history: Optional[List[Dict[str, str]]] = None
+
 
 class DiagnosisVerificationPayload(BaseModel):
     glitch_category: str
@@ -55,38 +68,550 @@ class DiagnosisVerificationPayload(BaseModel):
     console_logs: list[str] = []
     network_errors: list[str] = []
 
+
+# ====================================================================
+# 1. CLEARANCE & GOVERNANCE HELPERS
+# ====================================================================
+def _parse_user_perms(user) -> dict:
+    perms = getattr(user, "permissions", None) or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
+    return perms if isinstance(perms, dict) else {}
+
+
 def is_db_query_globally_enabled(user, db: Session) -> bool:
     role = (user.role or "").upper()
     if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
         return True
 
-    ConfigModel = getattr(models, 'SystemConfig', None)
+    ConfigModel = getattr(models, "SystemConfig", None)
     if not ConfigModel:
-        return True 
+        return True
     config = db.query(ConfigModel).filter(ConfigModel.config_key == "ai_database_query_enabled").first()
-    
     if config and str(config.config_value).lower() == "false":
         return False
-        
     return True
+
 
 def check_ai_db_query_clearance(user) -> bool:
     role = (user.role or "").upper()
     if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
         return True
 
-    perms = user.permissions or {}
-    if isinstance(perms, str):
-        try:
-            perms = json.loads(perms)
-        except Exception:
-            perms = {}
-
+    perms = _parse_user_perms(user)
     is_super_tier = role == "ADMIN"
-    has_delegated_power = perms.get("can_approve") is True or perms.get("system_admin") is True or perms.get("ai_hr_access") is True
-    
+    has_delegated_power = (
+        perms.get("can_approve") is True
+        or perms.get("system_admin") is True
+        or perms.get("ai_hr_access") is True
+    )
     return is_super_tier or has_delegated_power
 
+
+def check_ai_eru_999_clearance(user) -> bool:
+    if not user:
+        return False
+    role = (getattr(user, "role", "") or "").strip().upper()
+    pos = (getattr(user, "position", "") or "").strip().upper()
+    stn = (getattr(user, "station", "") or "").strip().upper()
+    fnum = (getattr(user, "fnum", "") or "").strip().upper()
+
+    perms = _parse_user_perms(user)
+    if perms.get("acc_eru_999") is True:
+        return True
+
+    if role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER"}:
+        return True
+    if any(
+        kw in pos
+        for kw in (
+            "RPC", "REGIONAL COMMANDER", "DEPUTY COMMANDER",
+            "KMP COMMANDER", "DEPUTY KMP COMMANDER", "COMD KMP",
+            "KMP ADMIN", "ADMIN KMP", "KMP OPERATIONS", "OPERATIONS KMP", "KMP OPS",
+            "DIRECTOR OPS", "DIRECTOR OPERATIONS",
+        )
+    ):
+        return True
+    if any("999" in f or "ERU" in f for f in (role, pos, stn, fnum)):
+        return True
+    return False
+
+
+def check_diagnostic_clearance(user) -> bool:
+    role = (user.role or "").strip().upper()
+    pos = (user.position or "").strip().upper()
+    return (
+        role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
+        or "KMP COMMANDER" in pos
+        or "DEPUTY KMP COMMANDER" in pos
+    )
+
+
+def _parse_history(raw_history: Optional[str]) -> List[Dict[str, str]]:
+    if not raw_history:
+        return []
+    try:
+        parsed = json.loads(raw_history) if isinstance(raw_history, str) else raw_history
+        if not isinstance(parsed, list):
+            return []
+        cleaned = []
+        for item in parsed[-10:]:  # Keep last 10 turns for crisp context
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role", "user")).strip().lower()
+            content = str(item.get("content", item.get("text", ""))).strip()
+            if content:
+                cleaned.append({
+                    "role": "model" if role in ("assistant", "model", "ai") else "user",
+                    "content": content[:2000],
+                })
+        return cleaned
+    except Exception:
+        return []
+
+
+def _build_conversation_contents(
+    history: List[Dict[str, str]],
+    prompt: str,
+    file_bytes: Optional[bytes] = None,
+    file_mime: Optional[str] = None,
+) -> List[types.Content]:
+    contents: List[types.Content] = []
+    for turn in history:
+        contents.append(
+            types.Content(
+                role=turn["role"],
+                parts=[types.Part.from_text(text=turn["content"])],
+            )
+        )
+
+    user_parts = [types.Part.from_text(text=prompt)]
+    if file_bytes and file_mime:
+        user_parts.append(types.Part.from_bytes(data=file_bytes, mime_type=file_mime))
+
+    contents.append(types.Content(role="user", parts=user_parts))
+    return contents
+
+
+def _extract_suggested_followups(reply_text: str) -> tuple[str, List[str]]:
+    """Extracts optional FOLLOWUPS: chip1 | chip2 | chip3 line from the end of an AI reply."""
+    if not reply_text:
+        return "", []
+    match = re.search(r"(?:^|\n)FOLLOWUPS:\s*(.+)$", reply_text.strip(), flags=re.IGNORECASE)
+    if not match:
+        return reply_text.strip(), []
+    chips = [c.strip(" -•") for c in match.group(1).split("|") if c.strip()]
+    clean_text = reply_text[: match.start()].strip()
+    return clean_text, chips[:3]
+
+
+# ====================================================================
+# 2. ON-DEMAND DATABASE TOOLS (FUNCTION CALLING)
+# ====================================================================
+def _build_user_scoped_tools(
+    db: Session,
+    current_user: models.Users,
+    is_top_admin: bool,
+    has_ai_hr_access: bool,
+    can_view_confidential_hr: bool,
+    tracker: Dict[str, Any],
+):
+    user_station_val = str(current_user.station).strip().upper() if current_user.station else "HQ"
+    user_reg_val = str(getattr(current_user, "region", "") or "").strip().upper()
+
+    def query_eru_999_dispatches(
+        region: str = "",
+        unit: str = "",
+        category: str = "",
+        search: str = "",
+        limit: int = 25,
+    ) -> str:
+        """Query live 999 ERU emergency dispatches, response times, and category breakdowns."""
+        tracker["tools_used"].append("999 ERU Ledger")
+        if not check_ai_eru_999_clearance(current_user):
+            return "ACCESS_DENIED: User does not have 999 ERU clearance."
+        try:
+            EruModel = getattr(models, "Eru999Incident", None)
+            if not EruModel:
+                return "999 ERU table is not configured."
+
+            q = db.query(EruModel)
+            if not is_top_admin and user_reg_val and user_reg_val not in ("KMP HEADQUARTERS", "POLICE HEADQUARTERS"):
+                if hasattr(EruModel, "region"):
+                    q = q.filter(func.upper(EruModel.region) == user_reg_val)
+            elif region and region.strip().upper() not in ("ALL", "ALL REGIONS"):
+                q = q.filter(func.upper(EruModel.region) == region.strip().upper())
+
+            if unit and unit.strip().upper() not in ("ALL", "ALL UNITS"):
+                q = q.filter(func.upper(EruModel.unit).ilike(f"%{unit.strip().upper()}%"))
+            if category and category.strip().upper() not in ("ALL", "ALL CATEGORIES"):
+                q = q.filter(func.upper(EruModel.category).ilike(f"%{category.strip().upper()}%"))
+
+            recs = q.order_by(EruModel.id.desc()).limit(min(max(limit, 1), 50)).all()
+            if search and search.strip():
+                s = search.strip().upper()
+                recs = [
+                    r for r in recs
+                    if s in f"{r.eru_ref} {r.category} {r.incident} {r.place_location} {r.responsible_officer} {r.unit}".upper()
+                ]
+
+            if not recs:
+                return "No matching 999 ERU dispatches found."
+
+            tracker["records_scanned"] += len(recs)
+            cat_counts: Dict[str, int] = {}
+            resp_mins: List[int] = []
+            lines = []
+            for r in recs:
+                cat = str(getattr(r, "category", "CRIMINAL ACTIVITY") or "CRIMINAL ACTIVITY").strip().upper()
+                cat_counts[cat] = cat_counts.get(cat, 0) + 1
+                if getattr(r, "response_minutes", None) is not None:
+                    resp_mins.append(int(r.response_minutes))
+                lines.append(
+                    f"- [{r.region}/{r.unit}] {r.eru_ref} | {r.date} | {r.time_of_reporting}->{r.response_time} "
+                    f"({r.response_minutes} mins) | {cat} | {r.incident} @ {r.place_location} | "
+                    f"Officer: {r.responsible_officer} | Vehicle: {r.patrol_vehicle or 'N/A'} | "
+                    f"Entered By: {getattr(r, 'entered_by', None) or r.recorded_by or 'N/A'}"
+                )
+
+            avg_resp = round(sum(resp_mins) / len(resp_mins), 1) if resp_mins else 0
+            return (
+                f"999 ERU Summary ({len(recs)} records | Avg Response: {avg_resp} mins | Categories: {json.dumps(cat_counts)}):\n"
+                + "\n".join(lines[:25])
+            )
+        except Exception as e:
+            db.rollback()
+            tracker["errors"].append(f"999 ERU: {str(e)}")
+            return f"Error querying 999 ERU: {str(e)}"
+
+    def query_charge_office_status(station: str = "", include_desks: bool = True, limit: int = 20) -> str:
+        """Query Charge Office Station Diary handovers and active locked 12-hour desk sessions."""
+        tracker["tools_used"].append("Charge Office Diary & Desks")
+        out_parts = []
+        try:
+            COHandoverModel = getattr(
+                models, "ChargeOfficeShiftHandover", getattr(models, "ChargeOfficeHandovers", None)
+            )
+            if COHandoverModel:
+                q = db.query(COHandoverModel)
+                if not is_top_admin and hasattr(COHandoverModel, "station"):
+                    q = q.filter(func.upper(COHandoverModel.station) == user_station_val)
+                elif station and station.strip().upper() not in ("ALL", "ALL STATIONS"):
+                    q = q.filter(func.upper(COHandoverModel.station).ilike(f"%{station.strip().upper()}%"))
+                co_recs = q.order_by(COHandoverModel.id.desc()).limit(min(max(limit, 1), 30)).all()
+                tracker["records_scanned"] += len(co_recs)
+                if co_recs:
+                    out_parts.append(
+                        "Charge Office Handovers:\n"
+                        + "\n".join(
+                            f"- [{r.region}/{r.station}] SD {r.sd_ref} | {r.date_recorded} {r.time_recorded} | "
+                            f"{r.shift_label} | By: {r.created_by_account} | {str(r.handover_narrative or '')[:140]}"
+                            for r in co_recs
+                        )
+                    )
+
+            if include_desks:
+                CODeskModel = getattr(models, "ChargeOfficeDeskSession", None)
+                if CODeskModel:
+                    dq = db.query(CODeskModel).filter(CODeskModel.active == True)
+                    if not is_top_admin and hasattr(CODeskModel, "station"):
+                        dq = dq.filter(func.upper(CODeskModel.station) == user_station_val)
+                    elif station and station.strip().upper() not in ("ALL", "ALL STATIONS"):
+                        dq = dq.filter(func.upper(CODeskModel.station).ilike(f"%{station.strip().upper()}%"))
+                    desks = dq.order_by(CODeskModel.id.desc()).limit(25).all()
+                    tracker["records_scanned"] += len(desks)
+                    if desks:
+                        out_parts.append(
+                            "Active Locked Desks:\n"
+                            + "\n".join(
+                                f"- [{d.region}/{d.station}] {d.account_fnum} ({d.desk_label}) | Verified: {d.is_verified} | "
+                                f"Officer: {d.desk_officer_rank} {d.desk_officer_name} ({d.desk_officer_fnum}) | Expires: {d.shift_expires_at}"
+                                for d in desks
+                            )
+                        )
+            return "\n\n".join(out_parts) if out_parts else "No Charge Office records found for that scope."
+        except Exception as e:
+            db.rollback()
+            tracker["errors"].append(f"Charge Office: {str(e)}")
+            return f"Error querying Charge Office: {str(e)}"
+
+    def query_lockup_matrix(station: str = "", limit: int = 25) -> str:
+        """Query Daily Suspects Lock-up Matrix (suspects, male/female counts, >3 days overstays)."""
+        tracker["tools_used"].append("Daily Lock-up Matrix")
+        try:
+            LockupModel = getattr(models, "Lockup_Matrix", getattr(models, "LockupMatrix", getattr(models, "SuspectLockup", None)))
+            if not LockupModel:
+                return "Lock-up Matrix table not configured."
+            q = db.query(LockupModel)
+            if not is_top_admin and hasattr(LockupModel, "station"):
+                q = q.filter(func.upper(LockupModel.station) == user_station_val)
+            elif station and station.strip().upper() not in ("ALL", "ALL STATIONS"):
+                q = q.filter(func.upper(LockupModel.station).ilike(f"%{station.strip().upper()}%"))
+            recs = q.order_by(LockupModel.id.desc()).limit(min(max(limit, 1), 40)).all()
+            if not recs:
+                return "No lock-up matrix records found."
+            tracker["records_scanned"] += len(recs)
+            return "Lock-up Matrix:\n" + "\n".join(
+                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Date: {getattr(r, 'date', 'N/A')} | "
+                f"Total: {getattr(r, 'suspects', 0)} (M:{getattr(r, 'male_count', 0)}, F:{getattr(r, 'female_count', 0)}) | "
+                f">3 Days: {getattr(r, 'detention_3days_over', 0)}"
+                for r in recs
+            )
+        except Exception as e:
+            db.rollback()
+            tracker["errors"].append(f"Lockup: {str(e)}")
+            return f"Error querying Lock-up Matrix: {str(e)}"
+
+    def query_crime_and_ops_stats(domain: str = "ALL", station: str = "", keyword: str = "") -> str:
+        """Query Crime Reports, Disruptive OPS Statistics, Impounded Exhibits, Traffic Accidents, or Agricultural Crimes.
+        domain can be: CRIME, OPS, EXHIBITS, ACCIDENTS, AGRIC, or ALL.
+        """
+        tracker["tools_used"].append(f"Ops & Crime ({domain.upper()})")
+        dom = (domain or "ALL").strip().upper()
+        stn_filter = station.strip().upper() if station else ""
+        parts = []
+
+        def _scope(q, Model):
+            if not is_top_admin and hasattr(Model, "station"):
+                return q.filter(func.upper(Model.station) == user_station_val)
+            if stn_filter and stn_filter not in ("ALL", "ALL STATIONS") and hasattr(Model, "station"):
+                return q.filter(func.upper(Model.station).ilike(f"%{stn_filter}%"))
+            return q
+
+        try:
+            if dom in ("ALL", "CRIME"):
+                CrimeModel = getattr(models, "Crime_Reports", getattr(models, "CrimeReports", None))
+                if CrimeModel:
+                    q = _scope(db.query(CrimeModel), CrimeModel)
+                    if keyword and hasattr(CrimeModel, "offence") and hasattr(CrimeModel, "narrative"):
+                        kw = f"%{keyword.strip()}%"
+                        q = q.filter(or_(CrimeModel.offence.ilike(kw), CrimeModel.narrative.ilike(kw)))
+                    recs = q.order_by(CrimeModel.id.desc()).limit(20).all()
+                    tracker["records_scanned"] += len(recs)
+                    if recs:
+                        parts.append(
+                            "Crime Registry:\n"
+                            + "\n".join(
+                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'sd_ref', '')} | "
+                                f"{getattr(r, 'offence', 'N/A')}: {str(getattr(r, 'narrative', ''))[:120]}"
+                                for r in recs
+                            )
+                        )
+
+            if dom in ("ALL", "OPS"):
+                StatsModel = getattr(models, "Operational_Statistics", getattr(models, "OperationalStatistics", None))
+                if StatsModel:
+                    recs = _scope(db.query(StatsModel), StatsModel).order_by(StatsModel.id.desc()).limit(15).all()
+                    tracker["records_scanned"] += len(recs)
+                    if recs:
+                        parts.append(
+                            "Disruptive OPS:\n"
+                            + "\n".join(
+                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'date', '')} | "
+                                f"Arr={getattr(r, 'arrested', 0)}, Rem={getattr(r, 'remanded', 0)}, Conv={getattr(r, 'convicted', 0)}"
+                                for r in recs
+                            )
+                        )
+
+            if dom in ("ALL", "EXHIBITS"):
+                ExModel = getattr(models, "Exhibits", getattr(models, "ImpoundedExhibits", None))
+                if ExModel:
+                    recs = _scope(db.query(ExModel), ExModel).order_by(ExModel.id.desc()).limit(15).all()
+                    tracker["records_scanned"] += len(recs)
+                    if recs:
+                        parts.append(
+                            "Impounded Exhibits:\n"
+                            + "\n".join(
+                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Reg: {getattr(r, 'reg_no', 'N/A')} | "
+                                f"{getattr(r, 'type_make', getattr(r, 'category', 'N/A'))} | Status: {getattr(r, 'status', 'UNKNOWN')}"
+                                for r in recs
+                            )
+                        )
+
+            if dom in ("ALL", "ACCIDENTS"):
+                AccModel = getattr(models, "Accidents_Statistics", getattr(models, "AccidentsStatistics", None))
+                if AccModel:
+                    recs = _scope(db.query(AccModel), AccModel).order_by(AccModel.id.desc()).limit(15).all()
+                    tracker["records_scanned"] += len(recs)
+                    if recs:
+                        parts.append(
+                            "Traffic Accidents:\n"
+                            + "\n".join(
+                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Minor:{getattr(r, 'minor', 0)}, "
+                                f"Serious:{getattr(r, 'serious', 0)}, Fatal:{getattr(r, 'fatal', 0)}, Victims:{getattr(r, 'victims', 0)}"
+                                for r in recs
+                            )
+                        )
+
+            if dom in ("ALL", "AGRIC"):
+                AgricModel = getattr(
+                    models, "Agricultural_Crime_Summary",
+                    getattr(models, "AgriculturalCrimeSummary", getattr(models, "AgricCrimesStatistics", None)),
+                )
+                if AgricModel:
+                    recs = _scope(db.query(AgricModel), AgricModel).order_by(AgricModel.id.desc()).limit(15).all()
+                    tracker["records_scanned"] += len(recs)
+                    if recs:
+                        parts.append(
+                            "Agricultural Crimes:\n"
+                            + "\n".join(
+                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'agric_crime_report', 'N/A')}: "
+                                f"Stolen={getattr(r, 'number_count', 0)}, Rec={getattr(r, 'recoveries', 0)}"
+                                for r in recs
+                            )
+                        )
+
+            return "\n\n".join(parts) if parts else "No matching operational records found."
+        except Exception as e:
+            db.rollback()
+            tracker["errors"].append(f"Ops/Crime: {str(e)}")
+            return f"Error querying operational stats: {str(e)}"
+
+    def query_nominal_roll_analytics(search_term: str = "", overdue_rotation_only: bool = False) -> str:
+        """Query Nominal Roll workforce analytics, rank/gender/station distributions, or look up specific officers."""
+        tracker["tools_used"].append("Nominal Roll HR")
+        if not has_ai_hr_access:
+            return "ACCESS_DENIED: User does not have AI Nominal Roll HR clearance."
+        try:
+            HrModel = getattr(models, "Nominal_Roll", getattr(models, "NominalRoll", None))
+            if not HrModel:
+                return "Nominal Roll table not configured."
+
+            base_q = db.query(HrModel)
+            if not is_top_admin and hasattr(HrModel, "station"):
+                base_q = base_q.filter(func.upper(HrModel.station) == user_station_val)
+
+            all_recs = [r for r in base_q.all() if not is_invalid_roster_entry(r)]
+            tracker["records_scanned"] += len(all_recs)
+            if not all_recs:
+                return "No active Nominal Roll records found in your jurisdiction."
+
+            rank_dist, sex_dist, status_dist, station_dist = {}, {}, {}, {}
+            for r in all_recs:
+                rk = str(getattr(r, "rank", "") or "UNKNOWN").strip().upper()
+                sx = "FEMALE" if "F" in str(getattr(r, "sex", "M") or "M").upper() else "MALE"
+                st = normalize_personnel_status(getattr(r, "status", "ACTIVE"))
+                stn = normalize_station_name(getattr(r, "station", None))
+                rank_dist[rk] = rank_dist.get(rk, 0) + 1
+                sex_dist[sx] = sex_dist.get(sx, 0) + 1
+                status_dist[st] = status_dist.get(st, 0) + 1
+                station_dist[stn] = station_dist.get(stn, 0) + 1
+
+            summary = (
+                f"Nominal Roll Summary (Total Active: {len(all_recs)}):\n"
+                f"- Gender: {json.dumps(sex_dist)}\n"
+                f"- Status: {json.dumps(status_dist)}\n"
+                f"- Top Ranks: {json.dumps(dict(sorted(rank_dist.items(), key=lambda x: x[1], reverse=True)[:15]))}\n"
+                f"- Top Stations: {json.dumps(dict(sorted(station_dist.items(), key=lambda x: x[1], reverse=True)[:15]))}\n"
+            )
+
+            matches = []
+            if overdue_rotation_only:
+                matches = [
+                    r for r in all_recs
+                    if calculate_deployment_length_bracket(getattr(r, "do_post", getattr(r, "dopost", None))) == "5+ YEARS (OVERDUE ROTATION)"
+                ][:20]
+            elif search_term and search_term.strip():
+                term = search_term.strip().upper()
+                matches = [
+                    r for r in all_recs
+                    if term in " ".join([
+                        str(getattr(r, "f_num", getattr(r, "fnum", "")) or ""),
+                        str(getattr(r, "name", "") or ""),
+                        str(getattr(r, "ipps", "") or ""),
+                        str(getattr(r, "station", "") or ""),
+                        str(getattr(r, "region", "") or ""),
+                        str(getattr(r, "rank", "") or ""),
+                    ]).upper()
+                ][:20]
+
+            if matches:
+                lines = []
+                for r in matches:
+                    srv_y = calculate_exact_years(getattr(r, "doe", None))
+                    dep_y = calculate_exact_years(getattr(r, "do_post", getattr(r, "dopost", None)))
+                    line = (
+                        f"- {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {getattr(r, 'rank', '')} {getattr(r, 'name', '')} | "
+                        f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | Pos: {getattr(r, 'position', 'N/A')} | "
+                        f"Status: {getattr(r, 'status', 'ACTIVE')} | Service: {srv_y}y | At Station: {dep_y}y"
+                    )
+                    if can_view_confidential_hr:
+                        line += f" | [CONFIDENTIAL] Contact:{getattr(r, 'contact', 'N/A')} NIN:{getattr(r, 'nin', 'N/A')}"
+                    lines.append(line)
+                summary += "\nMatched Officers:\n" + "\n".join(lines)
+
+            return summary
+        except Exception as e:
+            db.rollback()
+            tracker["errors"].append(f"Nominal Roll: {str(e)}")
+            return f"Error querying Nominal Roll: {str(e)}"
+
+    def search_uploaded_command_docs(query_text: str) -> str:
+        """Search uploaded operational documents, policies, and command guides via semantic vector search."""
+        tracker["tools_used"].append("Uploaded Command Documents")
+        try:
+            prompt_vector = get_embedding_vector(query_text)
+            rows = db.execute(
+                text("SELECT title, content, region, station FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3"),
+                {"vector": str(prompt_vector)},
+            ).fetchall()
+            if not rows:
+                return "No matching uploaded documents found."
+            return "\n".join(
+                f"--- [{r.title} | {r.region}/{r.station}] ---\n{str(r.content)[:800]}"
+                for r in rows
+            )
+        except Exception as e:
+            db.rollback()
+            tracker["errors"].append(f"Vector Search: {str(e)}")
+            return f"Document search unavailable: {str(e)}"
+
+    return [
+        query_eru_999_dispatches,
+        query_charge_office_status,
+        query_lockup_matrix,
+        query_crime_and_ops_stats,
+        query_nominal_roll_analytics,
+        search_uploaded_command_docs,
+    ]
+
+
+def _build_system_rules(current_user: models.Users, can_view_confidential_hr: bool, is_first_turn: bool) -> str:
+    officer_short = f"{current_user.rank or ''} {current_user.name or ''}".strip() or current_user.fnum
+    greeting_rule = (
+        f"This is the first message in the conversation—greet {officer_short} briefly and naturally (e.g., 'Good afternoon, {officer_short}.'), then answer directly."
+        if is_first_turn
+        else "This is an ongoing conversation—do NOT repeat formal greetings or re-state the officer's full Force Number/rank header. Respond naturally and directly like a sharp staff officer."
+    )
+
+    pii_rule = (
+        "CONFIDENTIAL HR ACCESS GRANTED: You may cite Nominal Roll fields returned by tools, including Contact, NIN, TIN, Bank Account, and Exact DOB. Never invent data."
+        if can_view_confidential_hr
+        else "OPSEC PII RULE: Never disclose or fabricate Contact/Phone, NIN, TIN, Bank Account Number, or Exact DOB."
+    )
+
+    return (
+        "You are the Kampala Metropolitan Police (KMP) Tactical AI Assistant—a sharp, natural, conversational law-enforcement collaborator.\n"
+        f"{greeting_rule}\n"
+        "STYLE:\n"
+        "- Be warm, concise, and direct. Avoid robotic templates or unnecessary fluff.\n"
+        "- Only call database tools when the user asks for live operational data, records, or uploaded documents. For greetings, explanations, or navigation help, answer immediately without calling tools.\n"
+        "- If a request is ambiguous (e.g., 'show me today's report' without specifying a module), give a brief answer or ask one short clarifying question.\n"
+        "- When directing a user to a module, you may include an inline navigation tag like [OPEN:eru_999], [OPEN:charge_office_handover], [OPEN:lockup-matrix], [OPEN:reports], [OPEN:nominal-roll], or [OPEN:Admin_Communication].\n"
+        "- At the very end of your response, add a single line starting with `FOLLOWUPS:` containing 2 to 3 short, clickable next-step suggestions separated by `|` (e.g., `FOLLOWUPS: Filter by False Alarms | Check Mukono Lock-up | Open 999 ERU`).\n\n"
+        f"{pii_rule}\n\n"
+        "PLATFORM MODULES:\n"
+        "- Charge Office Handover (`charge_office_handover`): Station accounts (CO-<STATION>, e.g., CO-SEETA, CO-MUKONO) use Desk Toggle + Personal Phone/Email OTP for 12-hour locked shifts, Regain Access OTP after inactivity timeout, sequential SD locks (CLOSE SD -> OPEN SD at 23:59/00:00 and DUTY HANDOVER -> DUTY TAKEOVER), AES-256 ZIP exports, and station-scoped compliance alerts.\n"
+        "- 999 ERU (`eru_999`): Emergency calls, patrol vehicle dispatches, auto-calculated response minutes, 8 standard categories (Accident Casualty Evacuation, Criminal Activity, Fire, Public Disorder, Territorial Support, Escort Duty, Medical Evacuation, False Alarm) plus Custom manual categories, New/Update reclassification, full-screen ledger expand/collapse, and XLSX export. Restricted to ERU Regional Personnel, Commander ERU 999, KMP Command/Admin/Ops, RPCs/Deputy RPCs, Super Admins, and officers granted `acc_eru_999` in Admin Approvals."
+    )
+
+
+# ====================================================================
+# 3. STATUS, KILL-SWITCH & DIAGNOSTICS ENDPOINTS
+# ====================================================================
 @router.get("/db-query-status")
 async def get_ai_db_query_status(
     db: Session = Depends(get_db),
@@ -97,6 +622,7 @@ async def get_ai_db_query_status(
     return {
         "status": "online",
         "ai_database_query_enabled": bool(enabled),
+        "global_db_query_enabled": bool(enabled),
         "can_run_db_query": bool(enabled and has_clearance),
         "user": current_user.fnum,
     }
@@ -106,34 +632,35 @@ async def get_ai_db_query_status(
 async def toggle_ai_database_queries(
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
+    current_user: models.Users = Depends(get_current_user),
 ):
     role = (current_user.role or "").upper()
     if role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
-        perms = current_user.permissions or {}
-        if isinstance(perms, str):
-            try: perms = json.loads(perms)
-            except Exception: perms = {}
-        has_delegated_power = perms.get("can_approve") is True or perms.get("system_admin") is True or perms.get("ai_hr_access") is True
+        perms = _parse_user_perms(current_user)
+        has_delegated_power = (
+            perms.get("can_approve") is True
+            or perms.get("system_admin") is True
+            or perms.get("ai_hr_access") is True
+        )
         if not has_delegated_power:
-            raise HTTPException(status_code=403, detail="Clearance Denied: Super Admin, Assistant Super Admin, or delegated authorization required to toggle the global AI kill switch.")
-    
-    ConfigModel = getattr(models, 'SystemConfig', None)
+            raise HTTPException(
+                status_code=403,
+                detail="Clearance Denied: Super Admin, Assistant Super Admin, or delegated authorization required to toggle the global AI kill switch.",
+            )
+
+    ConfigModel = getattr(models, "SystemConfig", None)
     if not ConfigModel:
         raise HTTPException(status_code=500, detail="SystemConfig model is not initialized.")
-        
+
     config = db.query(ConfigModel).filter(ConfigModel.config_key == "ai_database_query_enabled").first()
-    
-    current_state = True
     if config:
         current_state = str(config.config_value).lower() == "true"
         new_state_str = "false" if current_state else "true"
         config.config_value = new_state_str
     else:
         new_state_str = "false"
-        new_config = ConfigModel(config_key="ai_database_query_enabled", config_value=new_state_str)
-        db.add(new_config)
-        
+        db.add(ConfigModel(config_key="ai_database_query_enabled", config_value=new_state_str))
+
     db.commit()
     new_bool_state = new_state_str == "true"
 
@@ -143,64 +670,53 @@ async def toggle_ai_database_queries(
         action_type="UPDATE",
         module="TACTICAL_AI",
         target_id="AI_DATABASE_KILLSWITCH",
-        changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} toggled AI Database Querying kill-switch to: {new_state_str.upper()}."
+        changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} toggled AI Database Querying kill-switch to: {new_state_str.upper()}.",
     )
-    
+
     return {
-        "status": "success", 
+        "status": "success",
         "ai_database_query_enabled": new_bool_state,
-        "message": f"AI Database Querying has been {'ENABLED' if new_bool_state else 'DISABLED (Navigation & Docs Only for standard users)'}."
+        "message": f"AI Database Querying has been {'ENABLED' if new_bool_state else 'DISABLED (Navigation & Docs Only for standard users)'}.",
     }
 
-def check_diagnostic_clearance(user) -> bool:
-    role = (user.role or "").strip().upper()
-    pos = (user.position or "").strip().upper()
-    return (
-        role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"] or
-        "KMP COMMANDER" in pos or
-        "DEPUTY KMP COMMANDER" in pos
-    )
 
 @router.get("/crashes")
 async def get_recent_crashes(
     db: Session = Depends(get_db),
-    current_user: models.Users = Depends(get_current_user)
+    current_user: models.Users = Depends(get_current_user),
 ):
-    """Retrieves recent system crashes and telemetry logs for the High Command auditor console."""
     if not check_diagnostic_clearance(current_user):
-        raise HTTPException(
-            status_code=403, 
-            detail="Clearance Denied: Restricted to Super Admins and KMP Commanders."
-        )
+        raise HTTPException(status_code=403, detail="Clearance Denied: Restricted to Super Admins and KMP Commanders.")
     try:
-        LogModel = getattr(models, 'AI_Command_Logs', getattr(models, 'AICommandLogs', None))
+        LogModel = getattr(models, "AI_Command_Logs", getattr(models, "AICommandLogs", None))
         if not LogModel:
             return []
-        
         logs = db.query(LogModel).order_by(LogModel.id.desc()).limit(30).all()
         return [
             {
                 "id": l.id,
-                "fnum": getattr(l, 'fnum', 'UNKNOWN'),
-                "prompt": getattr(l, 'prompt', ''),
-                "response": getattr(l, 'response', ''),
-                "created_at": str(getattr(l, 'created_at', ''))
-            } for l in logs
+                "fnum": getattr(l, "fnum", "UNKNOWN"),
+                "prompt": getattr(l, "prompt", ""),
+                "response": getattr(l, "response", ""),
+                "created_at": str(getattr(l, "created_at", "")),
+            }
+            for l in logs
         ]
-    except Exception as e:
+    except Exception:
         return []
+
 
 @router.post("/verify-diagnosis")
 async def verify_client_diagnosis(
     payload: DiagnosisVerificationPayload,
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
+    current_user: models.Users = Depends(get_current_user),
 ):
     if not check_diagnostic_clearance(current_user):
         raise HTTPException(
-            status_code=403, 
-            detail="Clearance Denied: Technical glitch diagnostics and AI verification audits are strictly restricted to Super Admins, Assistant Super Admins, KMP Commanders, and Deputy KMP Commanders."
+            status_code=403,
+            detail="Clearance Denied: Technical glitch diagnostics are restricted to Super Admins and KMP Commanders.",
         )
 
     api_key = os.getenv("GEMINI_API_KEY")
@@ -208,44 +724,26 @@ async def verify_client_diagnosis(
         raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
 
     try:
-        client = genai.Client(api_key=api_key, http_options={'api_version': 'v1'})
-        verification_prompt = f"""
-        You are an expert system auditor and QA debugger for the Kampala Metropolitan Police (KMP) Data Management System.
-        Verify the following technical glitch diagnosis submitted by officer {current_user.fnum} {current_user.rank} {current_user.name} against the provided raw telemetry logs.
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+        verification_prompt = (
+            f"Verify this technical glitch diagnosis submitted by {current_user.fnum} {current_user.rank} {current_user.name}.\n"
+            f"Category: {payload.glitch_category} | Page: {payload.page_name} | Element: {payload.element_point}\n"
+            f"Description: {payload.description}\n"
+            f"Console Logs: {json.dumps(payload.console_logs)}\n"
+            f"Network Errors: {json.dumps(payload.network_errors)}\n\n"
+            "Return: 1. Assessment (VALID, PLAUSIBLE, or FALSE POSITIVE), 2. Technical reasoning, 3. Recommended fix."
+        )
 
-        SUBMITTED DIAGNOSIS:
-        - Category: {payload.glitch_category}
-        - Page: {payload.page_name}
-        - Element: {payload.element_point}
-        - Description: {payload.description}
-
-        RAW TELEMETRY:
-        - Console Logs: {json.dumps(payload.console_logs)}
-        - Network Errors: {json.dumps(payload.network_errors)}
-
-        Provide a rigorous verification report indicating:
-        1. Assessment (VALID, PLAUSIBLE, or FALSE POSITIVE).
-        2. Technical reasoning based on the logs.
-        3. Recommended corrective actions for system administrators.
-        """
-
-        # 🟢 Expanded fallback chain for API compatibility
-        candidate_models = [
-            'gemini-3.8-flash',
-            'gemini-3.5-flash',
-            'gemini-3.1-flash-lite'
-        ]
         response = None
         last_exception = None
-
-        for m in candidate_models:
+        for m in CANDIDATE_MODELS:
             try:
                 response = client.models.generate_content(
                     model=m,
                     contents=verification_prompt,
                     config=types.GenerateContentConfig(
-                        system_instruction="You are a strict technical auditor for law enforcement IT infrastructure. Be concise, precise, and professional."
-                    )
+                        system_instruction="You are a strict technical auditor for law enforcement IT infrastructure. Be concise and precise."
+                    ),
                 )
                 if response:
                     break
@@ -262,512 +760,181 @@ async def verify_client_diagnosis(
             action_type="VERIFY",
             module="TACTICAL_AI",
             target_id="GLITCH_VERIFICATION",
-            changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} audited technical glitch diagnosis on page [{payload.page_name}]."
+            changes_summary=f"{current_user.fnum} audited technical glitch diagnosis on [{payload.page_name}].",
         )
 
-        return {
-            "status": "success",
-            "verification_report": response.text if hasattr(response, 'text') else str(response)
-        }
+        return {"status": "success", "verification_report": response.text if hasattr(response, "text") else str(response)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"AI Diagnosis Verification Failed: {str(e)}")
 
+
+# ====================================================================
+# 4. PUBLIC ASSISTANT (CONVERSATIONAL + DOCS ONLY)
+# ====================================================================
 @router.post("/public-query")
 async def process_public_tactical_query(
-    payload: PublicQueryPayload, 
-    db: Session = Depends(get_db)
+    payload: PublicQueryPayload,
+    db: Session = Depends(get_db),
 ):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
 
     try:
-        client = genai.Client(api_key=api_key, http_options={'api_version': 'v1'})
-        
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
         system_rules = (
-            "You are the public-facing Kampala Metropolitan Police (KMP) System Navigation and Support Assistant. "
-            "Your role is strictly limited to helping users navigate the login/signup portal, "
-            "explaining system features, guiding them through password reset requests, account approval workflows, and answering questions about platform usage.\n\n"
-            "CRITICAL SECURITY RESTRICTION: You have NO access to live operational data, crime records, cell detentions, case files, or personnel nominal rolls. "
-            "Never hallucinate or provide live database metrics. Keep answers concise, helpful, and professional."
+            "You are the friendly, concise public-facing Kampala Metropolitan Police (KMP) System Support Assistant. "
+            "Help visitors with login/signup, Charge Office desk OTP gates, password resets, account approvals, and platform navigation. "
+            "You have NO access to live operational data, crime records, or nominal rolls—never fabricate live metrics. "
+            "End with a `FOLLOWUPS:` line containing 2-3 short helpful next questions separated by `|`."
         )
 
         retrieved_docs = ""
         try:
             prompt_vector = get_embedding_vector(payload.prompt)
-            vector_str = str(prompt_vector)
-            search_query = text("SELECT title, content FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3")
-            results = db.execute(search_query, {"vector": vector_str}).fetchall()
-            
+            results = db.execute(
+                text("SELECT title, content FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3"),
+                {"vector": str(prompt_vector)},
+            ).fetchall()
             if results:
-                retrieved_docs = "SYSTEM DOCUMENTATION & USER GUIDES:\n"
-                for row in results:
-                    clean_content = str(row.content).replace("<", "&lt;").replace(">", "&gt;")
-                    retrieved_docs += f"--- [{row.title}] ---\n{clean_content}\n"
+                retrieved_docs = "SYSTEM DOCUMENTATION:\n" + "\n".join(
+                    f"--- [{r.title}] ---\n{str(r.content)[:600]}" for r in results
+                )
         except Exception as embed_err:
-            db.rollback() 
+            db.rollback()
             print(f"Public vector search notice: {embed_err}")
 
-        public_context = (
-            f"{retrieved_docs}\n\n"
-            f"VISITOR QUERY: {payload.prompt}"
-        )
+        history = _parse_history(payload.history)
+        full_prompt = f"{retrieved_docs}\n\n{payload.prompt}" if retrieved_docs else payload.prompt
+        contents = _build_conversation_contents(history, full_prompt)
 
-        # 🟢 Expanded fallback chain for API compatibility
-        candidate_models = [
-            'gemini-3.8-flash',
-            'gemini-3.5-flash',
-            'gemini-3.1-flash-lite'
-        ]
-        response = None
-        used_model = None
-        last_exception = None
-
-        for m in candidate_models:
-            success = False
-            for attempt in range(2):
-                try:
-                    response = client.models.generate_content(
-                        model=m,
-                        contents=public_context,
-                        config=types.GenerateContentConfig(system_instruction=system_rules)
-                    )
-                    used_model = m
-                    success = True
-                    break
-                except Exception as mod_err:
-                    last_exception = mod_err
-                    time.sleep(1.5 * (attempt + 1))
-            if success:
+        response, used_model, last_exception = None, None, None
+        for m in CANDIDATE_MODELS:
+            try:
+                response = client.models.generate_content(
+                    model=m,
+                    contents=contents,
+                    config=types.GenerateContentConfig(system_instruction=system_rules),
+                )
+                used_model = m
                 break
-            time.sleep(0.5)
+            except Exception as mod_err:
+                last_exception = mod_err
+                time.sleep(0.5)
 
         if not response:
-            raise Exception(f"All Google AI servers are temporarily busy. Details: {str(last_exception)}")
+            raise Exception(f"All Google AI servers are temporarily busy: {str(last_exception)}")
+
+        raw_text = response.text if hasattr(response, "text") else str(response)
+        clean_reply, followups = _extract_suggested_followups(raw_text)
 
         return {
-            "response": response.text if hasattr(response, 'text') else str(response),
+            "response": clean_reply,
+            "suggested_followups": followups,
             "metadata": {
                 "database_query_status": "Public / Restricted to System Docs Only",
-                "ai_model_used": used_model
-            }
+                "ai_model_used": used_model,
+            },
         }
-
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Public Assistant Error: {str(e)}")
 
+
+# ====================================================================
+# 5. AUTHENTICATED TACTICAL AI (MULTI-TURN + FUNCTION CALLING)
+# ====================================================================
 @router.post("/query")
 async def process_tactical_query(
     prompt: str = Form(...),
     target_region: str = Form("ALL REGIONS"),
     target_station: str = Form("ALL STATIONS"),
+    history: Optional[str] = Form(default=None),
     file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user)
+    current_user: models.Users = Depends(get_current_user),
 ):
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
 
     try:
-        client = genai.Client(api_key=api_key, http_options={'api_version': 'v1'})
-        
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+
         user_role_upper = (current_user.role or "").upper()
         is_top_admin = user_role_upper in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
         db_queries_allowed = is_db_query_globally_enabled(current_user, db)
         can_run_db_query = check_ai_db_query_clearance(current_user)
-        user_station_val = str(current_user.station).strip().upper() if current_user.station else "HQ"
+        user_perms = _parse_user_perms(current_user)
 
-        user_perms = current_user.permissions or {}
-        if isinstance(user_perms, str):
-            try: user_perms = json.loads(user_perms)
-            except Exception: user_perms = {}
-                
-        has_ai_hr_access = is_top_admin or user_role_upper in ['ADMIN'] or user_perms.get('ai_hr_access') is True or user_perms.get('can_approve') is True
-        user_tier_scope = f"Station Scope: Station {current_user.station}, Region {current_user.region}"
-
-        live_data_context = "LIVE OPERATIONAL DATABASE EXTRACTS:\n"
-        records_scanned = 0
-        diagnostic_errors = [] # 🟢 Track exact failing SQL queries
-
-        if db_queries_allowed and can_run_db_query:
-            
-            # 1. Agricultural Crimes
-            try:
-                AgricModel = getattr(models, 'Agricultural_Crime_Summary', getattr(models, 'AgriculturalCrimeSummary', getattr(models, 'AgricCrimesStatistics', None)))
-                if AgricModel:
-                    q = db.query(AgricModel)
-                    if not is_top_admin and hasattr(AgricModel, 'station'): q = q.filter(func.upper(AgricModel.station) == user_station_val)
-                    recs = q.limit(20).all()
-                    if recs:
-                        live_data_context += "- Agricultural/Produce Crimes:\n"
-                        for r in recs:
-                            live_data_context += f"  * [{getattr(r, 'region', 'KMP')} / {getattr(r, 'station', 'HQ')}] {getattr(r, 'agric_crime_report', 'N/A')}: Stolen={getattr(r, 'number_count', 0)}, Rec={getattr(r, 'recoveries', 0)}\n"
-                        records_scanned += len(recs)
-            except Exception as e:
-                db.rollback()
-                diagnostic_errors.append(f"Agric Table: {str(e)}")
-
-            # 2. Operational Statistics
-            try:
-                StatsModel = getattr(models, 'Operational_Statistics', getattr(models, 'OperationalStatistics', None))
-                if StatsModel:
-                    q = db.query(StatsModel)
-                    if not is_top_admin and hasattr(StatsModel, 'station'): q = q.filter(func.upper(StatsModel.station) == user_station_val)
-                    recs = q.limit(20).all()
-                    if recs:
-                        live_data_context += "- Disruptive OPS:\n"
-                        for r in recs:
-                            live_data_context += f"  * [{getattr(r, 'region', 'KMP')} / {getattr(r, 'station', 'HQ')}] Date: {getattr(r, 'date', 'N/A')} | Arr={getattr(r, 'arrested', 0)}, Rem={getattr(r, 'remanded', 0)}, Conv={getattr(r, 'convicted', 0)}\n"
-                        records_scanned += len(recs)
-            except Exception as e:
-                db.rollback()
-                diagnostic_errors.append(f"Stats Table: {str(e)}")
-
-            # 3. Exhibits
-            try:
-                ExhibitsModel = getattr(models, 'Exhibits', getattr(models, 'ImpoundedExhibits', None))
-                if ExhibitsModel:
-                    q = db.query(ExhibitsModel)
-                    if not is_top_admin and hasattr(ExhibitsModel, 'station'): q = q.filter(func.upper(ExhibitsModel.station) == user_station_val)
-                    recs = q.limit(20).all()
-                    if recs:
-                        live_data_context += "- Impounded Exhibits:\n"
-                        for r in recs:
-                            live_data_context += f"  * [{getattr(r, 'region', 'KMP')} / {getattr(r, 'station', 'HQ')}] Reg: {getattr(r, 'reg_no', 'N/A')} | Desc: {getattr(r, 'type_make', getattr(r, 'category', 'N/A'))} | Status: {getattr(r, 'status', 'UNKNOWN')}\n"
-                        records_scanned += len(recs)
-            except Exception as e:
-                db.rollback()
-                diagnostic_errors.append(f"Exhibits Table: {str(e)}")
-
-            # 4. Lockups / Suspect Lockup Matrix
-            try:
-                LockupModel = getattr(models, 'Lockup_Matrix', getattr(models, 'LockupMatrix', getattr(models, 'SuspectLockup', None)))
-                if LockupModel:
-                    q = db.query(LockupModel)
-                    if not is_top_admin and hasattr(LockupModel, 'station'): q = q.filter(func.upper(LockupModel.station) == user_station_val)
-                    recs = q.limit(20).all()
-                    if recs:
-                        live_data_context += "- Lock-up Matrix:\n"
-                        for r in recs:
-                            live_data_context += f"  * [{getattr(r, 'region', 'KMP')} / {getattr(r, 'station', 'HQ')}] Total: {getattr(r, 'suspects', 0)} | M: {getattr(r, 'male_count', 0)} F: {getattr(r, 'female_count', 0)} | >3 Days: {getattr(r, 'detention_3days_over', 0)}\n"
-                        records_scanned += len(recs)
-            except Exception as e:
-                db.rollback()
-                diagnostic_errors.append(f"Lockup Table: {str(e)}")
-
-            # 5. Accidents
-            try:
-                AccidentsModel = getattr(models, 'Accidents_Statistics', getattr(models, 'AccidentsStatistics', None))
-                if AccidentsModel:
-                    q = db.query(AccidentsModel)
-                    if not is_top_admin and hasattr(AccidentsModel, 'station'): q = q.filter(func.upper(AccidentsModel.station) == user_station_val)
-                    recs = q.limit(20).all()
-                    if recs:
-                        live_data_context += "- Traffic Accidents:\n"
-                        for r in recs:
-                            live_data_context += f"  * [{getattr(r, 'region', 'KMP')} / {getattr(r, 'station', 'HQ')}] Minor: {getattr(r, 'minor', 0)}, Serious: {getattr(r, 'serious', 0)}, Fatal: {getattr(r, 'fatal', 0)}, Victims: {getattr(r, 'victims', 0)}\n"
-                        records_scanned += len(recs)
-            except Exception as e:
-                db.rollback()
-                diagnostic_errors.append(f"Accidents Table: {str(e)}")
-
-            # 6. Crime Reports (Fire Outbreaks)
-            try:
-                CrimeReportsModel = getattr(models, 'Crime_Reports', getattr(models, 'CrimeReports', None))
-                if CrimeReportsModel:
-                    fire_keywords = ["fire", "arson", "burnt", "flames", "inferno", "scorch"]
-                    if hasattr(CrimeReportsModel, 'narrative') and hasattr(CrimeReportsModel, 'offence'):
-                        fire_conds = [or_(CrimeReportsModel.narrative.ilike(f"%{kw}%"), CrimeReportsModel.offence.ilike(f"%{kw}%")) for kw in fire_keywords]
-                        q = db.query(CrimeReportsModel).filter(or_(*fire_conds))
-                        if not is_top_admin and hasattr(CrimeReportsModel, 'station'): q = q.filter(func.upper(CrimeReportsModel.station) == user_station_val)
-                        recs = q.limit(20).all()
-                        if recs:
-                            live_data_context += "- Fire/Arson Records:\n"
-                            for r in recs:
-                                live_data_context += f"  * [{getattr(r, 'region', 'KMP')} / {getattr(r, 'station', 'HQ')}] Offence: {getattr(r, 'offence', 'FIRE')} | {str(getattr(r, 'narrative', ''))[:120]}...\n"
-                            records_scanned += len(recs)
-            except Exception as e:
-                db.rollback()
-                diagnostic_errors.append(f"CrimeReports Table: {str(e)}")
-
-            # 7. HR / Nominal Roll (Full Column Analytics + Tiered Confidential Access)
-            try:
-                can_view_confidential_hr = is_top_admin or user_perms.get('ai_hr_confidential') is True
-
-                if has_ai_hr_access:
-                    HrModel = getattr(models, 'Nominal_Roll', getattr(models, 'NominalRoll', getattr(models, 'Users', getattr(models, 'User', None))))
-                    if HrModel:
-                        base_hr_query = db.query(HrModel)
-                        if not is_top_admin and hasattr(HrModel, 'station'):
-                            base_hr_query = base_hr_query.filter(func.upper(HrModel.station) == user_station_val)
-
-                        all_hr_recs = [r for r in base_hr_query.all() if not is_invalid_roster_entry(r)]
-
-                        def _presence(val):
-                            s = str(val or '').strip().upper()
-                            return 'RECORDED' if s and s not in ['NONE', 'NULL', 'NAN', 'N/A', 'NIL', '-'] else 'MISSING'
-
-                        def _top_n(d, limit=15):
-                            return dict(sorted(d.items(), key=lambda x: x[1], reverse=True)[:limit])
-
-                        # A. Jurisdiction-Wide Aggregates Across All Nominal Roll Columns
-                        rank_dist, sex_dist, status_dist = {}, {}, {}
-                        service_dist, deploy_dist, rank_tenure_dist, age_dist = {}, {}, {}, {}
-                        educ_dist, bank_dist, section_dist, dir_dist = {}, {}, {}, {}
-                        station_dist, district_dist, region_dist, home_dist_map, tribe_dist = {}, {}, {}, {}, {}
-                        pii_audit = {
-                            "contact": {"RECORDED": 0, "MISSING": 0},
-                            "ipps": {"RECORDED": 0, "MISSING": 0},
-                            "tin": {"RECORDED": 0, "MISSING": 0},
-                            "nin": {"RECORDED": 0, "MISSING": 0},
-                            "acc_no": {"RECORDED": 0, "MISSING": 0}
-                        }
-
-                        for r in all_hr_recs:
-                            rk = str(getattr(r, 'rank', '') or 'UNKNOWN').strip().upper()
-                            sx = "FEMALE" if "F" in str(getattr(r, 'sex', 'M') or 'M').upper() else "MALE"
-                            st = normalize_personnel_status(getattr(r, 'status', 'ACTIVE'))
-                            srv_b = calculate_service_length_bracket(getattr(r, 'doe', None))
-                            dep_b = calculate_deployment_length_bracket(getattr(r, 'do_post', getattr(r, 'dopost', None)))
-                            rnk_b = calculate_rank_tenure_bracket(getattr(r, 'do_pro', getattr(r, 'dopro', None)))
-                            age_b = calculate_age_bracket(getattr(r, 'dob', None))
-                            edu = normalize_education_level(getattr(r, 'educ_level', getattr(r, 'educlevel', None))) or "UNSPECIFIED"
-                            bnk = str(getattr(r, 'bank_branch', getattr(r, 'bankbranch', getattr(r, 'bank', ''))) or 'UNSPECIFIED').strip().upper()
-                            sec = normalize_section_unit(getattr(r, 'section', None) or getattr(r, 'position', None))
-                            drt = str(getattr(r, 'dir', '') or 'UNSPECIFIED').strip().upper()
-                            stn = normalize_station_name(getattr(r, 'station', None))
-                            dst = str(getattr(r, 'district', '') or 'UNSPECIFIED').strip().upper()
-                            reg = str(getattr(r, 'region', '') or 'UNSPECIFIED').strip().upper()
-                            hdst = str(getattr(r, 'home_dist', getattr(r, 'homedist', '')) or 'UNSPECIFIED').strip().upper()
-                            trb = str(getattr(r, 'tribe', '') or 'UNSPECIFIED').strip().upper()
-
-                            rank_dist[rk] = rank_dist.get(rk, 0) + 1
-                            sex_dist[sx] = sex_dist.get(sx, 0) + 1
-                            status_dist[st] = status_dist.get(st, 0) + 1
-                            service_dist[srv_b] = service_dist.get(srv_b, 0) + 1
-                            deploy_dist[dep_b] = deploy_dist.get(dep_b, 0) + 1
-                            rank_tenure_dist[rnk_b] = rank_tenure_dist.get(rnk_b, 0) + 1
-                            age_dist[age_b] = age_dist.get(age_b, 0) + 1
-                            educ_dist[edu] = educ_dist.get(edu, 0) + 1
-                            bank_dist[bnk] = bank_dist.get(bnk, 0) + 1
-                            section_dist[sec] = section_dist.get(sec, 0) + 1
-                            dir_dist[drt] = dir_dist.get(drt, 0) + 1
-                            station_dist[stn] = station_dist.get(stn, 0) + 1
-                            district_dist[dst] = district_dist.get(dst, 0) + 1
-                            region_dist[reg] = region_dist.get(reg, 0) + 1
-                            home_dist_map[hdst] = home_dist_map.get(hdst, 0) + 1
-                            tribe_dist[trb] = tribe_dist.get(trb, 0) + 1
-
-                            pii_audit["contact"][_presence(getattr(r, 'contact', None))] += 1
-                            pii_audit["ipps"][_presence(getattr(r, 'ipps', None))] += 1
-                            pii_audit["tin"][_presence(getattr(r, 'tin', None))] += 1
-                            pii_audit["nin"][_presence(getattr(r, 'nin', None))] += 1
-                            pii_audit["acc_no"][_presence(getattr(r, 'acc_no', getattr(r, 'accno', None)))] += 1
-
-                        if all_hr_recs:
-                            records_scanned += len(all_hr_recs)
-                            live_data_context += (
-                                f"- Nominal Roll Full Workforce Analytics (Total Active Scanned: {len(all_hr_recs)}):\n"
-                                f"  * Rank Census: {json.dumps(_top_n(rank_dist, 25))}\n"
-                                f"  * Gender Distribution: {json.dumps(sex_dist)}\n"
-                                f"  * Status / Deployability: {json.dumps(status_dist)}\n"
-                                f"  * Age Demographics (18+): {json.dumps(age_dist)}\n"
-                                f"  * Length of Service (DOE): {json.dumps(service_dist)}\n"
-                                f"  * Length at Current Station (D.O. Post): {json.dumps(deploy_dist)}\n"
-                                f"  * Period on Current Rank (D.O. Pro): {json.dumps(rank_tenure_dist)}\n"
-                                f"  * Bank / Branch Distribution (Top 15): {json.dumps(_top_n(bank_dist, 15))}\n"
-                                f"  * Education Level: {json.dumps(_top_n(educ_dist, 12))}\n"
-                                f"  * Section / Unit: {json.dumps(_top_n(section_dist, 15))}\n"
-                                f"  * Directorate: {json.dumps(_top_n(dir_dist, 12))}\n"
-                                f"  * Region Distribution: {json.dumps(_top_n(region_dist, 10))}\n"
-                                f"  * Station Distribution (Top 20): {json.dumps(_top_n(station_dist, 20))}\n"
-                                f"  * District Distribution (Top 15): {json.dumps(_top_n(district_dist, 15))}\n"
-                                f"  * Home District (Top 15): {json.dumps(_top_n(home_dist_map, 15))}\n"
-                                f"  * Tribe Distribution (Top 15): {json.dumps(_top_n(tribe_dist, 15))}\n"
-                                f"  * Data Completeness Audit (Recorded vs Missing): {json.dumps(pii_audit)}\n"
-                            )
-
-                        # B. Targeted Officer Lookup (Supports Bank, Tribe, Education, Station, F/No, Name, IPPS)
-                        prompt_lower = prompt.lower()
-                        hr_sample_query = base_hr_query
-                        stop_words = {
-                            "what", "is", "the", "for", "who", "where", "tell", "me", "about", "find", "search",
-                            "officer", "officers", "personnel", "stationed", "details", "give", "show", "can", "you",
-                            "of", "in", "on", "at", "and", "a", "an", "how", "many", "does", "have", "has", "been",
-                            "age", "unit", "rank", "sex", "name", "length", "service", "deployment", "station",
-                            "tenure", "period", "current", "promotion", "enlistment", "years", "year", "long",
-                            "overdue", "rotation", "served", "summarize", "breakdown", "list", "which", "with",
-                            "bank", "branch", "tribe", "district", "education", "section", "status"
-                        }
-                        raw_words = re.findall(r'\b\w+\b', prompt_lower)
-                        search_terms = [w for w in raw_words if w not in stop_words and len(w) > 2]
-
-                        if search_terms:
-                            search_conditions = []
-                            for term in search_terms:
-                                term_cond = []
-                                for attr in ['name', 'f_num', 'fnum', 'fNum', 'ipps', 'station', 'region', 'bank_branch', 'home_dist', 'tribe', 'section', 'educ_level']:
-                                    if hasattr(HrModel, attr):
-                                        term_cond.append(getattr(HrModel, attr).ilike(f"%{term}%"))
-                                if term_cond:
-                                    search_conditions.append(or_(*term_cond))
-                            if search_conditions:
-                                hr_sample_query = hr_sample_query.filter(or_(*search_conditions))
-
-                        matched_recs = [r for r in hr_sample_query.limit(30).all() if not is_invalid_roster_entry(r)]
-
-                        if any(k in prompt_lower for k in ["overdue", "rotation", "longest at station", "5+ years"]):
-                            overdue_recs = [
-                                r for r in all_hr_recs
-                                if calculate_deployment_length_bracket(getattr(r, 'do_post', getattr(r, 'dopost', None))) == "5+ YEARS (OVERDUE ROTATION)"
-                            ]
-                            if overdue_recs:
-                                matched_recs = overdue_recs[:30]
-
-                        if matched_recs:
-                            live_data_context += "- Nominal Roll Personnel Directory (Matches):\n"
-                            for r in matched_recs:
-                                srv_y = calculate_exact_years(getattr(r, 'doe', None))
-                                dep_y = calculate_exact_years(getattr(r, 'do_post', getattr(r, 'dopost', None)))
-                                rnk_y = calculate_exact_years(getattr(r, 'do_pro', getattr(r, 'dopro', None)))
-                                age_b = calculate_age_bracket(getattr(r, 'dob', None))
-                                row_line = (
-                                    f"  * Force No: {getattr(r, 'f_num', getattr(r, 'fnum', getattr(r, 'fNum', 'N/A')))} | "
-                                    f"Rank: {getattr(r, 'rank', 'N/A')} | Name: {getattr(r, 'name', 'N/A')} | "
-                                    f"Sex: {getattr(r, 'sex', 'N/A')} | Position: {getattr(r, 'position', 'N/A')} | "
-                                    f"Age: {age_b} | Education: {getattr(r, 'educ_level', 'N/A')} | "
-                                    f"IPPS: {getattr(r, 'ipps', 'N/A')} | Bank/Branch: {getattr(r, 'bank_branch', 'N/A')} | "
-                                    f"Home Dist: {getattr(r, 'home_dist', 'N/A')} | Tribe: {getattr(r, 'tribe', 'N/A')} | "
-                                    f"Station: {getattr(r, 'station', 'N/A')} | District: {getattr(r, 'district', 'N/A')} | "
-                                    f"Region: {getattr(r, 'region', 'N/A')} | Section: {getattr(r, 'section', 'N/A')} | "
-                                    f"Dir: {getattr(r, 'dir', 'N/A')} | Status: {getattr(r, 'status', 'ACTIVE')} | "
-                                    f"Service: {f'{srv_y} yrs' if srv_y is not None else 'N/A'} | "
-                                    f"At Station: {f'{dep_y} yrs' if dep_y is not None else 'N/A'} | "
-                                    f"On Rank: {f'{rnk_y} yrs' if rnk_y is not None else 'N/A'}"
-                                )
-                                # Confidential PII columns strictly gated to Top Admin / Confidential Clearance
-                                if can_view_confidential_hr:
-                                    row_line += (
-                                        f" | [CONFIDENTIAL] Contact: {getattr(r, 'contact', 'N/A')} | "
-                                        f"NIN: {getattr(r, 'nin', 'N/A')} | TIN: {getattr(r, 'tin', 'N/A')} | "
-                                        f"Acc No: {getattr(r, 'acc_no', 'N/A')} | Exact DOB: {getattr(r, 'dob', 'N/A')}"
-                                    )
-                                live_data_context += row_line + "\n"
-            except Exception as e:
-                db.rollback()
-                diagnostic_errors.append(f"HR/Users Table: {str(e)}")
-
-        else:
-            live_data_context = "🛑 System Note: Direct database querying for the AI is either globally disabled or restricted by your system user clearance tier."
-
-        can_view_confidential_hr = is_top_admin or user_perms.get('ai_hr_confidential') is True
-
-        pii_rule = (
-            "SECURITY PROTOCOL (HIGH COMMAND CONFIDENTIAL ACCESS GRANTED): You are authorized to reference all Nominal Roll columns "
-            "present in the live database extracts, including Force Number, Rank, Name, Sex, Position, Age Bracket (18+), Education Level, "
-            "IPPS, Bank/Branch, Home District, Tribe, Station, District, Region, Section/Unit, Directorate, Status/Deployability, "
-            "Length of Service (DOE), Station Tenure (D.O. Post), Rank Tenure (D.O. Pro), as well as confidential fields "
-            "(Contact, NIN, TIN, Bank Account Number, and Exact DOB). Never fabricate values not present in the extracts."
-            if can_view_confidential_hr
-            else
-            "SECURITY PROTOCOL: You are strictly forbidden from disclosing, processing, or hallucinating confidential PII "
-            "(Contact/Phone, NIN, TIN, Bank Account Number, and Exact DOB). You only have access to OPSEC-cleared Nominal Roll columns: "
-            "Force Number, Rank, Name, Sex, Position, Age Bracket (18+), Education Level, IPPS, Bank/Branch name, Home District, Tribe, "
-            "Station, District, Region, Section/Unit, Directorate, Status/Deployability, Length of Service (from DOE), "
-            "Length of Deployment at Current Station (from D.O. Post), Period on Current Rank (from D.O. Pro), and aggregate data completeness counts."
+        has_ai_hr_access = (
+            is_top_admin
+            or user_role_upper == "ADMIN"
+            or user_perms.get("ai_hr_access") is True
+            or user_perms.get("can_approve") is True
         )
+        can_view_confidential_hr = is_top_admin or user_perms.get("ai_hr_confidential") is True
+        user_tier_scope = f"Station: {current_user.station}, Region: {current_user.region}"
 
-        system_rules = (
-            "You are the Kampala Metropolitan Police (KMP) Tactical AI Assistant. "
-            f"CRITICAL PROTOCOL: Address the user using their full official credential: {current_user.fnum} {current_user.rank} {current_user.name}. "
-            "Maintain a highly professional, concise, law-enforcement tone.\n\n"
-            f"{pii_rule}\n\n"
-            "CAPABILITIES: You can answer direct operational questions using live database extracts, guide users through system navigation, "
-            "answer platform policy questions, analyze uploaded photos/screenshots, and search uploaded command files."
-        )
+        parsed_history = _parse_history(history)
+        system_rules = _build_system_rules(current_user, can_view_confidential_hr, is_first_turn=(len(parsed_history) == 0))
 
-        retrieved_docs = ""
-        try:
-            prompt_vector = get_embedding_vector(prompt)
-            vector_str = str(prompt_vector)
-            
-            search_query = text("SELECT title, content, region, station FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3")
-            results = db.execute(search_query, {"vector": vector_str}).fetchall()
-            
-            if results:
-                retrieved_docs = "UPLOADED DOCUMENT INTELLIGENCE:\n"
-                for row in results:
-                    clean_content = str(row.content).replace("<", "&lt;").replace(">", "&gt;")
-                    retrieved_docs += f"--- [{row.title} | {row.region}/{row.station}] ---\n{clean_content}\n"
-        except Exception as embed_err:
-            db.rollback()
-            diagnostic_errors.append(f"Vector Database Search Error: {str(embed_err)}")
-
-        tactical_context = (
-            f"Executing Officer: {current_user.fnum} {current_user.rank} {current_user.name}\n"
-            f"User Security Tier: {user_tier_scope}\n\n"
-            f"{live_data_context}\n\n"
-            f"{retrieved_docs}\n\n"
-            f"USER QUERY: {prompt}"
-        )
-
-        contents = [tactical_context]
-        if file:
-            image_bytes = await file.read()
-            contents.append(
-                types.Part.from_bytes(
-                    data=image_bytes,
-                    mime_type=file.content_type
-                )
+        tracker = {"records_scanned": 0, "tools_used": [], "errors": []}
+        tools_list = (
+            _build_user_scoped_tools(
+                db=db,
+                current_user=current_user,
+                is_top_admin=is_top_admin,
+                has_ai_hr_access=has_ai_hr_access,
+                can_view_confidential_hr=can_view_confidential_hr,
+                tracker=tracker,
             )
+            if (db_queries_allowed and can_run_db_query)
+            else None
+        )
 
-        # 🟢 Expanded fallback chain for API compatibility
-        candidate_models = [
-            'gemini-3.8-flash',
-            'gemini-3.5-flash',
-            'gemini-3.1-flash-lite'
-        ]
-        response = None
-        used_model = None
-        last_exception = None
+        file_bytes = await file.read() if file else None
+        file_mime = file.content_type if file else None
+        contents = _build_conversation_contents(parsed_history, prompt, file_bytes, file_mime)
 
-        for m in candidate_models:
-            success = False
-            for attempt in range(2):
-                try:
-                    response = client.models.generate_content(
-                        model=m,
-                        contents=contents,
-                        config=types.GenerateContentConfig(system_instruction=system_rules)
-                    )
-                    used_model = m
-                    success = True
-                    break
-                except Exception as mod_err:
-                    last_exception = mod_err
-                    time.sleep(1.5 * (attempt + 1))
-            if success:
+        config_kwargs: Dict[str, Any] = {"system_instruction": system_rules}
+        if tools_list:
+            config_kwargs["tools"] = tools_list
+
+        response, used_model, last_exception = None, None, None
+        for m in CANDIDATE_MODELS:
+            try:
+                response = client.models.generate_content(
+                    model=m,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+                used_model = m
                 break
-            time.sleep(0.5)
+            except Exception as mod_err:
+                last_exception = mod_err
+                time.sleep(0.6)
 
         if not response:
-            raise Exception(f"All Google AI servers are temporarily busy. Details: {str(last_exception)}")
+            raise Exception(f"All Google AI servers are temporarily busy: {str(last_exception)}")
+
+        raw_text = response.text if hasattr(response, "text") else str(response)
+        clean_reply, followups = _extract_suggested_followups(raw_text)
 
         try:
-            LogModel = getattr(models, 'AI_Command_Logs', getattr(models, 'AICommandLogs', None))
+            LogModel = getattr(models, "AI_Command_Logs", getattr(models, "AICommandLogs", None))
             if LogModel:
-                new_ai_log = LogModel(
-                    fnum=str(current_user.fnum or "UNKNOWN"),
-                    prompt=str(prompt),
-                    response=str(response.text if hasattr(response, 'text') else response),
-                    target_region=str(target_region or current_user.region or "ALL REGIONS"),
-                    target_station=str(target_station or current_user.station or "ALL STATIONS")
+                db.add(
+                    LogModel(
+                        fnum=str(current_user.fnum or "UNKNOWN"),
+                        prompt=str(prompt),
+                        response=clean_reply,
+                        target_region=str(target_region or current_user.region or "ALL REGIONS"),
+                        target_station=str(target_station or current_user.station or "ALL STATIONS"),
+                    )
                 )
-                db.add(new_ai_log)
                 db.commit()
-        except Exception as db_err:
+        except Exception:
             db.rollback()
 
         record_neon_activity(
@@ -776,27 +943,144 @@ async def process_tactical_query(
             action_type="REGISTER",
             module="TACTICAL_AI",
             target_id="AI_QUERY",
-            changes_summary=f"{current_user.fnum} {current_user.rank} {current_user.name} submitted Tactical AI query prompt: \"{prompt}\"."
+            changes_summary=f"{current_user.fnum} queried Tactical AI (Tools: {', '.join(tracker['tools_used']) or 'None'}): \"{prompt[:120]}\"",
         )
 
         return {
-            "response": response.text if hasattr(response, 'text') else str(response),
+            "response": clean_reply,
+            "suggested_followups": followups,
             "metadata": {
-                "database_query_status": "Active" if (db_queries_allowed and can_run_db_query) else "Restricted / Disabled",
+                "database_query_status": "Active (On-Demand Tools)" if tools_list else "Restricted / Disabled",
                 "jurisdiction_tier": user_tier_scope,
-                "structured_records_count": records_scanned,
+                "structured_records_count": tracker["records_scanned"],
+                "tools_used": tracker["tools_used"],
                 "ai_model_used": used_model,
-                "diagnostic_errors": diagnostic_errors  
-            }
+                "diagnostic_errors": tracker["errors"],
+            },
         }
-
     except Exception as e:
-        tracecode = traceback.format_exc()
-        print(tracecode)
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Google API Connectivity Issue: {str(e)}")
 
+
 # ====================================================================
-# CRASH TELEMETRY & BACKGROUND PROCESSING
+# 6. STREAMING SSE ENDPOINT (WORD-BY-WORD LIVE RESPONSE)
+# ====================================================================
+@router.post("/query/stream")
+async def stream_tactical_query(
+    prompt: str = Form(...),
+    target_region: str = Form("ALL REGIONS"),
+    target_station: str = Form("ALL STATIONS"),
+    history: Optional[str] = Form(default=None),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
+
+    file_bytes = await file.read() if file else None
+    file_mime = file.content_type if file else None
+    parsed_history = _parse_history(history)
+
+    user_role_upper = (current_user.role or "").upper()
+    is_top_admin = user_role_upper in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
+    db_queries_allowed = is_db_query_globally_enabled(current_user, db)
+    can_run_db_query = check_ai_db_query_clearance(current_user)
+    user_perms = _parse_user_perms(current_user)
+    has_ai_hr_access = (
+        is_top_admin or user_role_upper == "ADMIN" or user_perms.get("ai_hr_access") is True or user_perms.get("can_approve") is True
+    )
+    can_view_confidential_hr = is_top_admin or user_perms.get("ai_hr_confidential") is True
+
+    system_rules = _build_system_rules(current_user, can_view_confidential_hr, is_first_turn=(len(parsed_history) == 0))
+    tracker = {"records_scanned": 0, "tools_used": [], "errors": []}
+    tools_list = (
+        _build_user_scoped_tools(
+            db=db,
+            current_user=current_user,
+            is_top_admin=is_top_admin,
+            has_ai_hr_access=has_ai_hr_access,
+            can_view_confidential_hr=can_view_confidential_hr,
+            tracker=tracker,
+        )
+        if (db_queries_allowed and can_run_db_query)
+        else None
+    )
+
+    contents = _build_conversation_contents(parsed_history, prompt, file_bytes, file_mime)
+    config_kwargs: Dict[str, Any] = {"system_instruction": system_rules}
+    if tools_list:
+        config_kwargs["tools"] = tools_list
+
+    def event_generator():
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+        full_reply = []
+        used_model = None
+        last_err = None
+
+        yield f"data: {json.dumps({'type': 'status', 'text': 'Analyzing request...'})}\n\n"
+
+        for m in CANDIDATE_MODELS:
+            try:
+                stream = client.models.generate_content_stream(
+                    model=m,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**config_kwargs),
+                )
+                used_model = m
+                for chunk in stream:
+                    chunk_text = getattr(chunk, "text", None)
+                    if chunk_text:
+                        full_reply.append(chunk_text)
+                        yield f"data: {json.dumps({'type': 'token', 'text': chunk_text})}\n\n"
+                break
+            except Exception as err:
+                last_err = err
+                if full_reply:
+                    break
+                continue
+
+        if not full_reply and last_err:
+            yield f"data: {json.dumps({'type': 'error', 'text': f'AI server busy: {str(last_err)}'})}\n\n"
+            return
+
+        clean_reply, followups = _extract_suggested_followups("".join(full_reply))
+
+        try:
+            LogModel = getattr(models, "AI_Command_Logs", getattr(models, "AICommandLogs", None))
+            if LogModel:
+                db.add(
+                    LogModel(
+                        fnum=str(current_user.fnum or "UNKNOWN"),
+                        prompt=str(prompt),
+                        response=clean_reply,
+                        target_region=str(target_region or current_user.region or "ALL REGIONS"),
+                        target_station=str(target_station or current_user.station or "ALL STATIONS"),
+                    )
+                )
+                db.commit()
+        except Exception:
+            db.rollback()
+
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action_type="REGISTER",
+            module="TACTICAL_AI",
+            target_id="AI_QUERY_STREAM",
+            changes_summary=f"{current_user.fnum} streamed Tactical AI query (Tools: {', '.join(tracker['tools_used']) or 'None'}): \"{prompt[:120]}\"",
+        )
+
+        yield f"data: {json.dumps({'type': 'done', 'response': clean_reply, 'suggested_followups': followups, 'tools_used': tracker['tools_used'], 'records_scanned': tracker['records_scanned'], 'ai_model_used': used_model})}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+# ====================================================================
+# 7. CRASH TELEMETRY & BACKGROUND PROCESSING
 # ====================================================================
 class CrashTelemetryPayload(BaseModel):
     glitch_category: str
@@ -806,15 +1090,12 @@ class CrashTelemetryPayload(BaseModel):
     console_logs: list[str] = []
     network_errors: list[str] = []
 
+
 async def send_email_notification(recipients: list[str], subject: str, html_body: str):
     await send_email_async(recipients, subject, html_body)
 
+
 def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str):
-    """
-    Background worker that independently commits AI crash diagnostics to AI_Command_Logs 
-    and attempts high-command memo dispatch without cross-rollback failures.
-    """
-    # Skip normal client validation/auth errors (400, 401, 403, 422) to preserve AI quota
     telemetry_blob = f"{payload.glitch_category} {json.dumps(payload.network_errors)} {json.dumps(payload.console_logs)}".upper()
     if any(code in telemetry_blob for code in ["HTTP_400", "400 BAD REQUEST", "HTTP_401", "HTTP_403", "HTTP_422"]):
         return
@@ -822,17 +1103,15 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
     logs_db_gen = get_logs_db()
     db = next(db_gen)
     logs_db = next(logs_db_gen)
-    
+
     try:
-        # 1. Identify User Details
-        UserModel = getattr(models, 'Users', getattr(models, 'User', None))
+        UserModel = getattr(models, "Users", getattr(models, "User", None))
         user_name = "Unknown Officer"
         if UserModel and fnum_val != "PUBLIC_VISITOR":
             user_record = db.query(UserModel).filter(func.trim(func.upper(UserModel.fnum)) == fnum_val.strip().upper()).first()
             if user_record:
                 user_name = f"{user_record.rank or ''} {user_record.name or ''}".strip()
 
-        # 2. AI Diagnosis Generation
         api_key = os.getenv("GEMINI_API_KEY")
         ai_diagnosis = "AI diagnostics unavailable (API Key missing or timeout)."
         prompt = (
@@ -848,38 +1127,38 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
             "3. The User: Who experienced this?\n"
             "4. The Remedy: Actionable fix for the development/admin team."
         )
-        
+
         if api_key and (payload.console_logs or payload.network_errors):
-            client = genai.Client(api_key=api_key, http_options={'api_version': 'v1'})
-            for m in ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite']:
+            client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+            for m in CANDIDATE_MODELS:
                 try:
                     response = client.models.generate_content(
                         model=m,
                         contents=prompt,
                         config=types.GenerateContentConfig(
                             system_instruction="You are the KMP System Diagnostic AI. Return only the requested report concisely."
-                        )
+                        ),
                     )
                     if response:
-                        ai_diagnosis = response.text if hasattr(response, 'text') else str(response)
+                        ai_diagnosis = response.text if hasattr(response, "text") else str(response)
                         break
                 except Exception as ai_err:
                     print(f"AI Auto-Diagnosis failed on {m}: {ai_err}")
                     continue
 
-        # 3. 🟢 CRITICAL: Save to AI Command Logs Table and Commit Instantly
         try:
-            LogModel = getattr(models, 'AI_Command_Logs', getattr(models, 'AICommandLogs', None))
+            LogModel = getattr(models, "AI_Command_Logs", getattr(models, "AICommandLogs", None))
             if LogModel:
-                new_ai_log = LogModel(
-                    fnum=fnum_val,
-                    prompt=f"CRASH DIAGNOSTIC FOR {payload.page_name}: {payload.description} | CONSOLE: {json.dumps(payload.console_logs)}",
-                    response=ai_diagnosis,
-                    target_region="KMP HEADQUARTERS",
-                    target_station="KMP HEADQUARTERS"
+                db.add(
+                    LogModel(
+                        fnum=fnum_val,
+                        prompt=f"CRASH DIAGNOSTIC FOR {payload.page_name}: {payload.description} | CONSOLE: {json.dumps(payload.console_logs)}",
+                        response=ai_diagnosis,
+                        target_region="KMP HEADQUARTERS",
+                        target_station="KMP HEADQUARTERS",
+                    )
                 )
-                db.add(new_ai_log)
-                db.commit() # Commit log immediately so it is never lost
+                db.commit()
         except Exception as log_err:
             db.rollback()
             print(f"⚠️ Failed to commit AI Command Log: {log_err}")
@@ -898,48 +1177,49 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
             f"<hr/><p style='font-size: 11px; color: #64748b;'><strong>Raw Console Trace:</strong><br/>{json.dumps(payload.console_logs)}</p>"
         )
 
-        # 4. Attempt Admin Communication Dispatch (Isolated in its own try/except)
         try:
             import pytz
-            eat_tz = pytz.timezone("Africa/Nairobi")
-            uganda_now = datetime.now(eat_tz).replace(tzinfo=None)
-
-            AdminCommsModel = getattr(models, 'AdminCommunications', getattr(models, 'Admin_Communications', getattr(models, 'Admin_Communication', getattr(models, 'AdminCommunication', None))))
+            uganda_now = datetime.now(pytz.timezone("Africa/Nairobi")).replace(tzinfo=None)
+            AdminCommsModel = getattr(
+                models, "AdminCommunications",
+                getattr(models, "Admin_Communications", getattr(models, "Admin_Communication", getattr(models, "AdminCommunication", None))),
+            )
             if AdminCommsModel:
-                new_dispatch = AdminCommsModel(
-                    msg_ref=f"CRASH-{datetime.now().strftime('%Y%m%d%H%M%S')}-{fnum_val[:4]}",
-                    sender_fnum="SYSTEM_AUTO",
-                    sender_name="KMP AI DIAGNOSTICS",
-                    target_audience="ADMINS_ONLY",
-                    target_region="KMP HEADQUARTERS",
-                    target_fnum="ROLE:SUPER_ADMIN,ROLE:ADMIN,ROLE:SYSTEM_MANAGER",
-                    subject=f"⚠️ CRASH DETECTED: {payload.page_name} [{fnum_val}]",
-                    message=glitch_summary,
-                    message_type="TECHNICAL_GLITCH_ALERT",
-                    status="ACTIVE",
-                    created_at=uganda_now
+                db.add(
+                    AdminCommsModel(
+                        msg_ref=f"CRASH-{datetime.now().strftime('%Y%m%d%H%M%S')}-{fnum_val[:4]}",
+                        sender_fnum="SYSTEM_AUTO",
+                        sender_name="KMP AI DIAGNOSTICS",
+                        target_audience="ADMINS_ONLY",
+                        target_region="KMP HEADQUARTERS",
+                        target_fnum="ROLE:SUPER_ADMIN,ROLE:ADMIN,ROLE:SYSTEM_MANAGER",
+                        subject=f"⚠️ CRASH DETECTED: {payload.page_name} [{fnum_val}]",
+                        message=glitch_summary,
+                        message_type="TECHNICAL_GLITCH_ALERT",
+                        status="ACTIVE",
+                        created_at=uganda_now,
+                    )
                 )
-                db.add(new_dispatch)
                 db.commit()
         except Exception as comm_err:
             db.rollback()
             print(f"⚠️ Failed to dispatch Admin Communication alert: {comm_err}")
 
-        # 5. Dispatch email via hybrid_mailer background worker
         try:
             high_command_emails = [
-                email[0] for email in db.query(models.Users.email).filter(
+                email[0]
+                for email in db.query(models.Users.email).filter(
                     models.Users.is_approved == True,
                     models.Users.email.isnot(None),
-                    models.Users.role != 'REVOKED',
+                    models.Users.role != "REVOKED",
                     or_(
-                        models.Users.role.in_(['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN']),
-                        func.upper(models.Users.position).like('%KMP COMMANDER%'),
-                        func.upper(models.Users.position).like('%DEPUTY KMP COMMANDER%')
-                    )
-                ).all() if email[0] and "@" in email[0]
+                        models.Users.role.in_(["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]),
+                        func.upper(models.Users.position).like("%KMP COMMANDER%"),
+                        func.upper(models.Users.position).like("%DEPUTY KMP COMMANDER%"),
+                    ),
+                ).all()
+                if email[0] and "@" in email[0]
             ]
-            
             if high_command_emails:
                 email_html = f"""
                 <div style="font-family: Arial, sans-serif; padding: 20px; border: 1px solid #e2e8f0; border-radius: 8px;">
@@ -947,16 +1227,10 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
                     {glitch_summary}
                 </div>
                 """
-                send_email_background(
-                    high_command_emails,
-                    f"⚠️ CRASH DETECTED: {payload.page_name} [{fnum_val}]",
-                    email_html,
-                )
-
+                send_email_background(high_command_emails, f"⚠️ CRASH DETECTED: {payload.page_name} [{fnum_val}]", email_html)
         except Exception as mail_err:
-            print(f"❌ Failed to query or dispatch automated glitch alert email: {mail_err}")
+            print(f"❌ Failed to dispatch glitch alert email: {mail_err}")
 
-        # 6. Log System Activity
         try:
             record_neon_activity(
                 logs_db=logs_db,
@@ -964,27 +1238,23 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
                 action_type="REGISTER",
                 module="FRONTEND_TELEMETRY",
                 target_id="CRASH_REPORT",
-                changes_summary=f"Automated AI crash diagnostic generated for page [{payload.page_name}] and routed to High Command."
+                changes_summary=f"Automated AI crash diagnostic generated for [{payload.page_name}] and routed to High Command.",
             )
         except Exception as act_err:
             print(f"⚠️ Failed to record activity log: {act_err}")
-
     except Exception as e:
         print(f"🚨 Background Glitch Processor Critical Failure: {str(e)}")
     finally:
         db.close()
         logs_db.close()
 
+
 @router.post("/report-crash")
 async def report_client_crash(
     payload: CrashTelemetryPayload,
     background_tasks: BackgroundTasks,
-    request: Request = None
+    request: Request = None,
 ):
-    """
-    Receives frontend telemetry payloads immediately, freeing the client browser, 
-    and passes the data to the AI background worker for deep diagnostics and dispatch.
-    """
     try:
         fnum_val = "PUBLIC_VISITOR"
         if request:
@@ -1000,11 +1270,8 @@ async def report_client_crash(
                 except Exception:
                     pass
 
-        # Hand off the heavy AI diagnostics and DB writing to the background task
         background_tasks.add_task(process_and_diagnose_crash_bg, payload=payload, fnum_val=fnum_val)
-
         return {"status": "success", "message": "Crash telemetry received. AI diagnostics in progress."}
-    
     except Exception as e:
         print(f"🚨 Telemetry Receiver Failed: {str(e)}")
         return {"status": "error", "message": "Failed to queue crash telemetry."}

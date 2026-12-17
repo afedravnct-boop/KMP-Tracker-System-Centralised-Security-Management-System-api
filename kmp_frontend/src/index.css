@@ -659,40 +659,123 @@ body.readonly-observer-mode main .ql-container {
 }
 
 /* In Dark Mode: automatically adapt components that forgot dark:bg-* / dark:text-* */
-.dark .bg-white:not([class*="dark:bg-"]) {
-  background-color: #0f172a;
-  color: #f8fafc;
+.dark .bg-white:not([class*="dark:bg-"]):not(.a4-print-sheet),
+.dark .bg-gray-50:not([class*="dark:bg-"]),
+.dark .bg-slate-50:not([class*="dark:bg-"]) {
+  background-color: #0f172a !important;
+  color: #f8fafc !important;
 }
 
-.dark .bg-slate-50:not([class*="dark:bg-"]),
-.dark .bg-slate-100:not([class*="dark:bg-"]) {
-  background-color: #1e293b;
-  color: #f1f5f9;
+.dark .bg-gray-100:not([class*="dark:bg-"]),
+.dark .bg-slate-100:not([class*="dark:bg-"]),
+.dark .bg-gray-200:not([class*="dark:bg-"]),
+.dark .bg-slate-200:not([class*="dark:bg-"]) {
+  background-color: #1e293b !important;
+  color: #f1f5f9 !important;
 }
 
 .dark .border-slate-200:not([class*="dark:border-"]),
-.dark .border-slate-300:not([class*="dark:border-"]) {
-  border-color: #334155;
+.dark .border-slate-300:not([class*="dark:border-"]),
+.dark .border-gray-200:not([class*="dark:border-"]),
+.dark .border-gray-300:not([class*="dark:border-"]) {
+  border-color: #334155 !important;
 }
 
+.dark .text-black:not([class*="dark:text-"]),
 .dark .text-slate-900:not([class*="dark:text-"]),
 .dark .text-slate-800:not([class*="dark:text-"]),
-.dark .text-gray-900:not([class*="dark:text-"]) {
-  color: #f8fafc;
+.dark .text-gray-900:not([class*="dark:text-"]),
+.dark .text-gray-800:not([class*="dark:text-"]) {
+  color: #f8fafc !important;
 }
 
 .dark .text-slate-700:not([class*="dark:text-"]),
 .dark .text-slate-600:not([class*="dark:text-"]),
-.dark .text-gray-700:not([class*="dark:text-"]) {
-  color: #cbd5e1;
+.dark .text-gray-700:not([class*="dark:text-"]),
+.dark .text-gray-600:not([class*="dark:text-"]) {
+  color: #cbd5e1 !important;
 }
 
-/* ============================================================================
+.dark .text-slate-500:not([class*="dark:text-"]),
+.dark .text-gray-500:not([class*="dark:text-"]) {
+  color: #94a3b8 !important;
+}
+
+/* Force all search bars, inputs, selects & date pickers to stay readable in Dark Mode */
+.dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
+.dark select,
+.dark textarea {
+  background-color: #0f172a !important;
+  color: #f8fafc !important;
+  border-color: #475569 !important;
+}
+
+.dark input::placeholder,
+.dark textarea::placeholder {
+  color: #94a3b8 !important;
+  opacity: 1 !important;
+}
+
+.dark input:disabled,
+.dark select:disabled,
+.dark textarea:disabled {
+  background-color: #1e293b !important;
+  color: #94a3b8 !important;
+  border-color: #334155 !important;
+}
+
+/* Force all ledgers & tables to stay high-contrast in Dark Mode */
+.dark table {
+  color: #f1f5f9 !important;
+}
+
+.dark thead,
+.dark thead tr,
+.dark th {
+  background-color: #1e293b !important;
+  color: #f8fafc !important;
+  border-color: #334155 !important;
+}
+
+.dark tbody tr {
+  background-color: #0f172a;
+  border-color: #1e293b !important;
+}
+
+.dark td {
+  border-color: #1e293b !important;
+}
+
+/* ReactQuill editors in Dark Mode */
+.dark .ql-toolbar.ql-snow {
+  background-color: #1e293b !important;
+  border-color: #475569 !important;
+}
+
+.dark .ql-container.ql-snow {
+  background-color: #0f172a !important;
+  border-color: #475569 !important;
+  color: #f8fafc !important;
+}
+
+.dark .ql-snow .ql-stroke {
+  stroke: #cbd5e1 !important;
+}
+
+.dark .ql-snow .ql-fill {
+  fill: #cbd5e1 !important;
+}
+
+.dark .ql-snow .ql-picker {
+  color: #cbd5e1 !important;
+}
+ /* ============================================================================
    5. UNIVERSAL TABLE & STICKY HEADER CONTRAST
    ============================================================================ */
 table tbody tr {
   transition: background-color 0.12s ease;
 }
+
 
 table tbody tr:hover {
   background-color: var(--kmp-table-row-hover);

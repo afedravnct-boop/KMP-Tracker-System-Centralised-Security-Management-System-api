@@ -816,18 +816,20 @@ def update_user_access(
     if "is_approved" in payload:
         target_user.is_approved = payload["is_approved"]
 
-
-
     if "permissions" in payload:
         new_perms = payload["permissions"]
         if isinstance(new_perms, str):
-            try: new_perms = json.loads(new_perms)
-            except: new_perms = {}
+            try:
+                new_perms = json.loads(new_perms)
+            except Exception:
+                new_perms = {}
 
         current_perms = target_user.permissions or {}
         if isinstance(current_perms, str):
-            try: current_perms = json.loads(current_perms)
-            except: current_perms = {}
+            try:
+                current_perms = json.loads(current_perms)
+            except Exception:
+                current_perms = {}
 
         clearance_locks = current_perms.get("_clearance_locks", {})
         if not isinstance(clearance_locks, dict):
@@ -840,9 +842,9 @@ def update_user_access(
         for perm_key, new_val in new_perms.items():
             if perm_key.startswith("_"):
                 continue
-            
+
             old_val = current_perms.get(perm_key, False)
-            
+
             if old_val is True and new_val is False:
                 clearance_locks[perm_key] = {
                     "revoked_by_fnum": actor_fnum,
@@ -851,19 +853,19 @@ def update_user_access(
                     "timestamp": datetime.now(pytz.timezone('Africa/Nairobi')).isoformat()
                 }
                 append_user_audit_event(target_user, "PERMISSION_REVOKED", actor_fnum, f"Granular clearance '{perm_key}' was revoked/unchecked.")
-            
+
             elif old_val is False and new_val is True:
                 lock_info = clearance_locks.get(perm_key)
                 if lock_info:
                     lock_tier = lock_info.get("tier", 0)
                     locked_by_fnum = lock_info.get("revoked_by_fnum", "")
-                    
+
                     if "A/2408" in locked_by_fnum and not is_principal_super_admin:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
                             detail=f"Security Violation: Clearance '{perm_key}' was revoked by Principal Super Admin A/2408. No other administrator can reinstate it."
                         )
-                    
+
                     if actor_tier < lock_tier and not is_principal_super_admin:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
@@ -871,7 +873,6 @@ def update_user_access(
                         )
 
                 if perm_key in clearance_locks:
-
                     del clearance_locks[perm_key]
                 append_user_audit_event(target_user, "PERMISSION_REINSTATED", actor_fnum, f"Granular clearance '{perm_key}' was checked/reinstated.")
 
@@ -900,9 +901,23 @@ def update_user_access(
                 detail="Security Violation: Only Super Admins, Assistant Super Admins, or KMP High Command can grant AI Nominal Roll / Confidential HR query clearance."
             )
 
+        granting_eru_999 = (
+            new_perms.get("acc_eru_999") is True
+            and current_perms.get("acc_eru_999") is not True
+        )
+        if granting_eru_999 and not (
+            check_master_clearance(current_user)
+            or is_rpc_or_deputy_rpc(current_user)
+            or "ERU" in (current_user.position or "").upper()
+            or "999" in (current_user.position or "").upper()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Security Violation: Only Super Admins, KMP High Command, RPCs, or Commander ERU 999 can grant 999 ERU clearance."
+            )
+
         target_user.permissions = new_perms
         flag_modified(target_user, "permissions")
-
 
     db.commit()
 
@@ -2526,6 +2541,8 @@ def dispatch_lockup_compliance_alerts(
         ).all()
 
         target_fnums = [u.fnum.strip().upper() for u in recipients if u.fnum]
+        target_fnums.append(f"STATION:{stn}")
+
         target_emails = [u.email.strip() for u in recipients if u.email and "@" in u.email]
 
         subject = f"⚠️ COMPLIANCE ALERT: Daily Lock-up Census Overdue ({stn} — {today_dmy})"

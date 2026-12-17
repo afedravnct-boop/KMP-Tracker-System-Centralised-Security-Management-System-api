@@ -1,5 +1,6 @@
 # routers/eru_999.py
 import io
+import json
 import re
 from datetime import date as dt_date, datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -11,13 +12,25 @@ import pytz
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import database, models
 from app.database import get_logs_db
+from routers.activity_logger import record_neon_activity
 
 router = APIRouter(prefix="/api/v1/eru-999", tags=["999 ERU"])
+
+ERU_REPORT_CATEGORIES: List[str] = [
+    "ACCIDENT CASUALTY EVACUATION",
+    "CRIMINAL ACTIVITY",
+    "FIRE",
+    "PUBLIC DISORDER",
+    "TERRITORIAL SUPPORT",
+    "ESCORT DUTY",
+    "MEDICAL EVACUATION",
+    "FALSE ALARM",
+]
 
 REGIONAL_UNITS: Dict[str, List[str]] = {
     "KMP NORTH": [
@@ -55,6 +68,95 @@ def _current_user_dep(
     import auth as auth_module
 
     return auth_module.get_current_user(request=request, token=None, db=db, logs_db=logs_db)
+
+
+def _format_account_actor(user: models.Users) -> str:
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    rank = str(getattr(user, "rank", "") or "").strip().upper()
+    name = str(getattr(user, "name", "") or "").strip().upper()
+    parts = [p for p in (fnum, rank, name) if p]
+    return " ".join(parts) if parts else "999_ERU"
+
+
+def _can_access_eru_999(user: models.Users) -> bool:
+    if not user:
+        return False
+
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    stn = str(getattr(user, "station", "") or "").strip().upper()
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+
+    perms = getattr(user, "permissions", None) or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
+    if not isinstance(perms, dict):
+        perms = {}
+
+    if perms.get("acc_eru_999") is True:
+        return True
+
+    # 1. Super Admin & Assistant Super Admin
+    if role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}:
+        return True
+
+    # 2. RPCs & Deputy RPCs
+    if role in {"RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER"}:
+        return True
+    if any(kw in pos for kw in ("RPC", "D/RPC", "DEP RPC", "DEPUTY RPC", "REGIONAL COMMANDER", "DEPUTY COMMANDER")):
+        return True
+
+    # 3. Commander KMP, Deputy Commander KMP, Admin KMP, Operations KMP
+    if any(
+        kw in pos
+        for kw in (
+            "KMP COMMANDER",
+            "DEPUTY KMP COMMANDER",
+            "COMD KMP",
+            "DEPUTY COMD KMP",
+            "KMP ADMIN",
+            "ADMIN KMP",
+            "KMP OPERATIONS",
+            "OPERATIONS KMP",
+            "KMP OPS",
+            "DIRECTOR OPS",
+            "DIRECTOR OPERATIONS",
+        )
+    ):
+        return True
+
+    # 4. Commander ERU 999 & ERU Regional Personnel
+    if any("999" in field or "ERU" in field for field in (role, pos, stn, fnum)):
+        return True
+
+    return False
+
+
+def _require_eru_999_access(user: models.Users) -> None:
+    if not _can_access_eru_999(user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Clearance Denied: 999 ERU is restricted to ERU Regional Personnel, Commander ERU 999, "
+                "KMP Command/Admin/Operations, RPCs/Deputy RPCs, and Super Admins."
+            ),
+        )
+
+
+def _normalize_category(raw_cat: Optional[str]) -> str:
+    val = str(raw_cat or "").strip().upper()
+    if not val:
+        return "CRIMINAL ACTIVITY"
+    aliases = {
+        "ACCIDENT CAUSUALITY EVACUATION": "ACCIDENT CASUALTY EVACUATION",
+        "ACCIDENT CASUALITY EVACUATION": "ACCIDENT CASUALTY EVACUATION",
+        "ACCIDENT EVACUATION": "ACCIDENT CASUALTY EVACUATION",
+    }
+    val = aliases.get(val, val)
+    return val if val in ERU_REPORT_CATEGORIES else val
 
 
 def normalize_actual_time(raw_val: Optional[str]) -> str:
@@ -136,6 +238,7 @@ class Eru999Create(BaseModel):
     date: Optional[str] = None
     time_of_reporting: str
     eru_ref: Optional[str] = None
+    category: str = "CRIMINAL ACTIVITY"
     incident: str
     place_location: str
     response_time: str  # Actual time e.g. 1335hrs
@@ -146,10 +249,26 @@ class Eru999Create(BaseModel):
     patrol_vehicle: Optional[str] = None
 
 
+class Eru999Update(BaseModel):
+    date: Optional[str] = None
+    time_of_reporting: Optional[str] = None
+    eru_ref: Optional[str] = None
+    category: Optional[str] = None
+    incident: Optional[str] = None
+    place_location: Optional[str] = None
+    response_time: Optional[str] = None
+    action_taken: Optional[str] = None
+    responsible_officer: Optional[str] = None
+    region: Optional[str] = None
+    unit: Optional[str] = None
+    patrol_vehicle: Optional[str] = None
+
+
 def _filter_eru_rows(
     db: Session,
     region: Optional[str] = None,
     unit: Optional[str] = None,
+    category: Optional[str] = None,
     period: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
@@ -159,12 +278,16 @@ def _filter_eru_rows(
 
     reg_clean = str(region or "").strip().upper()
     unit_clean = str(unit or "").strip().upper()
+    cat_clean = str(category or "").strip().upper()
 
     if reg_clean and reg_clean not in ("ALL", "ALL REGIONS"):
         q = q.filter(func.upper(models.Eru999Incident.region) == reg_clean)
 
     if unit_clean and unit_clean not in ("ALL", "ALL UNITS", "ALL STATIONS"):
         q = q.filter(func.upper(models.Eru999Incident.unit) == unit_clean)
+
+    if cat_clean and cat_clean not in ("ALL", "ALL CATEGORIES") and hasattr(models.Eru999Incident, "category"):
+        q = q.filter(func.upper(models.Eru999Incident.category) == _normalize_category(cat_clean))
 
     rows = q.order_by(models.Eru999Incident.id.desc()).limit(3000).all()
 
@@ -203,6 +326,7 @@ def _filter_eru_rows(
                 str(r.date or ""),
                 str(r.time_of_reporting or ""),
                 str(r.eru_ref or ""),
+                str(getattr(r, "category", "") or ""),
                 str(r.incident or ""),
                 str(r.place_location or ""),
                 str(r.response_time or ""),
@@ -210,6 +334,7 @@ def _filter_eru_rows(
                 str(r.responsible_officer or ""),
                 str(r.region or ""),
                 str(r.unit or ""),
+                str(getattr(r, "entered_by", "") or r.recorded_by or ""),
             ]).upper()
             if search_q not in hay:
                 continue
@@ -223,12 +348,14 @@ def _serialize_eru_row(row: models.Eru999Incident, sn_index: int) -> Dict[str, A
     rep_str = str(row.time_of_reporting or "").strip()
     arr_str = str(row.response_time or "").strip()
     mins = row.response_minutes if row.response_minutes is not None else calculate_response_minutes(rep_str, arr_str)
+    entered_by_val = getattr(row, "entered_by", None) or row.recorded_by or ""
     return {
         "id": row.id,
         "sn": row.sn or sn_index,
         "date": row.date,
         "time_of_reporting": rep_str,
         "eru_ref": row.eru_ref,
+        "category": _normalize_category(getattr(row, "category", None)),
         "incident": row.incident,
         "place_location": row.place_location,
         "response_time": arr_str,
@@ -240,15 +367,20 @@ def _serialize_eru_row(row: models.Eru999Incident, sn_index: int) -> Dict[str, A
         "unit": row.unit or "",
         "patrol_vehicle": row.patrol_vehicle or "",
         "recorded_by": row.recorded_by or "",
+        "entered_by": entered_by_val,
+        "last_updated_by": getattr(row, "last_updated_by", None) or "",
         "created_at": row.created_at.isoformat() if getattr(row, "created_at", None) else None,
+        "updated_at": row.updated_at.isoformat() if getattr(row, "updated_at", None) else None,
     }
 
 
 @router.get("/units")
 def get_999_regional_units(current_user: models.Users = Depends(_current_user_dep)):
+    _require_eru_999_access(current_user)
     return {
         "regions": list(REGIONAL_UNITS.keys()),
         "units_by_region": REGIONAL_UNITS,
+        "categories": ERU_REPORT_CATEGORIES,
     }
 
 
@@ -260,6 +392,7 @@ def get_next_eru_reference(
     db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(_current_user_dep),
 ):
+    _require_eru_999_access(current_user)
     clean_date = (date or _eat_now_naive().strftime("%d/%m/%Y")).strip()
     return {
         "eru_ref": _derive_next_eru_ref(db, region or "KMP HEADQUARTERS", unit or "999", clean_date),
@@ -271,6 +404,7 @@ def get_next_eru_reference(
 def get_999_eru_metrics(
     region: Optional[str] = Query(default=None),
     unit: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
     period: Optional[str] = Query(default="30_DAYS"),
     date_from: Optional[str] = Query(default=None),
     date_to: Optional[str] = Query(default=None),
@@ -278,22 +412,28 @@ def get_999_eru_metrics(
     db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(_current_user_dep),
 ):
-    rows = _filter_eru_rows(db, region=region, unit=unit, period=period, date_from=date_from, date_to=date_to, search=search)
+    _require_eru_999_access(current_user)
+    rows = _filter_eru_rows(
+        db,
+        region=region,
+        unit=unit,
+        category=category,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+    )
     today_str = _eat_now_naive().strftime("%d/%m/%Y")
 
     durations: List[int] = []
-    accident_count = 0
-    crime_count = 0
+    category_counts: Dict[str, int] = {c: 0 for c in ERU_REPORT_CATEGORIES}
     today_count = 0
 
     for r in rows:
         if str(r.date or "").strip() == today_str:
             today_count += 1
-        inc_up = str(r.incident or "").upper()
-        if "ACCIDENT" in inc_up or "TRAFFIC" in inc_up:
-            accident_count += 1
-        else:
-            crime_count += 1
+        cat_val = _normalize_category(getattr(r, "category", None))
+        category_counts[cat_val] = category_counts.get(cat_val, 0) + 1
 
         mins = r.response_minutes if r.response_minutes is not None else calculate_response_minutes(r.time_of_reporting, r.response_time)
         if mins is not None:
@@ -305,10 +445,12 @@ def get_999_eru_metrics(
     return {
         "total_incidents": len(rows),
         "today_incidents": today_count,
-        "crime_scene_dispatches": crime_count,
-        "accident_scene_dispatches": accident_count,
+        "crime_scene_dispatches": category_counts.get("CRIMINAL ACTIVITY", 0),
+        "accident_scene_dispatches": category_counts.get("ACCIDENT CASUALTY EVACUATION", 0),
+        "false_alarms": category_counts.get("FALSE ALARM", 0),
         "avg_response_minutes": avg_mins,
         "fastest_response_minutes": fastest_mins,
+        "by_category": category_counts,
     }
 
 
@@ -316,6 +458,7 @@ def get_999_eru_metrics(
 def list_999_eru_incidents(
     region: Optional[str] = Query(default=None),
     unit: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
     period: Optional[str] = Query(default="30_DAYS"),
     date_from: Optional[str] = Query(default=None),
     date_to: Optional[str] = Query(default=None),
@@ -323,7 +466,17 @@ def list_999_eru_incidents(
     db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(_current_user_dep),
 ):
-    rows = _filter_eru_rows(db, region=region, unit=unit, period=period, date_from=date_from, date_to=date_to, search=search)
+    _require_eru_999_access(current_user)
+    rows = _filter_eru_rows(
+        db,
+        region=region,
+        unit=unit,
+        category=category,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+    )
     return [_serialize_eru_row(r, idx + 1) for idx, r in enumerate(rows)]
 
 
@@ -331,8 +484,10 @@ def list_999_eru_incidents(
 def create_999_eru_incident(
     payload: Eru999Create,
     db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(_current_user_dep),
 ):
+    _require_eru_999_access(current_user)
     clean_date = str(payload.date or _eat_now_naive().strftime("%d/%m/%Y")).strip()
     rep_actual = normalize_actual_time(payload.time_of_reporting)
     arr_actual = normalize_actual_time(payload.response_time)
@@ -351,17 +506,21 @@ def create_999_eru_incident(
 
     reg_val = str(payload.region or current_user.region or "KMP HEADQUARTERS").strip().upper()
     unit_val = str(payload.unit or current_user.station or "999 CENTRAL").strip().upper()
+    cat_val = _normalize_category(payload.category)
     ref_val = str(payload.eru_ref or "").strip().upper() or _derive_next_eru_ref(db, reg_val, unit_val, clean_date)
 
     calc_mins = calculate_response_minutes(rep_actual, arr_actual)
-
     next_sn = (db.query(func.coalesce(func.max(models.Eru999Incident.sn), 0)).scalar() or 0) + 1
+
+    actor_label = _format_account_actor(current_user)
+    fnum_upper = str(getattr(current_user, "fnum", "") or "999_ERU").strip().upper()
 
     entry = models.Eru999Incident(
         sn=int(next_sn),
         date=clean_date,
         time_of_reporting=rep_actual,
         eru_ref=ref_val,
+        category=cat_val,
         incident=str(payload.incident).strip(),
         place_location=str(payload.place_location).strip(),
         response_time=arr_actual,
@@ -371,23 +530,105 @@ def create_999_eru_incident(
         region=reg_val,
         unit=unit_val,
         patrol_vehicle=str(payload.patrol_vehicle or "").strip().upper() or None,
-        recorded_by=str(getattr(current_user, "fnum", "") or "999_ERU").strip().upper(),
+        recorded_by=fnum_upper,
+        entered_by=actor_label,
+        last_updated_by=actor_label,
     )
 
     try:
         db.add(entry)
         db.commit()
         db.refresh(entry)
+
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=fnum_upper,
+            action_type="REGISTER",
+            module="ERU_999",
+            target_id=ref_val,
+            changes_summary=f"{actor_label} logged 999 ERU [{cat_val}] incident ({ref_val}) at {payload.place_location}.",
+        )
         return _serialize_eru_row(entry, int(next_sn))
     except Exception as exc:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to save 999 ERU entry: {str(exc)}")
 
 
+@router.put("/incidents/{incident_id}")
+def update_999_eru_incident(
+    incident_id: int,
+    payload: Eru999Update,
+    db: Session = Depends(database.get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(_current_user_dep),
+):
+    _require_eru_999_access(current_user)
+
+    entry = db.query(models.Eru999Incident).filter(models.Eru999Incident.id == incident_id).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="999 ERU incident record not found.")
+
+    old_category = getattr(entry, "category", "CRIMINAL ACTIVITY")
+
+    if payload.date is not None and str(payload.date).strip():
+        entry.date = str(payload.date).strip()
+    if payload.eru_ref is not None and str(payload.eru_ref).strip():
+        entry.eru_ref = str(payload.eru_ref).strip().upper()
+    if payload.category is not None:
+        entry.category = _normalize_category(payload.category)
+    if payload.incident is not None and str(payload.incident).strip():
+        entry.incident = str(payload.incident).strip()
+    if payload.place_location is not None and str(payload.place_location).strip():
+        entry.place_location = str(payload.place_location).strip()
+    if payload.action_taken is not None and str(payload.action_taken).strip():
+        entry.action_taken = str(payload.action_taken).strip()
+    if payload.responsible_officer is not None and str(payload.responsible_officer).strip():
+        entry.responsible_officer = str(payload.responsible_officer).strip()
+    if payload.region is not None and str(payload.region).strip():
+        entry.region = str(payload.region).strip().upper()
+    if payload.unit is not None and str(payload.unit).strip():
+        entry.unit = str(payload.unit).strip().upper()
+    if payload.patrol_vehicle is not None:
+        entry.patrol_vehicle = str(payload.patrol_vehicle).strip().upper() or None
+
+    if payload.time_of_reporting is not None and str(payload.time_of_reporting).strip():
+        entry.time_of_reporting = normalize_actual_time(payload.time_of_reporting)
+    if payload.response_time is not None and str(payload.response_time).strip():
+        entry.response_time = normalize_actual_time(payload.response_time)
+
+    entry.response_minutes = calculate_response_minutes(entry.time_of_reporting, entry.response_time)
+
+    actor_label = _format_account_actor(current_user)
+    fnum_upper = str(getattr(current_user, "fnum", "") or "999_ERU").strip().upper()
+    entry.last_updated_by = actor_label
+    entry.updated_at = _eat_now_naive()
+
+    try:
+        db.commit()
+        db.refresh(entry)
+
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=fnum_upper,
+            action_type="UPDATE",
+            module="ERU_999",
+            target_id=entry.eru_ref,
+            changes_summary=(
+                f"{actor_label} updated 999 ERU entry ({entry.eru_ref}). "
+                f"Category: {old_category} -> {entry.category}."
+            ),
+        )
+        return _serialize_eru_row(entry, entry.sn or entry.id)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to update 999 ERU entry: {str(exc)}")
+
+
 @router.get("/export")
 def export_999_eru_xlsx(
     region: Optional[str] = Query(default=None),
     unit: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
     period: Optional[str] = Query(default="ALL"),
     date_from: Optional[str] = Query(default=None),
     date_to: Optional[str] = Query(default=None),
@@ -395,18 +636,31 @@ def export_999_eru_xlsx(
     db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(_current_user_dep),
 ):
-    rows = _filter_eru_rows(db, region=region, unit=unit, period=period, date_from=date_from, date_to=date_to, search=search)
+    _require_eru_999_access(current_user)
+    rows = _filter_eru_rows(
+        db,
+        region=region,
+        unit=unit,
+        category=category,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+    )
 
     headers = [
         "SN",
         "DATE",
         "TIME OF REPORTING INCIDENT",
         "ERU REFERENCE",
+        "REPORT CATEGORY",
         "INCIDENT",
         "PLACE/LOCATION",
         "RESPONSE TIME",
         "ACTION TAKEN",
         "RESPONSIBLE OFFICER",
+        "ENTERED BY",
+        "LAST UPDATED BY",
     ]
 
     wb = openpyxl.Workbook()
@@ -428,16 +682,19 @@ def export_999_eru_xlsx(
             r.date or "",
             r.time_of_reporting or "",
             r.eru_ref or "",
+            _normalize_category(getattr(r, "category", None)),
             r.incident or "",
             r.place_location or "",
             format_response_display(r.response_time, mins),
             r.action_taken or "",
             r.responsible_officer or "",
+            getattr(r, "entered_by", None) or r.recorded_by or "",
+            getattr(r, "last_updated_by", None) or "",
         ])
         for col_idx in range(1, len(headers) + 1):
             ws.cell(row=ws.max_row, column=col_idx).alignment = Alignment(vertical="top", wrap_text=True)
 
-    col_widths = {1: 8, 2: 14, 3: 24, 4: 26, 5: 28, 6: 28, 7: 22, 8: 45, 9: 28}
+    col_widths = {1: 8, 2: 14, 3: 24, 4: 26, 5: 26, 6: 28, 7: 28, 8: 22, 9: 45, 10: 28, 11: 28, 12: 28}
     for c_idx, width in col_widths.items():
         ws.column_dimensions[get_column_letter(c_idx)].width = width
 

@@ -1,4 +1,4 @@
-# routers/admin_communications.py
+# routers/admin_communication.py
 import os
 import re
 import asyncio
@@ -883,7 +883,7 @@ def _build_base_visibility_conditions(CommModel, current_user):
 
 @router.get("/Admin_Communication")
 @router.get("/communications")
-def get_admin_communications(
+def get_admin_communication(
     search: Optional[str] = Query(default=None),
     start_date: Optional[str] = None, 
     end_date: Optional[str] = None,

@@ -38,6 +38,55 @@ const isStationEquivalent = (statA, statB) => {
   return cleanA === cleanB && cleanA.length > 0;
 };
 
+const hasDefaultEru999Access = (user) => {
+  if (!user) return false;
+  const role = stripHtmlTags(user.role || '').trim().toUpperCase();
+  const pos = stripHtmlTags(user.position || '').trim().toUpperCase();
+  const stn = stripHtmlTags(user.station || '').trim().toUpperCase();
+  const fnum = stripHtmlTags(user.fnum || '').trim().toUpperCase();
+
+  if (['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role)) return true;
+  if (
+    ['RPC', 'DEPUTY_RPC', 'D_RPC', 'DEPUTY COMMANDER'].includes(role) ||
+    pos.includes('RPC') ||
+    pos.includes('REGIONAL COMMANDER') ||
+    pos.includes('DEPUTY COMMANDER')
+  ) return true;
+  if (
+    pos.includes('KMP COMMANDER') ||
+    pos.includes('DEPUTY KMP COMMANDER') ||
+    pos.includes('COMD KMP') ||
+    pos.includes('KMP ADMIN') ||
+    pos.includes('ADMIN KMP') ||
+    pos.includes('KMP OPERATIONS') ||
+    pos.includes('OPERATIONS KMP') ||
+    pos.includes('KMP OPS') ||
+    pos.includes('DIRECTOR OPS') ||
+    pos.includes('DIRECTOR OPERATIONS')
+  ) return true;
+  if ([role, pos, stn, fnum].some((f) => f.includes('999') || f.includes('ERU'))) return true;
+
+  return false;
+};
+
+const canGrantEru999Clearance = (actor) => {
+  if (!actor) return false;
+  const role = stripHtmlTags(actor.role || '').trim().toUpperCase();
+  const pos = stripHtmlTags(actor.position || '').trim().toUpperCase();
+  const fnum = stripHtmlTags(actor.fnum || '').trim().toUpperCase();
+  return (
+    ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'RPC', 'DEPUTY_RPC', 'D_RPC', 'DEPUTY COMMANDER'].includes(role) ||
+    fnum.includes('A/2408') ||
+    pos.includes('KMP COMMANDER') ||
+    pos.includes('DEPUTY KMP COMMANDER') ||
+    pos.includes('KMP ADMIN') ||
+    pos.includes('RPC') ||
+    pos.includes('ERU') ||
+    pos.includes('999')
+  );
+};
+
+
 const SignupDossierModal = ({ user, onClose, isProcessingAction, handleRejectUser, handleApproveUser, handleRegrantAccess, handlePermanentDelete, isSuperAdmin, isReadOnlyObserver }) => {
   if (!user) return null;
   const isRevoked = user.role === 'REVOKED' || user.is_approved === false;
@@ -290,7 +339,13 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
               {CLEARANCE_MATRIX_COLS.map((col) => {
                 const key = col.key;
                 const label = col.label;
-                const isChecked = userPerms[key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(user.role) || Boolean(userPerms[key])) : false;
+                const isEruCol = key === 'acc_eru_999';
+                const hasDefaultEru = isEruCol && hasDefaultEru999Access(user);
+                const canManageEru = canGrantEru999Clearance(currentUser);
+
+                const isChecked = isEruCol
+                  ? (hasDefaultEru || Boolean(userPerms[key]))
+                  : (userPerms[key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(user.role) || Boolean(userPerms[key])) : false);
                 
                 const lockInfo = clearanceLocks[key];
                 const isLockedByApex = lockInfo && lockInfo.revoked_by_fnum?.includes("A/2408");
@@ -300,8 +355,7 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
                 const isOpenCol = key === 'global_open';
                 const isAiHrCol = key === 'ai_hr_access' || key === 'ai_hr_confidential';
                 const isMutuallyDisabled = (isObserverCol && Boolean(userPerms.global_open)) || (isOpenCol && Boolean(userPerms.global_observer));
-                const isDisabled = isSelf || isMutuallyDisabled || (isOpenCol && !isPrincipalSuperAdmin) || (isAiHrCol && !isHighCommandAiController);
-
+                const isDisabled = isSelf || isMutuallyDisabled || hasDefaultEru || (isOpenCol && !isPrincipalSuperAdmin) || (isAiHrCol && !isHighCommandAiController) || (isEruCol && !canManageEru);
 
                 return (
                   <div 
@@ -329,7 +383,7 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
                     </div>
                     <div className="flex items-center justify-between pt-1 border-t border-slate-200/60 text-[9px]">
                       <span className={isChecked ? 'text-emerald-700 font-bold' : 'text-slate-400 font-medium'}>
-                        {isChecked ? 'GRANTED' : 'REVOKED'}
+                        {hasDefaultEru ? 'EXPRESS DEFAULT' : isChecked ? 'GRANTED' : 'REVOKED'}
                       </span>
                       {isLockedByApex && <Lock size={10} className="text-red-600" title="Locked by A/2408" />}
                     </div>
@@ -1059,8 +1113,12 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     if (!targetUser || !canControlTargetUser(targetUser)) return alert("SECURITY OVERRIDE DENIED: Insufficient clearance.");
 
     const newPermissions = { ...(targetUser.permissions || {}) };
-    CLEARANCE_MATRIX_COLS.forEach(col => { newPermissions[col.key] = setAllToTrue; });
-    setAllSystemUsers(allSystemUsers.map(u => u.fnum === cleanFnum ? { ...u, permissions: newPermissions } : u));
+    const canManageEru = canGrantEru999Clearance(currentUser);
+    CLEARANCE_MATRIX_COLS.forEach(col => {
+      if (col.key === 'acc_eru_999' && (!canManageEru || hasDefaultEru999Access(targetUser))) return;
+      newPermissions[col.key] = setAllToTrue;
+    });
+
 
     try {
       await authFetch(`/api/v1/admin/users/${encodeURIComponent(cleanFnum.trim())}/access`, {
@@ -1706,6 +1764,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                           const r = (u.role || '').toUpperCase();
                           if (r === 'SUPER_ADMIN' || r === 'ASSISTANT_SUPER_ADMIN') return true;
                           const p = u.permissions || {};
+                          if (col.key === 'acc_eru_999') return hasDefaultEru999Access(u) || Boolean(p[col.key]);
                           return p[col.key] !== false && (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key]));
                         });
 
@@ -1716,8 +1775,8 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                                 {col.label}
                               </div>
                               {isSuperAdmin && !isReadOnlyObserver && (
-                                <input 
-                                  type="checkbox" 
+                                <input
+                                  type="checkbox"
                                   checked={allChecked}
                                   title={`Toggle entire column [${col.label}] for all users`}
                                   onChange={(e) => handleToggleEntireColumn(col.key, e.target.checked)}
@@ -1729,6 +1788,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                         );
                       })}
                     </tr>
+
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-medium text-slate-700 dark:text-slate-300">
                     {filteredSystemUsers.map(u => {
@@ -1788,16 +1848,22 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                             const isObserverCol = col.key === 'global_observer';
                             const isOpenCol = col.key === 'global_open';
                             const isAiHrCol = col.key === 'ai_hr_access' || col.key === 'ai_hr_confidential';
+                            const isEruCol = col.key === 'acc_eru_999';
+                            const hasDefaultEru = isEruCol && hasDefaultEru999Access(u);
+                            const canManageEru = canGrantEru999Clearance(currentUser);
                             const isMutuallyDisabled = (isObserverCol && Boolean(p.global_open)) || (isOpenCol && Boolean(p.global_observer));
-                            const isDisabled = isSelf || isMutuallyDisabled || !canModifyThisUser || isReadOnlyObserver || (isOpenCol && !isSuperAdmin) || (isAiHrCol && !isHighCommandAiController);
-
+                            const isDisabled = isSelf || isMutuallyDisabled || !canModifyThisUser || isReadOnlyObserver || hasDefaultEru || (isOpenCol && !isSuperAdmin) || (isAiHrCol && !isHighCommandAiController) || (isEruCol && !canManageEru);
+                            const isColChecked = isEruCol
+                              ? (hasDefaultEru || Boolean(p[col.key]))
+                              : (p[col.key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key])) : false);
 
                             return (
                               <td key={idx} className="p-2 text-center border-l border-slate-100 dark:border-slate-800 w-20 min-w-[80px]">
                                 <input 
                                   type="checkbox" 
-                                  checked={p[col.key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key])) : false} 
+                                  checked={isColChecked} 
                                   disabled={isDisabled}
+                                  title={hasDefaultEru ? 'Express Default 999 ERU Access' : col.label}
                                   onChange={e => handleGranularPermissionChange(u.fnum, col.key, e.target.checked)} 
                                   className={`w-3.5 h-3.5 rounded ${isDisabled ? 'opacity-30 cursor-not-allowed' : 'cursor-pointer'} accent-blue-600`} 
                                 />
@@ -2261,12 +2327,17 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                         <span className="text-[9px] font-extrabold uppercase tracking-wider text-slate-400 block">Scoped Acting Powers Checklist:</span>
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[10px]">
                           {CLEARANCE_MATRIX_COLS.map(col => {
-                            const isChecked = uPerms[col.key] === true;
+                            const isEruCol = col.key === 'acc_eru_999';
+                            const hasDefaultEru = isEruCol && hasDefaultEru999Access(u);
+                            const isEruLocked = isEruCol && (hasDefaultEru || !canGrantEru999Clearance(currentUser));
+                            const isChecked = hasDefaultEru || uPerms[col.key] === true;
                             return (
-                              <label key={col.key} className="flex items-center space-x-1.5 cursor-pointer text-slate-300 hover:text-white truncate">
+                              <label key={col.key} className={`flex items-center space-x-1.5 text-slate-300 truncate ${isEruLocked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer hover:text-white'}`}>
                                 <input 
                                   type="checkbox"
                                   checked={isChecked}
+                                  disabled={isEruLocked}
+
                                   onChange={async (e) => {
                                     const nextPerms = { ...uPerms, [col.key]: e.target.checked, can_approve: true };
                                     

@@ -749,13 +749,14 @@ class Eru999Incident(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     sn = Column(Integer, index=True, nullable=True)
-    date = Column(String(20), index=True, nullable=False)                 # DD/MM/YYYY
-    time_of_reporting = Column(String(20), nullable=False)               # e.g. 1310hrs
-    eru_ref = Column(String(100), index=True, nullable=False)            # ERU reference
-    incident = Column(String(255), nullable=False)                       # Crime scene, accident scene, etc.
-    place_location = Column(String(255), nullable=False)                 # Place / location
-    response_time = Column(String(20), nullable=False)                   # Actual arrival time e.g. 1335hrs
-    response_minutes = Column(Integer, nullable=True)                    # Auto-calculated minutes to scene
+    date = Column(String(20), index=True, nullable=False)
+    time_of_reporting = Column(String(20), nullable=False)
+    eru_ref = Column(String(100), index=True, nullable=False)
+    category = Column(String(100), index=True, nullable=False, default="CRIMINAL ACTIVITY")
+    incident = Column(String(255), nullable=False)
+    place_location = Column(String(255), nullable=False)
+    response_time = Column(String(20), nullable=False)
+    response_minutes = Column(Integer, nullable=True)
     action_taken = Column(Text, nullable=False)
     responsible_officer = Column(String(255), nullable=False)
 
@@ -763,7 +764,10 @@ class Eru999Incident(Base):
     unit = Column(String(120), index=True, nullable=True)
     patrol_vehicle = Column(String(100), nullable=True)
     recorded_by = Column(String(160), nullable=True)
+    entered_by = Column(String(255), nullable=True)
+    last_updated_by = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=get_eat_time, nullable=False)
+    updated_at = Column(DateTime, nullable=True)
 
 
 Eru999Incidents = Eru999Incident

@@ -490,6 +490,14 @@ try:
                 ADD COLUMN IF NOT EXISTS officer_rank VARCHAR(32),
                 ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
         """))
+        conn.execute(text("""
+            ALTER TABLE IF EXISTS eru_999_incidents
+                ADD COLUMN IF NOT EXISTS category VARCHAR(100) DEFAULT 'CRIMINAL ACTIVITY',
+                ADD COLUMN IF NOT EXISTS entered_by VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS last_updated_by VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP;
+        """))
+
 except Exception as e:
     print(f"Startup metadata notice: {e}")
 

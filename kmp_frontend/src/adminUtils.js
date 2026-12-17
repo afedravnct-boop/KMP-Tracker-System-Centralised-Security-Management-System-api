@@ -106,7 +106,8 @@ export const CLEARANCE_MATRIX_COLS = [
   { key: 'export_data', label: 'Master Export', color: 'red', bg: 'bg-red-50/50' },
   { key: 'export_logs', label: 'Export Logs', color: 'red', bg: 'bg-red-50/50' },
   { key: 'acc_documents_download', label: 'Documents Download', color: 'indigo', bg: 'bg-indigo-50/50' },
-  { key: 'acc_exhibits', label: 'Impounded Fleet & Exhibits', color: 'emerald', bg: 'bg-emerald-50/50' }
+  { key: 'acc_exhibits', label: 'Impounded Fleet & Exhibits', color: 'emerald', bg: 'bg-emerald-50/50' },
+{ key: 'acc_eru_999', label: '999 ERU' }
 ];
 
 // 🟢 Enforces Force/File Number first, followed by Rank and Name

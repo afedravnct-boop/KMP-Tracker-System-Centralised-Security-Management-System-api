@@ -195,6 +195,38 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
   );
 };
 
+const hasDefaultEru999Access = (user) => {
+  if (!user) return false;
+  const role = String(user.role || '').trim().toUpperCase();
+  const pos = String(user.position || '').trim().toUpperCase();
+  const stn = String(user.station || '').trim().toUpperCase();
+  const fnum = String(user.fnum || '').trim().toUpperCase();
+
+  if (['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role)) return true;
+  if (
+    ['RPC', 'DEPUTY_RPC', 'D_RPC', 'DEPUTY COMMANDER'].includes(role) ||
+    pos.includes('RPC') ||
+    pos.includes('REGIONAL COMMANDER') ||
+    pos.includes('DEPUTY COMMANDER')
+  ) return true;
+  if (
+    pos.includes('KMP COMMANDER') ||
+    pos.includes('DEPUTY KMP COMMANDER') ||
+    pos.includes('COMD KMP') ||
+    pos.includes('KMP ADMIN') ||
+    pos.includes('ADMIN KMP') ||
+    pos.includes('KMP OPERATIONS') ||
+    pos.includes('OPERATIONS KMP') ||
+    pos.includes('KMP OPS') ||
+    pos.includes('DIRECTOR OPS') ||
+    pos.includes('DIRECTOR OPERATIONS')
+  ) return true;
+  if ([role, pos, stn, fnum].some((f) => f.includes('999') || f.includes('ERU'))) return true;
+
+  return false;
+};
+
+
 const canAccessChargeOfficeHandover = (user) => {
   if (!user) return false;
   const role = String(user.role || '').trim().toUpperCase();
@@ -2860,7 +2892,9 @@ if (forceReload) {
               currentUser={currentUser} 
               canViewGlobal={canViewGlobal}
               onBack={() => handlePageChange('home')}
+              onNavigate={handlePageChange}
             />
+
           </ErrorBoundary>
         ) : (
           <HomeDashboard currentUser={currentUser} setCurrentPage={handlePageChange} />
@@ -3216,8 +3250,10 @@ if (forceReload) {
         <SystemAssistant 
           currentUser={currentUser} 
           canViewGlobal={canViewGlobalJurisdiction(currentUser)} 
+          onNavigate={handlePageChange}
           onClose={() => {}} 
         />
+
       </DashboardLayout>
 
       <WorkspaceSecurityCurtain

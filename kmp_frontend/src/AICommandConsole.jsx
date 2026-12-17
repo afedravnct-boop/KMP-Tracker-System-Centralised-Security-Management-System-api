@@ -108,18 +108,47 @@ const matchKnownError = (logText) => {
   return { matched: false };
 };
 
-const renderCleanAiMessage = (rawText) => {
+const OPEN_ROUTE_LABELS = {
+  eru_999: 'Open 999 ERU',
+  charge_office_handover: 'Open Charge Office Handover',
+  'lockup-matrix': 'Open Daily Lock-up Matrix',
+  reports: 'Open Crime Registry',
+  'nominal-roll': 'Open Nominal Roll',
+  Admin_Communication: 'Open Command Comms',
+  exhibits: 'Open Impounded Exhibits',
+  statistics: 'Open OPS Statistics',
+  approvals: 'Open Admin Approvals',
+};
+
+const renderCleanAiMessage = (rawText, onNavigate) => {
   if (!rawText) return null;
 
   return String(rawText)
     .split('\n')
     .map((line, lineIdx) => {
+      // Hide raw FOLLOWUPS: metadata line while SSE is still streaming
+      if (/^\s*FOLLOWUPS\s*:/i.test(line)) return null;
+
       const cleanLine = line.replace(/^\s*[\*\-]\s+/, '• ');
-      const tokens = cleanLine.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
+      const tokens = cleanLine.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[OPEN:[A-Za-z0-9_-]+\])/g);
 
       return (
         <div key={lineIdx} className={cleanLine.trim() === '' ? 'h-2' : 'leading-relaxed'}>
           {tokens.map((tok, tokIdx) => {
+            if (tok.startsWith('[OPEN:') && tok.endsWith(']')) {
+              const targetPage = tok.slice(6, -1).trim();
+              const label = OPEN_ROUTE_LABELS[targetPage] || `Open ${targetPage}`;
+              return (
+                <button
+                  key={tokIdx}
+                  type="button"
+                  onClick={() => onNavigate?.(targetPage)}
+                  className="inline-flex items-center gap-1 mx-1 px-2.5 py-0.5 rounded-full bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold transition-colors cursor-pointer align-middle"
+                >
+                  {label} →
+                </button>
+              );
+            }
             if (tok.startsWith('**') && tok.endsWith('**')) {
               return (
                 <strong key={tokIdx} className="font-bold text-white">
@@ -148,8 +177,7 @@ const renderCleanAiMessage = (rawText) => {
     });
 };
 
-
-const AICommandConsole = ({ currentUser, onBack }) => {
+const AICommandConsole = ({ currentUser, onBack, onNavigate }) => {
   const officerFnum = currentUser?.fnum || 'N/A';
   const officerRank = currentUser?.rank || 'OFFICER';
   const officerName = currentUser?.name || 'OPERATIVE';
@@ -171,6 +199,7 @@ Standing by for commander queries across all system modules. Here is an architec
 
 - **Home Dashboard:** Central command hub for individual officer accounts providing high-level operational summaries, quick-access metrics, and system status indicators.
 - **Charge Office Handover & Desk Sessions:** Dedicated shared station terminals (\`CO-<STATION>\`) supporting up to **5 concurrent desks (\`DESK 1\`–\`DESK 5\`)** with inbuilt personal-phone **SMS OTP verification (Gateway 1 & 2)**, a **12-hour shift lock**, personal digital signatures, mandatory **OC Station** display, **Duty Officer**, **SD Constable**, and additional shift personnel contacts. Charge Office accounts bypass the standard Home Dashboard, land directly on Charge Office Handover, and are strictly scoped to operational station modules.
+- **999 ERU (Emergency Response Unit):** Tracks emergency calls, patrol vehicle dispatches, auto-calculated response minutes, 8 standard categories plus Custom manual categories, New/Update reclassification, and XLSX export.
 - **Command Communications:** Secure internal messaging network used to dispatch and track official directives, circulars, station-isolated compliance alerts, and upward escalations across regions, divisions, and specific stations.
 - **Crime / Incident Registry & Statements Tab:** Core investigative ledger managing Station Diary (SD) references, offense categories, narratives, suspect demographics, integrated lock-up population matrices, structured **Case Statements** (Complainant, Witness, Accused, Reference Upgrades), and **Client SMS & Email Notifications** (Complainant Name, Phone, Email, Court Hearing Date).
 - **Disruptive OPS Statistics:** Statistical tracking interface for operational metrics including arrests, police bonds given, cautioned cases, court committals, remands, convictions, and specialized agricultural crime summaries.
@@ -191,6 +220,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
   const [selectedFile, setSelectedFile] = useState(null);
   const [filePreview, setFilePreview] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [streamStatus, setStreamStatus] = useState('');
   const [isFullScreen, setIsFullScreen] = useState(false);
 
   const roleUpper = String(currentUser?.role || '').trim().toUpperCase();
@@ -438,79 +468,17 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     }
   };
 
-  const handleSendQuery = async (e) => {
-    e?.preventDefault();
-    const cleanPrompt = inputQuery.trim();
-    if ((!cleanPrompt && !selectedFile) || isLoading) return;
-
-    const userMessage = {
-      id: `usr-${Date.now()}`,
-      sender: 'user',
-      text: cleanPrompt || '[Attached Screenshot/Photo]',
-      image: filePreview,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      metadata: null
-    };
-
-    setMessages((prev) => [...prev, userMessage]);
-    setInputQuery('');
-    const currentFile = selectedFile;
-    clearAttachment();
-    setIsLoading(true);
-
-    try {
-      const formData = new FormData();
-      formData.append('prompt', cleanPrompt || 'Analyze this attached image/screenshot.');
-      formData.append('target_region', currentUser?.region || 'ALL REGIONS');
-      formData.append('target_station', currentUser?.station || 'ALL STATIONS');
-      if (currentFile) {
-        formData.append('file', currentFile);
-      }
-
-      const response = await authFetch('/api/v1/ai/query', {
-        method: 'POST',
-        body: formData 
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.detail || `Server responded with ${response.status}`);
-      }
-
-      const data = await response.json();
-
-      const aiReply = {
-        id: `ai-${Date.now()}`,
-        sender: 'ai',
-        text: data.response,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        metadata: data.metadata || null
-      };
-
-      setMessages((prev) => [...prev, aiReply]);
-    } catch (err) {
-      const errorReply = {
-        id: `err-${Date.now()}`,
-        sender: 'ai',
-        isError: true,
-        text: `⚠️ **Tactical Processing Error**: ${err.message}`,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        metadata: null
-      };
-      setMessages((prev) => [...prev, errorReply]);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+handleSendQuery
 
   const quickPrompts = [
+    "Summarize today's 999 ERU dispatches and average response time",
     "Show active Charge Office desks, OC Stations, and Duty Officers",
     "Summarize recent Charge Office shift handovers",
-    "Review recent case statements and client SMS/Email notifications",
     "Provide a full rank census breakdown across KMP",
     "Which officers are overdue for rotation (5+ years at current station)?",
     "What is the status of recently impounded vehicles?"
   ];
+
 
   return (
     <div className={`flex flex-col bg-[#020617] text-slate-100 rounded-2xl border-2 border-slate-700 shadow-2xl overflow-hidden transition-all duration-300 ${
@@ -748,9 +716,33 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
                   </div>
                 )}
                 <div className="space-y-0.5">
-                  {msg.sender === 'ai' ? renderCleanAiMessage(msg.text) : msg.text}
+                  {msg.sender === 'ai'
+                    ? (msg.text ? renderCleanAiMessage(msg.text, onNavigate) : (
+                        <span className="text-slate-400 italic flex items-center gap-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                          {streamStatus || 'Thinking...'}
+                        </span>
+                      ))
+                    : msg.text}
                 </div>
               </div>
+
+              {msg.sender === 'ai' && Array.isArray(msg.suggested_followups) && msg.suggested_followups.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {msg.suggested_followups.map((chip, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={isLoading}
+                      onClick={() => handleSendQuery(null, chip)}
+                      className="text-[11px] bg-sky-950/70 hover:bg-sky-800 border border-sky-600/60 text-sky-200 font-bold px-3 py-1 rounded-full transition-colors cursor-pointer disabled:opacity-40"
+                    >
+                      {chip}
+                    </button>
+                  ))}
+                </div>
+              )}
+
 
               {msg.metadata && (
                 <div className="flex flex-wrap gap-2 mt-2">
