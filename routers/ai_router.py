@@ -22,14 +22,9 @@ from routers.activity_logger import record_neon_activity
 from services.hybrid_mailer import send_email_async, send_email_background
 
 from routers.nominal_roll import (
-    calculate_age_bracket,
     calculate_exact_years,
-    calculate_service_length_bracket,
     calculate_deployment_length_bracket,
-    calculate_rank_tenure_bracket,
     normalize_personnel_status,
-    normalize_education_level,
-    normalize_section_unit,
     normalize_station_name,
     is_invalid_roster_entry,
 )
@@ -41,12 +36,57 @@ except ImportError:
 
 router = APIRouter(prefix="/api/v1/ai", tags=["Tactical AI Console"])
 
+# Fast, valid Gemini models ordered by speed & reliability
 CANDIDATE_MODELS = [
     "gemini-2.5-flash",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
-    "gemini-3.1-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.5-flash-lite",
 ]
+
+MANUAL_KEYWORDS = (
+    "how do i", "how to", "where is", "what is", "guide", "manual", "steps",
+    "help", "error", "glitch", "crash", "cannot", "can't", "failed", "why",
+    "lockout", "otp", "desk verification", "dns", "zip password", "decrypt",
+    "failover", "gmail", "email not", "read-only", "observer", "update button",
+    "statement", "sign up", "signup", "password reset", "forgot", "policy",
+)
+
+LIVE_DB_KEYWORDS = (
+    "today", "yesterday", "this week", "last week", "recent", "latest", "count",
+    "how many", "total", "summary", "summarize", "list", "show", "active",
+    "999", "eru", "dispatch", "response time", "handover", "desk", "lockup",
+    "lock-up", "suspect", "overstay", "crime", "case", "sd ref", "crb",
+    "exhibit", "impounded", "accident", "agric", "arrest", "remand", "convict",
+    "nominal roll", "census", "rank", "manpower", "officer", "overdue", "rotation",
+    "station", "region", "mukono", "kawempe", "seeta", "katwe", "jinja road",
+    "document", "uploaded", "report", "stats", "statistics",
+)
+
+
+def _needs_manual_rag(prompt: str) -> bool:
+    p = (prompt or "").lower()
+    return any(k in p for k in MANUAL_KEYWORDS)
+
+
+def _needs_live_db(prompt: str) -> bool:
+    p = (prompt or "").lower()
+    return any(k in p for k in LIVE_DB_KEYWORDS)
+
+
+def _make_genai_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key, http_options={"timeout": 15000})
+
+
+def _make_gen_config(system_instruction: str, tools: Optional[list] = None) -> types.GenerateContentConfig:
+    kwargs: Dict[str, Any] = {"system_instruction": system_instruction}
+    if tools:
+        kwargs["tools"] = tools
+    # Disable thinking tokens on 2.5-flash for near-instant first-token latency
+    try:
+        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+    except Exception:
+        pass
+    return types.GenerateContentConfig(**kwargs)
 
 
 class QueryPayload(BaseModel):
@@ -158,7 +198,7 @@ def _parse_history(raw_history: Optional[str]) -> List[Dict[str, str]]:
         if not isinstance(parsed, list):
             return []
         cleaned = []
-        for item in parsed[-10:]:  # Keep last 10 turns for crisp context
+        for item in parsed[-8:]:  # Keep last 8 turns for fast context
             if not isinstance(item, dict):
                 continue
             role = str(item.get("role", "user")).strip().lower()
@@ -166,7 +206,7 @@ def _parse_history(raw_history: Optional[str]) -> List[Dict[str, str]]:
             if content:
                 cleaned.append({
                     "role": "model" if role in ("assistant", "model", "ai") else "user",
-                    "content": content[:2000],
+                    "content": content[:1500],
                 })
         return cleaned
     except Exception:
@@ -197,7 +237,6 @@ def _build_conversation_contents(
 
 
 def _extract_suggested_followups(reply_text: str) -> tuple[str, List[str]]:
-    """Extracts optional FOLLOWUPS: chip1 | chip2 | chip3 line from the end of an AI reply."""
     if not reply_text:
         return "", []
     match = re.search(r"(?:^|\n)FOLLOWUPS:\s*(.+)$", reply_text.strip(), flags=re.IGNORECASE)
@@ -209,50 +248,53 @@ def _extract_suggested_followups(reply_text: str) -> tuple[str, List[str]]:
 
 
 # ====================================================================
-# 2. MANUAL RAG & ON-DEMAND DATABASE TOOLS (FUNCTION CALLING)
+# 2. FAST SINGLE-PASS MANUAL RAG & ON-DEMAND DATABASE TOOLS
 # ====================================================================
-def _build_manual_guide_tool(db: Session, current_page: Optional[str], tracker: Dict[str, Any]):
-    def search_system_manual(query_text: str, module_hint: str = "") -> str:
-        """Search the official KMP CSDMS Master Technical Manual & Troubleshooting Guide
-        for step-by-step UI instructions, feature explanations, policies, and error diagnostics.
-        """
+def _fetch_manual_context(
+    db: Session,
+    query_text: str,
+    current_page: Optional[str],
+    tracker: Dict[str, Any],
+    limit: int = 3,
+) -> str:
+    """Single-pass pgvector retrieval from manual_chunks (avoids extra Gemini tool round-trip)."""
+    try:
+        active_mod = (current_page or "").strip()
+        search_input = f"{active_mod} {query_text}".strip()
+        vec = get_embedding_vector(search_input)
+
+        rows = db.execute(
+            text("""
+                SELECT section_title, page_number, module_key, content
+                FROM manual_chunks
+                ORDER BY
+                    (CASE WHEN :mod <> '' AND LOWER(module_key) = LOWER(:mod) THEN 0.08 ELSE 0 END)
+                    + (1 - (embedding <=> CAST(:vec AS vector))) DESC
+                LIMIT :lim
+            """),
+            {"vec": str(vec), "mod": active_mod, "lim": limit},
+        ).fetchall()
+
+        if not rows:
+            return ""
+
         tracker["tools_used"].append("KMP Master Manual")
-        try:
-            active_mod = (module_hint or current_page or "").strip()
-            search_input = f"{active_mod} {query_text}".strip()
-            vec = get_embedding_vector(search_input)
+        for r in rows:
+            src = {"section": r.section_title, "page": r.page_number}
+            if src not in tracker["sources"]:
+                tracker["sources"].append(src)
 
-            rows = db.execute(
-                text("""
-                    SELECT section_title, page_number, module_key, content,
-                           1 - (embedding <=> CAST(:vec AS vector)) AS score
-                    FROM manual_chunks
-                    ORDER BY
-                        (CASE WHEN :mod <> '' AND LOWER(module_key) = LOWER(:mod) THEN 0.08 ELSE 0 END)
-                        + (1 - (embedding <=> CAST(:vec AS vector))) DESC
-                    LIMIT 5
-                """),
-                {"vec": str(vec), "mod": active_mod},
-            ).fetchall()
-
-            if not rows:
-                return "No matching section found in the KMP Master Manual."
-
-            for r in rows:
-                src = {"section": r.section_title, "page": r.page_number}
-                if src not in tracker["sources"]:
-                    tracker["sources"].append(src)
-
-            return "\n\n".join(
-                f"[{r.section_title} | Page {r.page_number}]\n{str(r.content)[:1200]}"
+        return (
+            "OFFICIAL KMP MASTER MANUAL EXCERPTS:\n"
+            + "\n\n".join(
+                f"[{r.section_title} | Page {r.page_number}]\n{str(r.content)[:950]}"
                 for r in rows
             )
-        except Exception as e:
-            db.rollback()
-            tracker["errors"].append(f"Manual RAG: {str(e)}")
-            return f"Manual search unavailable: {str(e)}"
-
-    return search_system_manual
+        )
+    except Exception as e:
+        db.rollback()
+        tracker["errors"].append(f"Manual RAG: {str(e)}")
+        return ""
 
 
 def _build_user_scoped_tools(
@@ -317,8 +359,7 @@ def _build_user_scoped_tools(
                 lines.append(
                     f"- [{r.region}/{r.unit}] {r.eru_ref} | {r.date} | {r.time_of_reporting}->{r.response_time} "
                     f"({r.response_minutes} mins) | {cat} | {r.incident} @ {r.place_location} | "
-                    f"Officer: {r.responsible_officer} | Vehicle: {r.patrol_vehicle or 'N/A'} | "
-                    f"Entered By: {getattr(r, 'entered_by', None) or r.recorded_by or 'N/A'}"
+                    f"Officer: {r.responsible_officer} | Vehicle: {r.patrol_vehicle or 'N/A'}"
                 )
 
             avg_resp = round(sum(resp_mins) / len(resp_mins), 1) if resp_mins else 0
@@ -528,6 +569,33 @@ def _build_user_scoped_tools(
             if not is_top_admin and hasattr(HrModel, "station"):
                 base_q = base_q.filter(func.upper(HrModel.station) == user_station_val)
 
+            # Fast SQL-filtered lookup when searching for a specific officer/station/rank
+            if search_term and search_term.strip() and not overdue_rotation_only:
+                kw = f"%{search_term.strip()}%"
+                conds = []
+                for col_name in ("f_num", "fnum", "name", "ipps", "station", "region", "rank"):
+                    col = getattr(HrModel, col_name, None)
+                    if col is not None:
+                        conds.append(col.ilike(kw))
+                if conds:
+                    matches = [r for r in base_q.filter(or_(*conds)).limit(25).all() if not is_invalid_roster_entry(r)][:20]
+                    tracker["records_scanned"] += len(matches)
+                    if not matches:
+                        return f"No officers matched '{search_term}' in your jurisdiction."
+                    lines = []
+                    for r in matches:
+                        srv_y = calculate_exact_years(getattr(r, "doe", None))
+                        dep_y = calculate_exact_years(getattr(r, "do_post", getattr(r, "dopost", None)))
+                        line = (
+                            f"- {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {getattr(r, 'rank', '')} {getattr(r, 'name', '')} | "
+                            f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | Pos: {getattr(r, 'position', 'N/A')} | "
+                            f"Status: {getattr(r, 'status', 'ACTIVE')} | Service: {srv_y}y | At Station: {dep_y}y"
+                        )
+                        if can_view_confidential_hr:
+                            line += f" | [CONFIDENTIAL] Contact:{getattr(r, 'contact', 'N/A')} NIN:{getattr(r, 'nin', 'N/A')}"
+                        lines.append(line)
+                    return f"Matched Officers ({len(lines)}):\n" + "\n".join(lines)
+
             all_recs = [r for r in base_q.all() if not is_invalid_roster_entry(r)]
             tracker["records_scanned"] += len(all_recs)
             if not all_recs:
@@ -552,40 +620,18 @@ def _build_user_scoped_tools(
                 f"- Top Stations: {json.dumps(dict(sorted(station_dist.items(), key=lambda x: x[1], reverse=True)[:15]))}\n"
             )
 
-            matches = []
             if overdue_rotation_only:
                 matches = [
                     r for r in all_recs
                     if calculate_deployment_length_bracket(getattr(r, "do_post", getattr(r, "dopost", None))) == "5+ YEARS (OVERDUE ROTATION)"
                 ][:20]
-            elif search_term and search_term.strip():
-                term = search_term.strip().upper()
-                matches = [
-                    r for r in all_recs
-                    if term in " ".join([
-                        str(getattr(r, "f_num", getattr(r, "fnum", "")) or ""),
-                        str(getattr(r, "name", "") or ""),
-                        str(getattr(r, "ipps", "") or ""),
-                        str(getattr(r, "station", "") or ""),
-                        str(getattr(r, "region", "") or ""),
-                        str(getattr(r, "rank", "") or ""),
-                    ]).upper()
-                ][:20]
-
-            if matches:
-                lines = []
-                for r in matches:
-                    srv_y = calculate_exact_years(getattr(r, "doe", None))
-                    dep_y = calculate_exact_years(getattr(r, "do_post", getattr(r, "dopost", None)))
-                    line = (
+                if matches:
+                    lines = [
                         f"- {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {getattr(r, 'rank', '')} {getattr(r, 'name', '')} | "
-                        f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | Pos: {getattr(r, 'position', 'N/A')} | "
-                        f"Status: {getattr(r, 'status', 'ACTIVE')} | Service: {srv_y}y | At Station: {dep_y}y"
-                    )
-                    if can_view_confidential_hr:
-                        line += f" | [CONFIDENTIAL] Contact:{getattr(r, 'contact', 'N/A')} NIN:{getattr(r, 'nin', 'N/A')}"
-                    lines.append(line)
-                summary += "\nMatched Officers:\n" + "\n".join(lines)
+                        f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | At Station: {calculate_exact_years(getattr(r, 'do_post', getattr(r, 'dopost', None)))}y"
+                        for r in matches
+                    ]
+                    summary += "\nOverdue for Rotation (5+ yrs):\n" + "\n".join(lines)
 
             return summary
         except Exception as e:
@@ -631,33 +677,25 @@ def _build_system_rules(
 ) -> str:
     officer_short = f"{current_user.rank or ''} {current_user.name or ''}".strip() or current_user.fnum
     greeting_rule = (
-        f"This is the first message in the conversation—greet {officer_short} briefly and naturally (e.g., 'Good afternoon, {officer_short}.'), then answer directly."
+        f"This is the first message—greet {officer_short} briefly, then answer directly."
         if is_first_turn
-        else "This is an ongoing conversation—do NOT repeat formal greetings or re-state the officer's full Force Number/rank header. Respond naturally and directly like a sharp staff officer."
+        else "Ongoing conversation—do NOT repeat greetings. Answer directly."
     )
-
     pii_rule = (
-        "CONFIDENTIAL HR ACCESS GRANTED: You may cite Nominal Roll fields returned by tools, including Contact, NIN, TIN, Bank Account, and Exact DOB. Never invent data."
+        "CONFIDENTIAL HR ACCESS GRANTED: You may cite Nominal Roll fields returned by tools. Never invent data."
         if can_view_confidential_hr
         else "OPSEC PII RULE: Never disclose or fabricate Contact/Phone, NIN, TIN, Bank Account Number, or Exact DOB."
     )
 
     return (
-        "You are the Kampala Metropolitan Police (KMP) Tactical AI Assistant—a sharp, natural, conversational law-enforcement collaborator.\n"
+        "You are the Kampala Metropolitan Police (KMP) Tactical AI Assistant—sharp, concise, and direct.\n"
         f"{greeting_rule}\n"
-        "STYLE:\n"
-        "- Be warm, concise, and direct. Avoid robotic templates or unnecessary fluff.\n"
-        f"- Active Screen Context: The officer is currently viewing `{current_page or 'Home Dashboard'}`.\n"
-        "- For any 'how do I', feature explanation, policy, or troubleshooting/error question, call `search_system_manual` and give concise numbered steps matching the exact UI labels from the manual.\n"
-        "- Only call live database tools when the user asks for live operational data, records, or uploaded documents. For simple greetings, answer immediately without calling tools.\n"
-        "- If a request is ambiguous (e.g., 'show me today's report' without specifying a module), give a brief answer or ask one short clarifying question.\n"
-        "- When directing a user to a module, you may include an inline navigation tag like [OPEN:eru_999], [OPEN:charge_office_handover], [OPEN:lockup-matrix], [OPEN:reports], [OPEN:nominal-roll], [OPEN:Admin_Communication], [OPEN:exhibits], [OPEN:consolidated], or [OPEN:hr_establishments].\n"
-        "- At the very end of your response, add a single line starting with `FOLLOWUPS:` containing 2 to 3 short, clickable next-step suggestions separated by `|` (e.g., `FOLLOWUPS: Filter by False Alarms | Check Lock-up Compliance | Open 999 ERU`).\n\n"
-        f"{pii_rule}\n\n"
-        "PLATFORM MODULES:\n"
-        "- Charge Office Handover (`charge_office_handover`): Station accounts (`CO-<STATION>`) use Desk Toggle + Personal Phone/Email OTP for 12-hour locked shifts, Regain Access OTP after inactivity timeout, sequential SD locks, Auto SD Ref sync, For-Record Item Tags, and 6-module station sandboxing.\n"
-        "- 999 ERU (`eru_999`): Emergency calls, patrol vehicle dispatches, auto-calculated Time to Scene response minutes, 9 tactical category filter pills, New/Update reclassification, full-screen ledger expand/collapse, and XLSX export. Restricted to ERU Regional Personnel, Commander ERU 999, KMP Command/Admin/Ops, RPCs/Deputy RPCs, Super Admins, and officers granted `acc_eru_999` in Access Approvals.\n"
-        "- Resilience & Core Updates: Dual-Channel Email Failover (Option 1 primary onboarding email -> Option 2 Gmail SMTP relay), per-module ErrorBoundary glitched-page isolation, existing-case statement entry via the Crime Registry Update button, HR & Establishments Ledger, Command Master Ledger, and 7-tab Access Approvals."
+        f"- Active Screen: `{current_page or 'Home Dashboard'}`.\n"
+        "- If OFFICIAL KMP MASTER MANUAL EXCERPTS are provided in the prompt, use them to give concise numbered steps matching the exact UI labels.\n"
+        "- Only call live DB tools when asked for live operational data/records.\n"
+        "- You may include inline route buttons like [OPEN:eru_999], [OPEN:charge_office_handover], [OPEN:lockup-matrix], [OPEN:reports], [OPEN:nominal-roll], [OPEN:Admin_Communication], [OPEN:exhibits], [OPEN:consolidated], or [OPEN:hr_establishments].\n"
+        "- End with a single line `FOLLOWUPS: chip1 | chip2 | chip3`.\n"
+        f"{pii_rule}"
     )
 
 
@@ -776,7 +814,7 @@ async def verify_client_diagnosis(
         raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
 
     try:
-        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+        client = _make_genai_client(api_key)
         verification_prompt = (
             f"Verify this technical glitch diagnosis submitted by {current_user.fnum} {current_user.rank} {current_user.name}.\n"
             f"Category: {payload.glitch_category} | Page: {payload.page_name} | Element: {payload.element_point}\n"
@@ -786,16 +824,13 @@ async def verify_client_diagnosis(
             "Return: 1. Assessment (VALID, PLAUSIBLE, or FALSE POSITIVE), 2. Technical reasoning, 3. Recommended fix."
         )
 
-        response = None
-        last_exception = None
+        response, last_exception = None, None
         for m in CANDIDATE_MODELS:
             try:
                 response = client.models.generate_content(
                     model=m,
                     contents=verification_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction="You are a strict technical auditor for law enforcement IT infrastructure. Be concise and precise."
-                    ),
+                    config=_make_gen_config("You are a strict technical auditor for law enforcement IT infrastructure. Be concise and precise."),
                 )
                 if response:
                     break
@@ -833,7 +868,7 @@ async def process_public_tactical_query(
         raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
 
     try:
-        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+        client = _make_genai_client(api_key)
         system_rules = (
             "You are the friendly, concise public-facing Kampala Metropolitan Police (KMP) System Support Assistant. "
             "Help visitors with login/signup, Charge Office desk OTP gates, password resets, email failover, account approvals, and platform navigation. "
@@ -864,15 +899,6 @@ async def process_public_tactical_query(
                     f"--- [{r.section_title} | Page {r.page_number}] ---\n{str(r.content)[:700]}"
                     for r in manual_rows
                 )
-            else:
-                results = db.execute(
-                    text("SELECT title, content FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3"),
-                    {"vector": str(prompt_vector)},
-                ).fetchall()
-                if results:
-                    retrieved_docs = "SYSTEM DOCUMENTATION:\n" + "\n".join(
-                        f"--- [{r.title}] ---\n{str(r.content)[:600]}" for r in results
-                    )
         except Exception as embed_err:
             db.rollback()
             print(f"Public vector search notice: {embed_err}")
@@ -887,13 +913,13 @@ async def process_public_tactical_query(
                 response = client.models.generate_content(
                     model=m,
                     contents=contents,
-                    config=types.GenerateContentConfig(system_instruction=system_rules),
+                    config=_make_gen_config(system_rules),
                 )
                 used_model = m
                 break
             except Exception as mod_err:
                 last_exception = mod_err
-                time.sleep(0.5)
+                continue
 
         if not response:
             raise Exception(f"All Google AI servers are temporarily busy: {str(last_exception)}")
@@ -914,7 +940,7 @@ async def process_public_tactical_query(
 
 
 # ====================================================================
-# 5. AUTHENTICATED TACTICAL AI (MULTI-TURN + FUNCTION CALLING)
+# 5. AUTHENTICATED TACTICAL AI (MULTI-TURN + FAST PRE-ROUTING)
 # ====================================================================
 @router.post("/query")
 async def process_tactical_query(
@@ -933,7 +959,7 @@ async def process_tactical_query(
         raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
 
     try:
-        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+        client = _make_genai_client(api_key)
 
         user_role_upper = (current_user.role or "").upper()
         is_top_admin = user_role_upper in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
@@ -959,29 +985,29 @@ async def process_tactical_query(
         )
 
         tracker = {"records_scanned": 0, "tools_used": [], "sources": [], "errors": []}
-        manual_tool = _build_manual_guide_tool(db=db, current_page=current_page, tracker=tracker)
-        tools_list = [manual_tool]
-        db_tools_active = bool(db_queries_allowed and can_run_db_query)
-        if db_tools_active:
-            tools_list.extend(
-                _build_user_scoped_tools(
-                    db=db,
-                    current_user=current_user,
-                    is_top_admin=is_top_admin,
-                    has_ai_hr_access=has_ai_hr_access,
-                    can_view_confidential_hr=can_view_confidential_hr,
-                    tracker=tracker,
-                )
+
+        # Fast single-pass manual RAG only when needed
+        manual_context = _fetch_manual_context(db, prompt, current_page, tracker) if _needs_manual_rag(prompt) else ""
+        enriched_prompt = f"{manual_context}\n\nUSER QUESTION: {prompt}" if manual_context else prompt
+
+        # Only attach live DB tools when the prompt actually asks for live data
+        db_tools_active = bool(db_queries_allowed and can_run_db_query and _needs_live_db(prompt))
+        tools_list = (
+            _build_user_scoped_tools(
+                db=db,
+                current_user=current_user,
+                is_top_admin=is_top_admin,
+                has_ai_hr_access=has_ai_hr_access,
+                can_view_confidential_hr=can_view_confidential_hr,
+                tracker=tracker,
             )
+            if db_tools_active
+            else None
+        )
 
         file_bytes = await file.read() if file else None
         file_mime = file.content_type if file else None
-        contents = _build_conversation_contents(parsed_history, prompt, file_bytes, file_mime)
-
-        config_kwargs: Dict[str, Any] = {
-            "system_instruction": system_rules,
-            "tools": tools_list,
-        }
+        contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
 
         response, used_model, last_exception = None, None, None
         for m in CANDIDATE_MODELS:
@@ -989,13 +1015,13 @@ async def process_tactical_query(
                 response = client.models.generate_content(
                     model=m,
                     contents=contents,
-                    config=types.GenerateContentConfig(**config_kwargs),
+                    config=_make_gen_config(system_rules, tools=tools_list),
                 )
                 used_model = m
                 break
             except Exception as mod_err:
                 last_exception = mod_err
-                time.sleep(0.6)
+                continue
 
         if not response:
             raise Exception(f"All Google AI servers are temporarily busy: {str(last_exception)}")
@@ -1033,7 +1059,7 @@ async def process_tactical_query(
             "suggested_followups": followups,
             "sources": tracker["sources"],
             "metadata": {
-                "database_query_status": "Active (On-Demand Tools + Manual RAG)" if db_tools_active else "Manual RAG Only (DB Restricted/Disabled)",
+                "database_query_status": "Active (On-Demand Tools)" if db_tools_active else "Fast Mode (Manual RAG / Chat)",
                 "jurisdiction_tier": user_tier_scope,
                 "structured_records_count": tracker["records_scanned"],
                 "tools_used": tracker["tools_used"],
@@ -1047,7 +1073,7 @@ async def process_tactical_query(
 
 
 # ====================================================================
-# 6. STREAMING SSE ENDPOINT (WORD-BY-WORD LIVE RESPONSE)
+# 6. STREAMING SSE ENDPOINT (FAST WORD-BY-WORD LIVE RESPONSE)
 # ====================================================================
 @router.post("/query/stream")
 async def stream_tactical_query(
@@ -1086,40 +1112,45 @@ async def stream_tactical_query(
         current_page=current_page,
     )
     tracker = {"records_scanned": 0, "tools_used": [], "sources": [], "errors": []}
-    manual_tool = _build_manual_guide_tool(db=db, current_page=current_page, tracker=tracker)
-    tools_list = [manual_tool]
-    if db_queries_allowed and can_run_db_query:
-        tools_list.extend(
-            _build_user_scoped_tools(
-                db=db,
-                current_user=current_user,
-                is_top_admin=is_top_admin,
-                has_ai_hr_access=has_ai_hr_access,
-                can_view_confidential_hr=can_view_confidential_hr,
-                tracker=tracker,
-            )
-        )
 
-    contents = _build_conversation_contents(parsed_history, prompt, file_bytes, file_mime)
-    config_kwargs: Dict[str, Any] = {
-        "system_instruction": system_rules,
-        "tools": tools_list,
-    }
+    need_manual = _needs_manual_rag(prompt)
+    need_live_db = bool(db_queries_allowed and can_run_db_query and _needs_live_db(prompt))
+
+    tools_list = (
+        _build_user_scoped_tools(
+            db=db,
+            current_user=current_user,
+            is_top_admin=is_top_admin,
+            has_ai_hr_access=has_ai_hr_access,
+            can_view_confidential_hr=can_view_confidential_hr,
+            tracker=tracker,
+        )
+        if need_live_db
+        else None
+    )
 
     def event_generator():
-        client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+        client = _make_genai_client(api_key)
         full_reply = []
         used_model = None
         last_err = None
 
-        yield f"data: {json.dumps({'type': 'status', 'text': 'Analyzing request...'})}\n\n"
+        yield f"data: {json.dumps({'type': 'status', 'text': 'Searching manual...' if need_manual else 'Analyzing request...'})}\n\n"
+
+        manual_context = _fetch_manual_context(db, prompt, current_page, tracker) if need_manual else ""
+        if tracker["sources"]:
+            yield f"data: {json.dumps({'type': 'sources', 'sources': tracker['sources']})}\n\n"
+
+        enriched_prompt = f"{manual_context}\n\nUSER QUESTION: {prompt}" if manual_context else prompt
+        contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
+        gen_config = _make_gen_config(system_rules, tools=tools_list)
 
         for m in CANDIDATE_MODELS:
             try:
                 stream = client.models.generate_content_stream(
                     model=m,
                     contents=contents,
-                    config=types.GenerateContentConfig(**config_kwargs),
+                    config=gen_config,
                 )
                 used_model = m
                 for chunk in stream:
@@ -1224,15 +1255,13 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
         )
 
         if api_key and (payload.console_logs or payload.network_errors):
-            client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
+            client = _make_genai_client(api_key)
             for m in CANDIDATE_MODELS:
                 try:
                     response = client.models.generate_content(
                         model=m,
                         contents=prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction="You are the KMP System Diagnostic AI. Return only the requested report concisely."
-                        ),
+                        config=_make_gen_config("You are the KMP System Diagnostic AI. Return only the requested report concisely."),
                     )
                     if response:
                         ai_diagnosis = response.text if hasattr(response, "text") else str(response)
