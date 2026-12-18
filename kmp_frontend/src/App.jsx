@@ -343,44 +343,49 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
   const hasUnread = adminCommsData?.hasUnread === true;
 
   return (
-    <div className="p-4 md:p-6 max-w-[1400px] mx-auto space-y-6 relative z-10 animate-in fade-in duration-300">
+    <div className="px-3 py-2 md:px-4 md:py-2.5 max-w-[1400px] mx-auto space-y-2.5 relative z-10 animate-in fade-in duration-300">
       
-      <div className="text-center flex flex-col items-center mt-2">
-        <img src="/upf_badge.png" alt="UPF Logo" className="w-16 h-16 mb-1 object-contain drop-shadow-md contrast-200 brightness-75 dark:contrast-100" />
-        <h1 className="text-2xl font-extrabold text-gray-900 dark:text-white tracking-wide">UGANDA POLICE FORCE</h1>
-        <h2 className="text-base font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wide">KAMPALA METROPOLITAN POLICE HEADQUARTERS</h2>
-        <h3 className="text-[11px] font-bold text-blue-600 dark:text-blue-400 mt-2 uppercase tracking-widest bg-blue-50 dark:bg-blue-900/30 px-3 py-1 rounded-full border border-blue-200 dark:border-blue-800">Centralised Security Data Management System</h3>
+      {/* Compact Header & Badge */}
+      <div className="text-center flex flex-col items-center">
+        <img src="/upf_badge.png" alt="UPF Logo" className="w-11 h-11 mb-0.5 object-contain drop-shadow-md contrast-200 brightness-75 dark:contrast-100" />
+        <h1 className="text-lg font-extrabold text-gray-900 dark:text-white tracking-wide leading-tight">UGANDA POLICE FORCE</h1>
+        <h2 className="text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wide leading-tight">KAMPALA METROPOLITAN POLICE HEADQUARTERS</h2>
+        <h3 className="text-[10px] font-bold text-blue-600 dark:text-blue-400 mt-1 uppercase tracking-wider bg-blue-50 dark:bg-blue-900/30 px-2.5 py-0.5 rounded-full border border-blue-200 dark:border-blue-800">
+          Centralised Security Data Management System
+        </h3>
       </div>
 
+      {/* Compact Welcome Strip */}
       <div className="w-full">
-        <h3 className="text-center text-xs font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm">
+        <h3 className="text-center text-[11px] font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 py-1.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm">
           Welcome, <span className="text-blue-700 dark:text-blue-400">{currentUser.rank} {currentUser.name}</span>. Select an operational module.
         </h3>   
       </div>
 
-      <div onClick={onOpenInbox} className={`min-h-[4.5rem] rounded-xl p-4 flex items-center cursor-pointer transition-all group relative overflow-hidden mb-2 ${
+      {/* Compact Command Dispatches & Alerts Banner */}
+      <div onClick={onOpenInbox} className={`rounded-xl px-3 py-2 flex items-center cursor-pointer transition-all group relative overflow-hidden ${
         hasUnread 
           ? "bg-blue-50 dark:bg-blue-900/40 border border-blue-400 dark:border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.3)] animate-pulse ring-1 ring-blue-400" 
-          : "bg-white dark:bg-slate-900 shadow-sm border border-slate-200 dark:border-slate-700 hover:shadow-md hover:-translate-y-1 hover:border-green-400 dark:hover:border-green-500"
+          : "bg-white dark:bg-slate-900 shadow-sm border border-slate-200 dark:border-slate-700 hover:shadow-md hover:-translate-y-0.5 hover:border-green-400 dark:hover:border-green-500"
       }`}>
         {hasUnread && (
           <>
-            <div className="absolute top-2 right-2 w-3 h-3 bg-blue-500 rounded-full shadow-[0_0_10px_#3b82f6] animate-ping"></div>
-            <div className="absolute top-2 right-2 w-3 h-3 bg-blue-500 rounded-full border border-white dark:border-slate-900"></div>
+            <div className="absolute top-2 right-2 w-2.5 h-2.5 bg-blue-500 rounded-full shadow-[0_0_10px_#3b82f6] animate-ping"></div>
+            <div className="absolute top-2 right-2 w-2.5 h-2.5 bg-blue-500 rounded-full border border-white dark:border-slate-900"></div>
           </>
         )}
-        <div className={`w-10 h-10 rounded-full flex items-center justify-center mr-3 transition-colors shrink-0 ${
+        <div className={`w-8 h-8 rounded-full flex items-center justify-center mr-2.5 transition-colors shrink-0 ${
           hasUnread 
             ? "bg-blue-100 dark:bg-blue-800 text-blue-600 dark:text-blue-300" 
-            : "bg-slate-900 dark:bg-slate-800 text-white group-hover:bg-slate-800 dark:group-hover:bg-slate-700 text-slate-400"
+            : "bg-slate-900 dark:bg-slate-800 text-white group-hover:bg-slate-800 dark:group-hover:bg-slate-700"
         }`}>
-          <RadioReceiver size={18} className={hasUnread ? "animate-bounce" : ""} />
+          <RadioReceiver size={15} className={hasUnread ? "animate-bounce" : ""} />
         </div>
-        <div className="flex-1">
-          <h3 className={`text-sm leading-tight ${hasUnread ? "font-black text-blue-900 dark:text-blue-300" : "font-extrabold text-slate-900 dark:text-white"}`}>
+        <div className="flex-1 min-w-0">
+          <h3 className={`text-xs leading-tight ${hasUnread ? "font-black text-blue-900 dark:text-blue-300" : "font-extrabold text-slate-900 dark:text-white"}`}>
             Command Dispatches & Alerts
           </h3>
-          <p className="text-[11px] font-medium mt-0.5 line-clamp-2 transition-colors duration-300 flex items-center">
+          <p className="text-[10px] font-medium mt-0.5 truncate transition-colors duration-300">
             {hasUnread ? (
               <span className="text-blue-700 dark:text-blue-400 font-bold">Priority: Unread Correspondences pending your review.</span>
             ) : (
@@ -390,185 +395,184 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
         </div>
       </div>
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 w-full">
+      {/* Compact Module Grid */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 w-full">
         {canViewCrime && (
-          <div onClick={() => setCurrentPage('reports')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-blue-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-blue-300 dark:hover:border-blue-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center mr-3 group-hover:bg-blue-600 group-hover:text-white dark:group-hover:bg-blue-500 dark:group-hover:shadow-[0_0_15px_rgba(59,130,246,0.5)] transition-all shrink-0">
-              <LayoutDashboard size={18} />
+          <div onClick={() => setCurrentPage('reports')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-blue-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-blue-300 dark:hover:border-blue-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center mr-2.5 group-hover:bg-blue-600 group-hover:text-white dark:group-hover:bg-blue-500 transition-all shrink-0">
+              <LayoutDashboard size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Crime Registry</h3>
-              <p className="text-[11px] text-slate-500 dark:text-blue-200/70 font-medium mt-0.5 leading-snug">Log and track daily incidents.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Crime Registry</h3>
+              <p className="text-[10px] text-slate-500 dark:text-blue-200/70 font-medium mt-0.5 leading-snug truncate">Log and track daily incidents.</p>
             </div>
           </div>
         )}
 
         {canViewEru999 && (
-          <div onClick={() => setCurrentPage('eru_999')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-red-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-red-400 dark:hover:border-red-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-red-50 dark:bg-red-500/20 text-red-600 dark:text-red-400 flex items-center justify-center mr-3 group-hover:bg-red-600 group-hover:text-white dark:group-hover:bg-red-500 dark:group-hover:shadow-[0_0_15px_rgba(239,68,68,0.5)] transition-all shrink-0">
-              <Siren size={18} />
+          <div onClick={() => setCurrentPage('eru_999')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-red-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-red-400 dark:hover:border-red-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-red-50 dark:bg-red-500/20 text-red-600 dark:text-red-400 flex items-center justify-center mr-2.5 group-hover:bg-red-600 group-hover:text-white dark:group-hover:bg-red-500 transition-all shrink-0">
+              <Siren size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">999 ERU</h3>
-              <p className="text-[11px] text-slate-500 dark:text-red-200/70 font-medium mt-0.5 leading-snug">Emergency calls &amp; patrol response.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">999 ERU</h3>
+              <p className="text-[10px] text-slate-500 dark:text-red-200/70 font-medium mt-0.5 leading-snug truncate">Emergency calls &amp; patrol response.</p>
             </div>
           </div>
         )}
 
-
-        {/* 🟢 DAILY SUSPECTS LOCK-UP MATRIX CARD */}
         {canViewLockup && (
-          <div onClick={() => setCurrentPage('lockup-matrix')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-3 group-hover:bg-amber-500 group-hover:text-white dark:group-hover:bg-amber-500 dark:group-hover:shadow-[0_0_15px_rgba(245,158,11,0.5)] transition-all shrink-0">
-              <Lock size={18} />
+          <div onClick={() => setCurrentPage('lockup-matrix')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-500 group-hover:text-white transition-all shrink-0">
+              <Lock size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Daily Lock-up Matrix</h3>
-              <p className="text-[11px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug">Cell census & detention durations.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Daily Lock-up Matrix</h3>
+              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Cell census &amp; detention durations.</p>
             </div>
           </div>
         )}
         
         {canViewOps && (
-          <div onClick={() => setCurrentPage('statistics')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-indigo-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-indigo-300 dark:hover:border-indigo-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mr-3 group-hover:bg-indigo-600 group-hover:text-white dark:group-hover:bg-indigo-500 dark:group-hover:shadow-[0_0_15px_rgba(99,102,241,0.5)] transition-all shrink-0">
-              <BarChart3 size={18} />
+          <div onClick={() => setCurrentPage('statistics')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-indigo-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-indigo-300 dark:hover:border-indigo-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mr-2.5 group-hover:bg-indigo-600 group-hover:text-white dark:group-hover:bg-indigo-500 transition-all shrink-0">
+              <BarChart3 size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">OPS Statistics</h3>
-              <p className="text-[11px] text-slate-500 dark:text-indigo-200/70 font-medium mt-0.5 leading-snug">Weekly numerical aggregates.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">OPS Statistics</h3>
+              <p className="text-[10px] text-slate-500 dark:text-indigo-200/70 font-medium mt-0.5 leading-snug truncate">Weekly numerical aggregates.</p>
             </div>
           </div>
         )}
 
         {canViewStories && (
-          <div onClick={() => setCurrentPage('success')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-3 group-hover:bg-amber-500 group-hover:text-white dark:group-hover:bg-amber-500 dark:group-hover:shadow-[0_0_15px_rgba(245,158,11,0.5)] transition-all shrink-0">
-              <Trophy size={18} />
+          <div onClick={() => setCurrentPage('success')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-500 group-hover:text-white transition-all shrink-0">
+              <Trophy size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Success Stories</h3>
-              <p className="text-[11px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug">Document tactical milestones.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Success Stories</h3>
+              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Document tactical milestones.</p>
             </div>
           </div>
         )}
 
         {canViewEst && (
-          <div onClick={() => setCurrentPage('establishments')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-emerald-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-emerald-300 dark:hover:border-emerald-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-emerald-50 dark:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mr-3 group-hover:bg-emerald-600 group-hover:text-white dark:group-hover:bg-emerald-500 dark:group-hover:shadow-[0_0_15px_rgba(16,185,129,0.5)] transition-all shrink-0">
-              <Building size={18} />
+          <div onClick={() => setCurrentPage('establishments')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-emerald-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-emerald-300 dark:hover:border-emerald-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-emerald-50 dark:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mr-2.5 group-hover:bg-emerald-600 group-hover:text-white dark:group-hover:bg-emerald-500 transition-all shrink-0">
+              <Building size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Establishments</h3>
-              <p className="text-[11px] text-slate-500 dark:text-emerald-200/70 font-medium mt-0.5 leading-snug">Map divisions, stations, posts.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Establishments</h3>
+              <p className="text-[10px] text-slate-500 dark:text-emerald-200/70 font-medium mt-0.5 leading-snug truncate">Map divisions, stations, posts.</p>
             </div>
           </div>
         )}
 
         {canViewExhibits && (
-          <div onClick={() => setCurrentPage('exhibits')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-teal-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-teal-400 dark:hover:border-teal-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-teal-50 dark:bg-teal-500/20 text-teal-600 dark:text-teal-400 flex items-center justify-center mr-3 group-hover:bg-teal-600 group-hover:text-white dark:group-hover:bg-teal-500 dark:group-hover:shadow-[0_0_15px_rgba(20,184,166,0.5)] transition-all shrink-0">
-              <Truck size={18} />
+          <div onClick={() => setCurrentPage('exhibits')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-teal-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-teal-400 dark:hover:border-teal-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-teal-50 dark:bg-teal-500/20 text-teal-600 dark:text-teal-400 flex items-center justify-center mr-2.5 group-hover:bg-teal-600 group-hover:text-white dark:group-hover:bg-teal-500 transition-all shrink-0">
+              <Truck size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Impounded Exhibits</h3>
-              <p className="text-[11px] text-slate-500 dark:text-teal-200/70 font-medium mt-0.5 leading-snug">Fleet & property registry.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Impounded Exhibits</h3>
+              <p className="text-[10px] text-slate-500 dark:text-teal-200/70 font-medium mt-0.5 leading-snug truncate">Fleet &amp; property registry.</p>
             </div>
           </div>
         )}
 
         {canViewAnalytics && (
-          <div onClick={() => setCurrentPage('analytics')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-cyan-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-cyan-400 dark:hover:border-cyan-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-cyan-50 dark:bg-cyan-500/20 text-cyan-600 dark:text-cyan-400 flex items-center justify-center mr-3 group-hover:bg-cyan-600 group-hover:text-white dark:group-hover:bg-cyan-500 dark:group-hover:shadow-[0_0_15px_rgba(6,182,212,0.5)] transition-all shrink-0">
-              <PieChart size={18} />
+          <div onClick={() => setCurrentPage('analytics')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-cyan-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-cyan-400 dark:hover:border-cyan-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-cyan-50 dark:bg-cyan-500/20 text-cyan-600 dark:text-cyan-400 flex items-center justify-center mr-2.5 group-hover:bg-cyan-600 group-hover:text-white dark:group-hover:bg-cyan-500 transition-all shrink-0">
+              <PieChart size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Analytics Dashboard</h3>
-              <p className="text-[11px] text-slate-500 dark:text-cyan-200/70 font-medium mt-0.5 leading-snug">Graphs, cross-tabs & reports.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Analytics Dashboard</h3>
+              <p className="text-[10px] text-slate-500 dark:text-cyan-200/70 font-medium mt-0.5 leading-snug truncate">Graphs, cross-tabs &amp; reports.</p>
             </div>
           </div>
         )}
 
         {canViewHR && (
-          <div onClick={() => setCurrentPage('nominal-roll')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-purple-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-purple-300 dark:hover:border-purple-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-purple-50 dark:bg-purple-500/20 text-purple-600 dark:text-purple-400 flex items-center justify-center mr-3 group-hover:bg-purple-600 group-hover:text-white dark:group-hover:bg-purple-500 dark:group-hover:shadow-[0_0_15px_rgba(168,85,247,0.5)] transition-all shrink-0">
-              <Users size={18} />
+          <div onClick={() => setCurrentPage('nominal-roll')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-purple-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-purple-300 dark:hover:border-purple-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-purple-50 dark:bg-purple-500/20 text-purple-600 dark:text-purple-400 flex items-center justify-center mr-2.5 group-hover:bg-purple-600 group-hover:text-white dark:group-hover:bg-purple-500 transition-all shrink-0">
+              <Users size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Nominal Roll</h3>
-              <p className="text-[11px] text-slate-500 dark:text-purple-200/70 font-medium mt-0.5 leading-snug">Personnel deployment registry.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Nominal Roll</h3>
+              <p className="text-[10px] text-slate-500 dark:text-purple-200/70 font-medium mt-0.5 leading-snug truncate">Personnel deployment registry.</p>
             </div>
           </div>
         )}
 
         {checkClearance(currentUser, 'acc_documents', true) && (
-          <div onClick={() => setCurrentPage('reports_hub')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-blue-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-blue-400 dark:hover:border-blue-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center mr-3 group-hover:bg-blue-600 group-hover:text-white dark:group-hover:bg-blue-500 dark:group-hover:shadow-[0_0_15px_rgba(59,130,246,0.5)] transition-all shrink-0">
-              <FileText size={18} />
+          <div onClick={() => setCurrentPage('reports_hub')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-blue-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-blue-400 dark:hover:border-blue-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center mr-2.5 group-hover:bg-blue-600 group-hover:text-white dark:group-hover:bg-blue-500 transition-all shrink-0">
+              <FileText size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Documents & Reports</h3>
-              <p className="text-[11px] text-slate-500 dark:text-blue-200/70 font-medium mt-0.5 leading-snug">Universal file intake hub.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Documents &amp; Reports</h3>
+              <p className="text-[10px] text-slate-500 dark:text-blue-200/70 font-medium mt-0.5 leading-snug truncate">Universal file intake hub.</p>
             </div>
           </div>
         )}
 
         {checkClearance(currentUser, 'acc_ai', true) && (
-          <div onClick={() => setCurrentPage('ai_console')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-            <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-3 group-hover:bg-amber-500 group-hover:text-white dark:group-hover:bg-amber-500 dark:group-hover:shadow-[0_0_15px_rgba(245,158,11,0.5)] transition-all shrink-0">
-              <Sparkles size={18} />
+          <div onClick={() => setCurrentPage('ai_console')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-500 group-hover:text-white transition-all shrink-0">
+              <Sparkles size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">AI Command Console</h3>
-              <p className="text-[11px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug">Natural language intelligence queries.</p>
-            </div>
-          </div>
-        )}
-
-        {canViewApprovals && (
-          <div onClick={() => setCurrentPage('approvals')} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
-            <div className="w-10 h-10 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-3 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
-              <UserPlus size={18} />
-            </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-white leading-tight">Access Approvals</h3>
-              <p className="text-[11px] text-slate-400 font-medium mt-0.5 leading-snug">Review system logs and pending signups.</p>
-            </div>
-          </div>
-        )}
-        
-        {canViewConsolidated && (
-          <div onClick={onViewConsolidated} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
-            <div className="w-10 h-10 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-3 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
-              <Eye size={18} />
-            </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-white leading-tight">Consolidated Entries</h3>
-              <p className="text-[11px] text-slate-400 font-medium mt-0.5 leading-snug">Cross-domain master visualization.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">AI Command Console</h3>
+              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Natural language intelligence queries.</p>
             </div>
           </div>
         )}
 
         {canViewChargeOffice && (
-  <div onClick={() => setCurrentPage('charge_office_handover')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-    <div className="w-10 h-10 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-3 group-hover:bg-amber-600 group-hover:text-white transition-all shrink-0">
-      <Shield size={18} />
-    </div>
-    <div>
-      <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-100 leading-tight">Charge Office Handover</h3>
-      <p className="text-[11px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug">SD shift handover & takeover log.</p>
-    </div>
-  </div>
-)} 
+          <div onClick={() => setCurrentPage('charge_office_handover')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-600 group-hover:text-white transition-all shrink-0">
+              <Shield size={15} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Charge Office Handover</h3>
+              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">SD shift handover &amp; takeover log.</p>
+            </div>
+          </div>
+        )}
+
+        {canViewApprovals && (
+          <div onClick={() => setCurrentPage('approvals')} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
+            <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
+              <UserPlus size={15} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Access Approvals</h3>
+              <p className="text-[10px] text-slate-400 font-medium mt-0.5 leading-snug truncate">Review system logs and pending signups.</p>
+            </div>
+          </div>
+        )}
+        
+        {canViewConsolidated && (
+          <div onClick={onViewConsolidated} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
+            <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
+              <Eye size={15} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Consolidated Entries</h3>
+              <p className="text-[10px] text-slate-400 font-medium mt-0.5 leading-snug truncate">Cross-domain master visualization.</p>
+            </div>
+          </div>
+        )}
 
         {canExportData && (
-          <div onClick={() => onMasterExport('all', 'all')} className="bg-blue-900 dark:bg-blue-950 rounded-xl shadow-sm border border-blue-800 dark:border-blue-900 p-4 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-1 hover:border-blue-400 dark:hover:border-blue-700 group lg:col-span-2">
-            <div className="w-10 h-10 rounded-full bg-blue-800 dark:bg-blue-900 text-blue-200 flex items-center justify-center mr-3 group-hover:bg-blue-700 group-hover:text-white transition-colors shrink-0">
-              <Download size={18} />
+          <div onClick={() => onMasterExport('all', 'all')} className="bg-blue-900 dark:bg-blue-950 rounded-xl shadow-sm border border-blue-800 dark:border-blue-900 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-blue-400 dark:hover:border-blue-700 group lg:col-span-4">
+            <div className="w-8 h-8 rounded-full bg-blue-800 dark:bg-blue-900 text-blue-200 flex items-center justify-center mr-2.5 group-hover:bg-blue-700 group-hover:text-white transition-colors shrink-0">
+              <Download size={15} />
             </div>
-            <div>
-              <h3 className="text-sm font-extrabold text-white leading-tight">Download Master Database</h3>
-              <p className="text-[11px] text-blue-200 dark:text-blue-300/70 font-medium mt-0.5 leading-snug">Export full encrypted .xlsx ledger.</p>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Download Master Database</h3>
+              <p className="text-[10px] text-blue-200 dark:text-blue-300/70 font-medium mt-0.5 leading-snug truncate">Export full encrypted .xlsx ledger.</p>
             </div>
           </div>
         )}
@@ -1688,7 +1692,7 @@ const DashboardLayout = ({
             ? 'hidden w-0' 
             : (sidebarOpen ? 'w-72 md:w-80' : 'w-16')
         }`}>
-          <div className={`p-5 flex items-center border-b border-slate-700 bg-slate-900 sticky top-0 z-50 transition-all ${sidebarOpen ? 'justify-between' : 'justify-center'}`}>
+          <div className={`px-3 py-2.5 flex items-center border-b border-slate-700 bg-slate-900 sticky top-0 z-50 transition-all ${sidebarOpen ? 'justify-between' : 'justify-center'}`}>
             {sidebarOpen && (
               <div className="flex items-center min-w-max">
                 <div className="rounded-full bg-cover bg-repeat-x shrink-0 mr-2 border border-slate-700/50" style={{ width: '20px', height: '20px', backgroundImage: "url('/UPF Flag Emblem.png')", animation: "spinFauxGlobe 28s linear infinite", boxShadow: "inset -3px -3px 5px rgba(0, 0, 0, 0.8), inset 1px 1px 2px rgba(255, 255, 255, 0.5), 0 0 3px rgba(255, 255, 255, 0.2)" }}></div>
@@ -1703,12 +1707,12 @@ const DashboardLayout = ({
           <div className="flex-1 overflow-y-auto py-2 custom-scrollbar overflow-x-hidden">
             {sidebarOpen && <div className="px-6 mb-2 text-xs font-bold text-orange-500 uppercase tracking-wider min-w-max">📋 Select Domain Category</div>}
             
-            <nav className="space-y-1 mb-8">
+            <nav className="space-y-0.5 mb-3">
               {navItems.map((item) => (
                 <button 
                   key={item.id} 
                   onClick={() => setCurrentPage(item.id)}
-                  className={`w-full flex items-center py-3 transition-all duration-300 text-left ${sidebarOpen ? 'px-6' : 'px-0 justify-center'} ${
+                  className={`w-full flex items-center py-1.5 transition-all duration-200 text-left ${sidebarOpen ? 'px-4' : 'px-0 justify-center'} ${
                     item.id === 'Admin_Communication' && hasUnreadComms && currentPage !== item.id
                       ? 'bg-blue-900/60 border-l-4 border-green-500 text-green-400 animate-pulse shadow-[inset_0_0_15px_rgba(34,197,94,0.15)]'
                       : currentPage === item.id 
@@ -1716,14 +1720,14 @@ const DashboardLayout = ({
                         : 'text-slate-300 hover:bg-slate-800 hover:text-white border-l-4 border-transparent'
                   }`}
                 >
-                  <div className="min-w-[24px] flex justify-center shrink-0">{item.icon}</div>
+                  <div className="min-w-[20px] flex justify-center shrink-0">{item.icon}</div>
                   {sidebarOpen && (
-                    <span className={`ml-3 font-medium text-sm flex items-center justify-between flex-1 min-w-max ${
+                    <span className={`ml-2.5 font-medium text-xs flex items-center justify-between flex-1 min-w-max ${
                       item.id === 'Admin_Communication' && hasUnreadComms ? 'text-green-300 font-extrabold tracking-wide' : ''
                     }`}>
                       {item.name}
                       {item.id === 'Admin_Communication' && hasUnreadComms && (
-                        <span className="text-[9px] bg-green-500/20 text-green-300 border border-green-400/50 px-2 py-0.5 rounded uppercase tracking-wider ml-2 shadow-[0_0_8px_rgba(34,197,94,0.4)]">
+                        <span className="text-[9px] bg-green-500/20 text-green-300 border border-green-400/50 px-1.5 py-0.5 rounded uppercase tracking-wider ml-2">
                           New Dispatch
                         </span>
                       )}
@@ -1858,26 +1862,26 @@ const DashboardLayout = ({
           </div>
 
 
-          <div className={`p-4 border-t border-slate-700 bg-slate-950 shrink-0 flex flex-col transition-all ${sidebarOpen ? '' : 'items-center'}`}>
+          <div className={`p-2.5 border-t border-slate-700 bg-slate-950 shrink-0 flex flex-col transition-all ${sidebarOpen ? '' : 'items-center'}`}>
             <div
-              className={`flex items-center rounded transition-colors ${canOpenProfile ? 'cursor-pointer hover:bg-slate-800' : 'cursor-default'} ${sidebarOpen ? 'mb-4 px-2 p-2' : 'justify-center p-2 mb-3'}`}
+              className={`flex items-center rounded transition-colors ${canOpenProfile ? 'cursor-pointer hover:bg-slate-800' : 'cursor-default'} ${sidebarOpen ? 'mb-1.5 px-2 py-1.5' : 'justify-center p-1.5 mb-1.5'}`}
               onClick={() => { if (canOpenProfile) setCurrentPage('profile'); }}
             >
-               <div className="w-8 h-8 bg-blue-600 rounded-full flex items-center justify-center text-white font-bold text-sm shadow overflow-hidden shrink-0">
+               <div className="w-7 h-7 bg-blue-600 rounded-full flex items-center justify-center text-white font-bold text-xs shadow overflow-hidden shrink-0">
                  {currentUser?.profile_photo_path ? (
                    <img src={currentUser.profile_photo_path} alt="" className="w-full h-full object-cover" onError={(e) => { e.target.style.display='none'; }} />
                  ) : (currentUser?.name?.charAt(0) || 'A')}
                </div>
                {sidebarOpen && (
-                 <div className="ml-3 flex-1 overflow-hidden min-w-max">
-                   <div className="text-sm font-bold leading-tight truncate">{currentUser?.name || 'Guest'}</div>
-                   <div className="text-xs font-bold text-green-400 uppercase truncate">{currentUser?.role || 'N/A'} • {currentUser?.station || 'N/A'}</div>
+                 <div className="ml-2.5 flex-1 overflow-hidden min-w-max">
+                   <div className="text-xs font-bold text-white leading-tight truncate">{currentUser?.name || 'Guest'}</div>
+                   <div className="text-[10px] font-bold text-green-400 uppercase truncate">{currentUser?.role || 'N/A'} • {currentUser?.station || 'N/A'}</div>
                  </div>
                )}
             </div>
-            <button onClick={onLogout} className={`flex items-center w-full py-2 text-red-400 hover:bg-slate-800 rounded-lg transition-colors border border-transparent hover:border-red-900 cursor-pointer ${sidebarOpen ? 'px-4 justify-start' : 'px-0 justify-center'}`}>
-               <LogOut size={18} />
-               {sidebarOpen && <span className="ml-3 font-medium text-sm min-w-max">Secure Logout</span>}
+            <button onClick={onLogout} className={`flex items-center w-full py-1.5 text-red-400 hover:bg-slate-800 rounded-lg transition-colors border border-transparent hover:border-red-900 cursor-pointer ${sidebarOpen ? 'px-3 justify-start' : 'px-0 justify-center'}`}>
+               <LogOut size={16} />
+               {sidebarOpen && <span className="ml-2.5 font-medium text-xs min-w-max">Secure Logout</span>}
             </button>
           </div>
         </div>

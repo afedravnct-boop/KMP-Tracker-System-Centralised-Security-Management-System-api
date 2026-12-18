@@ -1,516 +1,38 @@
-/* =========================================================
+/* ============================================================================
    MANDATORY TAILWIND DIRECTIVES (DO NOT REMOVE)
-   ========================================================= */
+   ============================================================================ */
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-
-
-input[type="text"], textarea {
-  text-transform: none; /* Keeps NeonDB data clean while user types normally, or use capitalize */
-}
-
-/* =========================================================
-   0. GLOBAL SYSTEM FONT & ROOT SCALING
-   ========================================================= */
-@layer base {
-  html {
-    /* 🚨 THIS IS THE FIX: Scaling html shrinks all Tailwind boxes, padding, and text */
-    font-size: 12px !important; 
-    -webkit-font-smoothing: antialiased !important;
-    -moz-osx-font-smoothing: grayscale !important;
-  }
-  body {
-    font-family: 'Tahoma', Geneva, Verdana, sans-serif;
-    background-color: #f8fafc;
-    color: #0f172a;
-    overflow-x: hidden;
-    letter-spacing: -0.01em;
-  }
-}
-
-/* =========================================================
-   1. GLOBAL UTILITIES & SCROLLBARS
-   ========================================================= */
-.custom-scrollbar::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-.custom-scrollbar::-webkit-scrollbar-track {
-  background: transparent;
-}
-.custom-scrollbar::-webkit-scrollbar-thumb {
-  background-color: rgba(156, 163, 175, 0.5);
-  border-radius: 20px;
-}
-.custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(107, 114, 128, 0.8);
-}
-
-/* =========================================================
-   2. DASHBOARD WATERMARKS & BACKGROUNDS
-   ========================================================= */
-.uganda-flag-wave-diagonal {
-  background: repeating-linear-gradient(
-    45deg,
-    #000000 0,
-    #000000 20px,
-    #FCD116 20px,
-    #FCD116 40px,
-    #D91B23 40px,
-    #D91B23 60px
-  );
-  background-size: 200% 200%;
-  animation: waveDiagonal 30s linear infinite;
-}
-
-@keyframes waveDiagonal {
-  0% { background-position: 0 0; }
-  100% { background-position: 100% 100%; }
-}
-
-/* =========================================================
-   3. LOGIN SCREEN CURTAIN & GLOBE SYSTEM
-   ========================================================= */
-
-.upf-css-globe {
-  width: 80px;
-  height: 80px;
-  border-radius: 50%;
-  background-image: url('/UPF Flag Emblem.png');
-  background-size: auto 100%;
-  background-repeat: repeat-x;
-  /* 🟢 Driven by Epoch time instead of independent CSS timers */
-  background-position: var(--universal-globe-pos, 0px) 0;
-  box-shadow: inset -10px -10px 20px rgba(0, 0, 0, 0.9), 
-              inset 4px 4px 10px rgba(255, 255, 255, 0.5), 
-              0 0 25px rgba(234, 179, 8, 0.4);
-  will-change: background-position;
-}
-
-/* 🟢 Fixed Login Globe Keyframe (Matches Workspace Mechanics) */
-@keyframes spinFauxGlobe {
-  0% {
-    background-position: 0 0;
-  }
-  100% {
-    background-position: 800px 0;
-  }
-}
-
-/* 🟢 Fixed Seamless Globe Keyframe */
-@keyframes spinGlobeSeamless {
-  0% {
-    background-position: 0 0;
-  }
-  100% {
-    background-position: 800px 0;
-  }
-}
-
-.animate-spin-globe {
-  background-image: url('/UPF Flag Emblem.png');
-  background-size: cover;
-  background-repeat: repeat-x;
-  /* Now correctly points to the existing seamless keyframe */
-  animation: spinGlobeSeamless 16s linear infinite;
-}
-
-@keyframes pulseSpin {
-  0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.6; }
-  50% { transform: scale(1.15) rotate(180deg); opacity: 1; }
-}
-
-.animate-pulse-spin {
-  animation: pulseSpin 4s ease-in-out infinite;
-}
-
-/* Sweep & Settle Title Animation for Login Curtain */
-.curtain-title-container {
-  overflow: visible;
-  max-width: none; /* Let text flex freely beyond imaginary box constraints */
-  width: max-content; /* Size dynamically to the content length */
-  margin: 0 auto;
-  padding: 0 1rem;
-  box-sizing: border-box;
-  text-align: center;
-}
-
-.curtain-title-container h1, 
-.curtain-title-container span {
-  /* 🟢 Force single-line display so words never wrap or cut awkwardly */
-  white-space: nowrap !important;
-  word-break: keep-all !important;
-  overflow-wrap: normal !important;
-  font-size: clamp(0.85rem, 1.7vw, 1.3rem) !important;
-  letter-spacing: -0.01em;
-}
-
-@media (max-width: 640px) {
-  .curtain-title-container h1, 
-  .curtain-title-container span {
-    font-size: clamp(0.6rem, 2.9vw, 1rem) !important;
-  }
-}
-
-@keyframes sweepLetter {
-  0% {
-    opacity: 0;
-    transform: translateY(20px) rotateX(-90deg);
-  }
-  100% {
-    opacity: 1;
-    transform: translateY(0) rotateX(0deg);
-  }
-}
-
-.animate-sweep-letter {
-  display: inline-block;
-  animation: sweepLetter 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
-}
-
-
-/* =========================================================
-   4. WORKSPACE STANDBY SECURITY CURTAIN & ORBITAL GLOBE
-   ========================================================= */
-
-/* 🟢 ALTERNATING BACKGROUND COLOR ANIMATION FOR IDLE CURTAIN */
-@keyframes curtainColorShift {
-  0%   { background-color: #0f172a; } /* Dark Slate */
-  33%  { background-color: #1e293b; } /* Medium Dark Slate */
-  66%  { background-color: #172554; } /* Deep Navy */
-  100% { background-color: #0f172a; } /* Loop back */
-}
-
-/* Apply alternating color transition to idle container elements */
-.idle-curtain-bg {
-  animation: curtainColorShift 20s ease-in-out infinite;
-  transition: background-color 2s ease;
-  
-  /* 🚨 THE CRITICAL FIX: Traps the 3D depth inside this layer so it cannot bleed through modals or dropdowns */
-  isolation: isolate; 
-  position: relative;
-  z-index: 1;
-}
-
-.idle-backdrop-emblem {
-  position: absolute;
-  inset: 0;
-  background-image: url('/UPF Flag Emblem.png');
-  background-size: cover;
-  background-position: center;
-  opacity: 0.08;
-}
-
-/* 65vmin Radial Sphere Canvas with 3D Perspective */
-.idle-center-container {
-  position: relative;
-  width: 65vmin;
-  height: 65vmin;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 50%;
-  box-shadow: 0 0 50px rgba(14, 165, 233, 0.15), inset 0 0 50px rgba(14, 165, 233, 0.15);
-  background: radial-gradient(circle, rgba(14, 165, 233, 0.05) 0%, transparent 60%);
-  
-  /* 🟢 Preserved 3D Beauty */
-  perspective: 1200px;
-  transform-style: preserve-3d;
-  
-  /* 🟢 Hardware Acceleration to stop text fragmenting/tearing */
-  backface-visibility: hidden;
-  will-change: transform; 
-}
-
-/* Flattened spin so text is perfectly upright and readable */
-@keyframes spinEquator {
-  0% { transform: rotateZ(0deg); }
-  100% { transform: rotateZ(360deg); }
-}
-
-/* 3D Rolling texture animation for the map sphere */
-@keyframes spinMapSphere {
-  0% { background-position: 0 0; }
-  100% { background-position: 800px 0; } 
-}
-
-/* Central Map Surface */
-.spinning-map-globe {
-  position: absolute;
-  inset: 0;               
-  margin: auto;          
-  width: 55%;            
-  height: 55%;
-  border-radius: 50%;
-  transform: translateZ(10px);  
-  backface-visibility: hidden;
-  background-size: auto 100%;
-  background-repeat: repeat-x;
-  /* 🟢 Driven by the exact same Epoch variable */
-  background-position: var(--universal-globe-pos, 0px) 0;
-  box-shadow: inset -20px -20px 40px rgba(0, 0, 0, 0.9), 
-              inset 10px 10px 20px rgba(255, 255, 255, 0.4), 
-              0 0 30px rgba(56, 189, 248, 0.3);
-  will-change: background-position;
-}
-
-@keyframes spin-orbit-y {
-  0% { transform: rotateY(0deg); }
-  100% { transform: rotateY(360deg); }
-}
-
-/* 🟢 Force orbiting text elements to render cleanly */
-.idle-center-container > div {
-  backface-visibility: hidden;
-  -webkit-font-smoothing: subpixel-antialiased;
-}
-
-
-/* =========================================================
-   5. SNOW SMOKE METRIC CARDS
-   ========================================================= */
-.metric-card-snow-smoke {
-  background: linear-gradient(135deg, rgba(241, 245, 249, 0.8) 0%, rgba(226, 232, 240, 0.4) 100%);
-  backdrop-filter: blur(16px) saturate(120%);
-  -webkit-backdrop-filter: blur(16px) saturate(120%);
-  border-radius: 16px;
-  border: 1px solid rgba(203, 213, 225, 0.6);
-  box-shadow: 
-    0 10px 30px rgba(100, 116, 139, 0.15),
-    inset 0 0 25px rgba(255, 255, 255, 0.9), 
-    inset 2px 2px 6px rgba(255, 255, 255, 1);
-  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.3s ease;
-  position: relative;
-  overflow: hidden;
-}
-
-.metric-card-snow-smoke:hover {
-  transform: translateY(-4px) scale(1.02);
-  box-shadow: 
-    0 15px 35px rgba(100, 116, 139, 0.22),
-    inset 0 0 35px rgba(255, 255, 255, 1),
-    inset 2px 2px 10px rgba(255, 255, 255, 1);
-}
-
-.metric-card-snow-smoke::before {
-  content: '';
-  position: absolute;
-  top: -50%;
-  left: -50%;
-  width: 200%;
-  height: 200%;
-  background: radial-gradient(circle, rgba(255,255,255,0.7) 0%, transparent 60%);
-  transform: rotate(45deg);
-  pointer-events: none;
-  animation: driftSmoke 15s linear infinite;
-}
-
-@keyframes driftSmoke {
-  0% { transform: rotate(0deg) translate(0, 0); }
-  50% { transform: rotate(180deg) translate(10%, 10%); }
-  100% { transform: rotate(360deg) translate(0, 0); }
-}
-
-/* Expands padding specifically for touchscreen users */
-@media (pointer: coarse) {
-  button, input, select {
-    min-height: 44px;
-  }
-}
-
-/* =========================================================
-   6. HIGH-DENSITY COMMAND UI REDUCTION
-   ========================================================= */
-.compact-ui-card {
-  padding: 0.85rem !important;
-}
-
-.compact-ui-table th, 
-.compact-ui-table td {
-  padding-top: 0.5rem !important;
-  padding-bottom: 0.5rem !important;
-  font-size: 11px !important;
-}
-
-/* ========================================================
-   7. SYSTEM-WIDE MOBILE TABLE & SCROLLING FIX
-   ======================================================== */
-
-body, html {
-  overflow-x: hidden;
-  width: 100%;
-  -webkit-text-size-adjust: 100%;
-}
-
-/* Force hardware-accelerated momentum scrolling on all tables */
-.overflow-x-auto, 
-.custom-scrollbar {
-  -webkit-overflow-scrolling: touch !important;
-  max-width: 100vw;
-  scroll-behavior: smooth;
-  scrollbar-width: thin;
-  scrollbar-color: #94a3b8 transparent;
-  padding-bottom: 8px;
-}
-
-/* Ensure tables stretch properly to trigger the scrollbar */
-.overflow-x-auto table,
-.custom-scrollbar table {
-  min-width: max-content;
-  width: 100%;
-}
-
-/* Highly visible custom mobile scrollbars */
-.overflow-x-auto::-webkit-scrollbar,
-.custom-scrollbar::-webkit-scrollbar {
-  height: 8px;
-}
-
-.overflow-x-auto::-webkit-scrollbar-track,
-.custom-scrollbar::-webkit-scrollbar-track {
-  background: rgba(0, 0, 0, 0.03);
-  border-radius: 8px;
-}
-
-.overflow-x-auto::-webkit-scrollbar-thumb,
-.custom-scrollbar::-webkit-scrollbar-thumb {
-  background-color: #cbd5e1;
-  border-radius: 8px;
-}
-
-/* =========================================================
-   8. GLOBAL NARRATIVE & QUILL EDITOR WORD-WRAPPING FIX
-   ========================================================= */
-.ql-editor,
-.ql-editor p,
-.ql-editor span,
-.ql-editor div {
-  word-break: break-word !important;
-  overflow-wrap: break-word !important;
-  white-space: pre-wrap !important;
-  max-width: 100% !important;
-}
-
-/* =========================================================
-   9. GLOBAL SYSTEM FONT & ROOT SCALING (TAHOMA ENFORCED)
-   ========================================================= */
-@layer base {
-  html {
-    font-size: 11px !important;
-    -webkit-font-smoothing: auto !important;
-    -moz-osx-font-smoothing: auto !important;
-    text-rendering: optimizeLegibility;
-  }
-
-  html,
-  body,
-  button,
-  input,
-  select,
-  textarea,
-  table,
-  th,
-  td,
-  .font-sans,
-  .ql-container,
-  .ql-editor {
-    font-family: 'Tahoma', Geneva, Verdana, sans-serif !important;
-  }
-
-  body {
-    background-color: #f8fafc;
-    color: #0f172a;
-    overflow-x: hidden;
-    line-height: 1.35;
-    letter-spacing: 0;
-  }
-}
-
-/* Enterprise Geometry & Clean Word-Wrapping (Outside @layer base to override Tailwind utilities) */
-.rounded-xl,
-.rounded-2xl {
-  border-radius: 5px !important;
-}
-
-.rounded-lg {
-  border-radius: 4px !important;
-}
-
-.shadow-xl,
-.shadow-2xl {
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.18) !important;
-}
-
-.shadow-md,
-.shadow-lg {
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12) !important;
-}
-
-.ql-editor,
-.ql-editor p,
-.ql-editor span {
-  word-break: normal !important;
-  overflow-wrap: break-word !important;
-}
-
-/* Preserve Receipt & Monospace Fonts (Overrides Tahoma on .font-mono elements) */
-.font-mono,
-.font-mono *,
-.receipt-font,
-.receipt-font * {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
-}
-
-/* ============================================================
-   UNIVERSAL READ-ONLY GLOBAL OBSERVER VISUAL LOCK
-   ============================================================ */
-body.readonly-observer-mode main [data-ro-locked="true"],
-body.readonly-observer-mode main .ql-editor,
-body.readonly-observer-mode main .ql-toolbar,
-body.readonly-observer-mode main textarea,
-body.readonly-observer-mode main form input:not([type="search"]),
-body.readonly-observer-mode main form select,
-body.readonly-observer-mode main form button[type="submit"] {
-  background-color: #e2e8f0 !important;
-  color: #64748b !important;
-  border-color: #cbd5e1 !important;
-  cursor: not-allowed !important;
-  pointer-events: none !important;
-  opacity: 0.65 !important;
-}
-
-body.readonly-observer-mode main .ql-container {
-  background-color: #e2e8f0 !important;
-  cursor: not-allowed !important;
-}
-
-/* Keep your existing Tailwind import/directives at the top of src/index.css */
-
 /* ============================================================================
-   1. UNIVERSAL LIGHT & DARK THEME TOKENS
+   1. SINGLE SOURCE OF TRUTH: THEME TOKENS & INTERNATIONAL TYPOGRAPHY
    ============================================================================ */
 :root {
   color-scheme: light;
+  --kmp-font-sans: Tahoma, Geneva, Verdana, sans-serif;
+  --kmp-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --kmp-font-receipt: 'Courier New', Courier, 'Lucida Console', monospace;
+
   --kmp-bg-app: #f1f5f9;          /* slate-100 */
-  --kmp-bg-surface: #ffffff;      /* white cards & panels */
-  --kmp-bg-subtle: #f8fafc;       /* slate-50 table stripes & toolbars */
-  --kmp-bg-elevated: #ffffff;     /* modals & popovers */
-  --kmp-bg-input: #ffffff;        /* search bars, inputs & selects */
+  --kmp-bg-surface: #ffffff;      /* cards & panels */
+  --kmp-bg-subtle: #f8fafc;       /* stripes & toolbars */
+  --kmp-bg-input: #ffffff;
   --kmp-bg-input-disabled: #e2e8f0;
 
   --kmp-text-primary: #0f172a;    /* slate-900 */
   --kmp-text-secondary: #334155;  /* slate-700 */
   --kmp-text-muted: #64748b;      /* slate-500 */
-  --kmp-text-placeholder: #64748b;
 
   --kmp-border: #cbd5e1;          /* slate-300 */
   --kmp-border-subtle: #e2e8f0;   /* slate-200 */
   --kmp-border-focus: #2563eb;    /* blue-600 */
   --kmp-ring-focus: rgba(37, 99, 235, 0.22);
 
-  --kmp-table-row-hover: #eff6ff; /* blue-50 */
-  --kmp-scroll-track: #f1f5f9;
+  --kmp-table-head-bg: #f1f5f9;
+  --kmp-table-head-text: #0f172a;
+  --kmp-table-row-hover: #eff6ff;
+
+  --kmp-scroll-track: rgba(15, 23, 42, 0.04);
   --kmp-scroll-thumb: #94a3b8;
 }
 
@@ -519,39 +41,73 @@ body.readonly-observer-mode main .ql-container {
   --kmp-bg-app: #020617;          /* slate-950 */
   --kmp-bg-surface: #0f172a;      /* slate-900 */
   --kmp-bg-subtle: #1e293b;       /* slate-800 */
-  --kmp-bg-elevated: #0f172a;     /* slate-900 */
-  --kmp-bg-input: #020617;        /* slate-950 */
+  --kmp-bg-input: #0f172a;
   --kmp-bg-input-disabled: #1e293b;
 
   --kmp-text-primary: #f8fafc;    /* slate-50 */
   --kmp-text-secondary: #e2e8f0;  /* slate-200 */
   --kmp-text-muted: #94a3b8;      /* slate-400 */
-  --kmp-text-placeholder: #94a3b8;
 
   --kmp-border: #334155;          /* slate-700 */
   --kmp-border-subtle: #1e293b;   /* slate-800 */
   --kmp-border-focus: #38bdf8;    /* sky-400 */
   --kmp-ring-focus: rgba(56, 189, 248, 0.25);
 
+  --kmp-table-head-bg: #1e293b;
+  --kmp-table-head-text: #f8fafc;
   --kmp-table-row-hover: rgba(30, 41, 59, 0.75);
+
   --kmp-scroll-track: #0f172a;
   --kmp-scroll-thumb: #475569;
 }
 
 /* ============================================================================
-   2. BASE DOCUMENT & TYPOGRAPHY DEFAULTS
+   2. BASE DOCUMENT, TYPOGRAPHY & FORM CONTROLS (LAYERED — NO !important FIGHTS)
    ============================================================================ */
 @layer base {
+  html {
+    font-size: 8.8px; /* Matches 80% browser zoom proportions while at 100% zoom */
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    -webkit-text-size-adjust: 100%;
+    overflow-x: hidden;
+    width: 100%;
+  }
+
   html,
   body,
   #root {
+    min-height: 100vh;
     background-color: var(--kmp-bg-app);
     color: var(--kmp-text-primary);
-    min-height: 100vh;
-    -webkit-font-smoothing: antialiased;
+    font-family: var(--kmp-font-sans);
+    font-size: 1rem; /* 13px base body */
+    line-height: 1.45;
+    letter-spacing: 0.01em; /* Keeps Tahoma crisp on modern screens */
+    overflow-x: hidden;
+    width: 100%;
   }
 
-  /* Universal Search Bars, Text Inputs, Dropdowns & Textareas */
+
+  button,
+  input,
+  select,
+  textarea,
+  table,
+  th,
+  td,
+  .ql-container,
+  .ql-editor {
+    font-family: var(--kmp-font-sans);
+  }
+
+  input[type="text"],
+  textarea {
+    text-transform: none;
+  }
+
+  /* Universal Inputs, Selects & Textareas (Tailwind classes can still override cleanly) */
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
   select,
   textarea {
@@ -563,7 +119,7 @@ body.readonly-observer-mode main .ql-container {
 
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"])::placeholder,
   textarea::placeholder {
-    color: var(--kmp-text-placeholder);
+    color: var(--kmp-text-muted);
     opacity: 1;
   }
 
@@ -583,14 +139,14 @@ body.readonly-observer-mode main .ql-container {
     cursor: not-allowed;
   }
 
-  /* Native <select> popup options (prevents white-on-white in Windows Chrome/Edge) */
+  /* Native <select> dropdown options (prevents white-on-white on Windows) */
   select option,
   select optgroup {
     background-color: var(--kmp-bg-surface);
     color: var(--kmp-text-primary);
   }
 
-  /* Browser Autofill Override (prevents invisible text on saved credentials/searches) */
+  /* Browser Autofill Fix */
   input:-webkit-autofill,
   input:-webkit-autofill:hover,
   input:-webkit-autofill:focus,
@@ -599,211 +155,521 @@ body.readonly-observer-mode main .ql-container {
     -webkit-box-shadow: 0 0 0 1000px var(--kmp-bg-input) inset !important;
     transition: background-color 5000s ease-in-out 0s;
   }
+
+  table tbody tr {
+    transition: background-color 0.12s ease;
+  }
+
+  table tbody tr:hover {
+    background-color: var(--kmp-table-row-hover);
+  }
+}
+
+/* Preserve Code / Ref Monospace Fonts */
+.font-mono,
+.font-mono * {
+  font-family: var(--kmp-font-mono) !important;
+}
+
+/* Dedicated Official Receipt Font (Screen & Print) */
+.receipt-font,
+.receipt-font * {
+  font-family: var(--kmp-font-receipt) !important;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
 }
 
 /* ============================================================================
-   3. DARK-CONTAINER INPUTS (MODALS & DARK COMMAND BARS IN LIGHT MODE)
+   3. SCOPED DARK-SURFACE INPUTS & LEGACY DARK-MODE FALLBACKS (LOW-CONFLICT)
    ============================================================================ */
-.bg-slate-900 input:not([type="checkbox"]):not([type="radio"]),
-.bg-slate-900 select,
-.bg-slate-900 textarea,
-.bg-slate-950 input:not([type="checkbox"]):not([type="radio"]),
-.bg-slate-950 select,
-.bg-slate-950 textarea {
+/* Only style inputs directly inside dark containers (never leaks into nested .bg-white cards) */
+:where(.bg-slate-900, .bg-slate-950) > input:not([type="checkbox"]):not([type="radio"]),
+:where(.bg-slate-900, .bg-slate-950) > select,
+:where(.bg-slate-900, .bg-slate-950) > textarea,
+:where(.bg-slate-900, .bg-slate-950) :where(form, div):not(.bg-white):not(.bg-slate-50) > input:not([type="checkbox"]):not([type="radio"]),
+:where(.bg-slate-900, .bg-slate-950) :where(form, div):not(.bg-white):not(.bg-slate-50) > select,
+:where(.bg-slate-900, .bg-slate-950) :where(form, div):not(.bg-white):not(.bg-slate-50) > textarea {
   background-color: #020617;
   color: #f8fafc;
   border-color: #334155;
 }
 
-.bg-slate-900 input::placeholder,
-.bg-slate-950 input::placeholder,
-.bg-slate-900 textarea::placeholder,
-.bg-slate-950 textarea::placeholder {
-  color: #94a3b8;
+/* Gentle dark-mode adaptation ONLY for legacy elements missing explicit dark:* classes */
+@layer utilities {
+  .dark .bg-white:not([class*="dark:bg-"]):not(.a4-print-sheet),
+  .dark .bg-gray-50:not([class*="dark:bg-"]),
+  .dark .bg-slate-50:not([class*="dark:bg-"]) {
+    background-color: var(--kmp-bg-surface);
+    color: var(--kmp-text-primary);
+  }
+
+  .dark .bg-gray-100:not([class*="dark:bg-"]),
+  .dark .bg-slate-100:not([class*="dark:bg-"]),
+  .dark .bg-gray-200:not([class*="dark:bg-"]),
+  .dark .bg-slate-200:not([class*="dark:bg-"]) {
+    background-color: var(--kmp-bg-subtle);
+    color: var(--kmp-text-secondary);
+  }
+
+  .dark .border-slate-200:not([class*="dark:border-"]),
+  .dark .border-slate-300:not([class*="dark:border-"]),
+  .dark .border-gray-200:not([class*="dark:border-"]),
+  .dark .border-gray-300:not([class*="dark:border-"]) {
+    border-color: var(--kmp-border);
+  }
+
+  .dark .text-black:not([class*="dark:text-"]),
+  .dark .text-slate-900:not([class*="dark:text-"]),
+  .dark .text-slate-800:not([class*="dark:text-"]),
+  .dark .text-gray-900:not([class*="dark:text-"]),
+  .dark .text-gray-800:not([class*="dark:text-"]) {
+    color: var(--kmp-text-primary);
+  }
+
+  .dark .text-slate-700:not([class*="dark:text-"]),
+  .dark .text-slate-600:not([class*="dark:text-"]),
+  .dark .text-gray-700:not([class*="dark:text-"]),
+  .dark .text-gray-600:not([class*="dark:text-"]) {
+    color: var(--kmp-text-secondary);
+  }
+
+  .dark .text-slate-500:not([class*="dark:text-"]),
+  .dark .text-gray-500:not([class*="dark:text-"]) {
+    color: var(--kmp-text-muted);
+  }
 }
 
-.bg-slate-900 select option,
-.bg-slate-950 select option {
-  background-color: #0f172a;
-  color: #f8fafc;
-}
-
-/* ============================================================================
-   4. ANTI-WASHOUT SAFEGUARDS FOR CARDS, TABLES & LEGACY COMPONENTS
-   ============================================================================ */
-/* In Light Mode: ensure light surfaces never render faint white/light-gray text */
-:root:not(.dark) .bg-white,
-:root:not(.dark) .bg-slate-50,
-:root:not(.dark) .bg-slate-100 {
-  color: #0f172a;
-}
-
-:root:not(.dark) .bg-white :is(.text-white, .text-slate-100, .text-slate-200):not(
-  [class*="bg-slate-8"],
-  [class*="bg-slate-9"],
-  [class*="bg-blue-6"],
-  [class*="bg-blue-7"],
-  [class*="bg-emerald-6"],
-  [class*="bg-emerald-7"],
-  [class*="bg-red-6"],
-  [class*="bg-red-7"],
-  [class*="bg-amber-6"],
-  [class*="bg-indigo-6"],
-  [class*="bg-cyan-6"],
-  [class*="bg-rose-6"],
-  [class*="bg-black"],
-  button,
-  a
-) {
-  color: #0f172a;
-}
-
-/* In Dark Mode: automatically adapt components that forgot dark:bg-* / dark:text-* */
-.dark .bg-white:not([class*="dark:bg-"]):not(.a4-print-sheet),
-.dark .bg-gray-50:not([class*="dark:bg-"]),
-.dark .bg-slate-50:not([class*="dark:bg-"]) {
-  background-color: #0f172a !important;
-  color: #f8fafc !important;
-}
-
-.dark .bg-gray-100:not([class*="dark:bg-"]),
-.dark .bg-slate-100:not([class*="dark:bg-"]),
-.dark .bg-gray-200:not([class*="dark:bg-"]),
-.dark .bg-slate-200:not([class*="dark:bg-"]) {
-  background-color: #1e293b !important;
-  color: #f1f5f9 !important;
-}
-
-.dark .border-slate-200:not([class*="dark:border-"]),
-.dark .border-slate-300:not([class*="dark:border-"]),
-.dark .border-gray-200:not([class*="dark:border-"]),
-.dark .border-gray-300:not([class*="dark:border-"]) {
-  border-color: #334155 !important;
-}
-
-.dark .text-black:not([class*="dark:text-"]),
-.dark .text-slate-900:not([class*="dark:text-"]),
-.dark .text-slate-800:not([class*="dark:text-"]),
-.dark .text-gray-900:not([class*="dark:text-"]),
-.dark .text-gray-800:not([class*="dark:text-"]) {
-  color: #f8fafc !important;
-}
-
-.dark .text-slate-700:not([class*="dark:text-"]),
-.dark .text-slate-600:not([class*="dark:text-"]),
-.dark .text-gray-700:not([class*="dark:text-"]),
-.dark .text-gray-600:not([class*="dark:text-"]) {
-  color: #cbd5e1 !important;
-}
-
-.dark .text-slate-500:not([class*="dark:text-"]),
-.dark .text-gray-500:not([class*="dark:text-"]) {
-  color: #94a3b8 !important;
-}
-
-/* Force all search bars, inputs, selects & date pickers to stay readable in Dark Mode */
-.dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
-.dark select,
-.dark textarea {
-  background-color: #0f172a !important;
-  color: #f8fafc !important;
-  border-color: #475569 !important;
-}
-
-.dark input::placeholder,
-.dark textarea::placeholder {
-  color: #94a3b8 !important;
-  opacity: 1 !important;
-}
-
-.dark input:disabled,
-.dark select:disabled,
-.dark textarea:disabled {
-  background-color: #1e293b !important;
-  color: #94a3b8 !important;
-  border-color: #334155 !important;
-}
-
-/* Force all ledgers & tables to stay high-contrast in Dark Mode */
-.dark table {
-  color: #f1f5f9 !important;
-}
-
-.dark thead,
-.dark thead tr,
-.dark th {
-  background-color: #1e293b !important;
-  color: #f8fafc !important;
-  border-color: #334155 !important;
-}
-
-.dark tbody tr {
-  background-color: #0f172a;
-  border-color: #1e293b !important;
-}
-
-.dark td {
-  border-color: #1e293b !important;
-}
-
-/* ReactQuill editors in Dark Mode */
+/* ReactQuill Dark Mode */
 .dark .ql-toolbar.ql-snow {
-  background-color: #1e293b !important;
-  border-color: #475569 !important;
+  background-color: #1e293b;
+  border-color: #475569;
 }
 
 .dark .ql-container.ql-snow {
-  background-color: #0f172a !important;
-  border-color: #475569 !important;
-  color: #f8fafc !important;
+  background-color: #0f172a;
+  border-color: #475569;
+  color: #f8fafc;
 }
 
-.dark .ql-snow .ql-stroke {
-  stroke: #cbd5e1 !important;
-}
+.dark .ql-snow .ql-stroke { stroke: #cbd5e1; }
+.dark .ql-snow .ql-fill { fill: #cbd5e1; }
+.dark .ql-snow .ql-picker { color: #cbd5e1; }
 
-.dark .ql-snow .ql-fill {
-  fill: #cbd5e1 !important;
-}
-
-.dark .ql-snow .ql-picker {
-  color: #cbd5e1 !important;
-}
- /* ============================================================================
-   5. UNIVERSAL TABLE & STICKY HEADER CONTRAST
+/* ============================================================================
+   4. ENTERPRISE GEOMETRY, COMPACT HELPERS & QUILL WORD-WRAPPING
    ============================================================================ */
-table tbody tr {
-  transition: background-color 0.12s ease;
+.rounded-xl,
+.rounded-2xl {
+  border-radius: 8px;
 }
 
+.compact-ui-card {
+  padding: 0.85rem !important;
+}
 
-table tbody tr:hover {
-  background-color: var(--kmp-table-row-hover);
+.compact-ui-table th,
+.compact-ui-table td {
+  padding-top: 0.5rem !important;
+  padding-bottom: 0.5rem !important;
+  font-size: 0.8rem !important;
+}
+
+.ql-editor,
+.ql-editor p,
+.ql-editor span,
+.ql-editor div {
+  word-break: normal;
+  overflow-wrap: break-word;
+  white-space: pre-wrap;
+  max-width: 100%;
 }
 
 /* ============================================================================
-   6. UNIFIED SCROLLBARS
+   5. UNIFIED SCROLLBARS & MOBILE TABLE SCROLLING
    ============================================================================ */
+.overflow-x-auto,
+.custom-scrollbar {
+  -webkit-overflow-scrolling: touch;
+  max-width: 100vw;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+  scrollbar-color: var(--kmp-scroll-thumb) transparent;
+}
+
+.overflow-x-auto table,
+.custom-scrollbar table {
+  min-width: max-content;
+  width: 100%;
+}
+
+.overflow-x-auto::-webkit-scrollbar,
 .custom-scrollbar::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 
+.overflow-x-auto::-webkit-scrollbar-track,
 .custom-scrollbar::-webkit-scrollbar-track {
   background: var(--kmp-scroll-track);
-}
-
-.custom-scrollbar::-webkit-scrollbar-thumb {
-  background: var(--kmp-scroll-thumb);
   border-radius: 9999px;
 }
 
+.overflow-x-auto::-webkit-scrollbar-thumb,
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background-color: var(--kmp-scroll-thumb);
+  border-radius: 9999px;
+}
+
+.overflow-x-auto::-webkit-scrollbar-thumb:hover,
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #64748b;
+  background-color: #64748b;
+}
+
+@media (pointer: coarse) {
+  button, input, select {
+    min-height: 44px;
+  }
 }
 
 /* ============================================================================
-   7. PRINT / DOSSIER EXPORT OVERRIDE (ALWAYS CRISP BLACK ON WHITE PAPER)
+   6. DASHBOARD WATERMARKS, LOGIN CURTAIN & STANDBY GLOBE SYSTEM
+   ============================================================================ */
+.uganda-flag-wave-diagonal {
+  background: repeating-linear-gradient(
+    45deg,
+    #000000 0,
+    #000000 20px,
+    #FCD116 20px,
+    #FCD116 40px,
+    #D91B23 40px,
+    #D91B23 60px
+  );
+  background-size: 200% 200%;
+  animation: waveDiagonal 30s linear infinite;
+}
+
+@keyframes waveDiagonal {
+  0% { background-position: 0 0; }
+  100% { background-position: 100% 100%; }
+}
+
+.upf-css-globe {
+  width: 80px;
+  height: 80px;
+  border-radius: 50%;
+  background-image: url('/UPF Flag Emblem.png');
+  background-size: auto 100%;
+  background-repeat: repeat-x;
+  background-position: var(--universal-globe-pos, 0px) 0;
+  box-shadow: inset -10px -10px 20px rgba(0, 0, 0, 0.9),
+              inset 4px 4px 10px rgba(255, 255, 255, 0.5),
+              0 0 25px rgba(234, 179, 8, 0.4);
+  will-change: background-position;
+}
+
+@keyframes spinFauxGlobe {
+  0% { background-position: 0 0; }
+  100% { background-position: 800px 0; }
+}
+
+@keyframes spinGlobeSeamless {
+  0% { background-position: 0 0; }
+  100% { background-position: 800px 0; }
+}
+
+.animate-spin-globe {
+  background-image: url('/UPF Flag Emblem.png');
+  background-size: cover;
+  background-repeat: repeat-x;
+  animation: spinGlobeSeamless 16s linear infinite;
+}
+
+@keyframes pulseSpin {
+  0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.6; }
+  50% { transform: scale(1.15) rotate(180deg); opacity: 1; }
+}
+
+.animate-pulse-spin {
+  animation: pulseSpin 4s ease-in-out infinite;
+}
+
+.curtain-title-container {
+  overflow: visible;
+  max-width: none;
+  width: max-content;
+  margin: 0 auto;
+  padding: 0 1rem;
+  box-sizing: border-box;
+  text-align: center;
+}
+
+.curtain-title-container h1,
+.curtain-title-container span {
+  white-space: nowrap !important;
+  word-break: keep-all !important;
+  overflow-wrap: normal !important;
+  font-size: clamp(0.85rem, 1.7vw, 1.3rem) !important;
+  letter-spacing: -0.01em;
+}
+
+@media (max-width: 640px) {
+  .curtain-title-container h1,
+  .curtain-title-container span {
+    font-size: clamp(0.6rem, 2.9vw, 1rem) !important;
+  }
+}
+
+@keyframes sweepLetter {
+  0% { opacity: 0; transform: translateY(20px) rotateX(-90deg); }
+  100% { opacity: 1; transform: translateY(0) rotateX(0deg); }
+}
+
+.animate-sweep-letter {
+  display: inline-block;
+  animation: sweepLetter 0.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes curtainColorShift {
+  0%   { background-color: #0f172a; }
+  33%  { background-color: #1e293b; }
+  66%  { background-color: #172554; }
+  100% { background-color: #0f172a; }
+}
+
+.idle-curtain-bg {
+  animation: curtainColorShift 20s ease-in-out infinite;
+  transition: background-color 2s ease;
+  isolation: isolate;
+  position: relative;
+  z-index: 1;
+}
+
+.idle-backdrop-emblem {
+  position: absolute;
+  inset: 0;
+  background-image: url('/UPF Flag Emblem.png');
+  background-size: cover;
+  background-position: center;
+  opacity: 0.08;
+}
+
+.idle-center-container {
+  position: relative;
+  width: 65vmin;
+  height: 65vmin;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  box-shadow: 0 0 50px rgba(14, 165, 233, 0.15), inset 0 0 50px rgba(14, 165, 233, 0.15);
+  background: radial-gradient(circle, rgba(14, 165, 233, 0.05) 0%, transparent 60%);
+  perspective: 1200px;
+  transform-style: preserve-3d;
+  backface-visibility: hidden;
+  will-change: transform;
+}
+
+@keyframes spinEquator {
+  0% { transform: rotateZ(0deg); }
+  100% { transform: rotateZ(360deg); }
+}
+
+@keyframes spinMapSphere {
+  0% { background-position: 0 0; }
+  100% { background-position: 800px 0; }
+}
+
+.spinning-map-globe {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 55%;
+  height: 55%;
+  border-radius: 50%;
+  transform: translateZ(10px);
+  backface-visibility: hidden;
+  background-size: auto 100%;
+  background-repeat: repeat-x;
+  background-position: var(--universal-globe-pos, 0px) 0;
+  box-shadow: inset -20px -20px 40px rgba(0, 0, 0, 0.9),
+              inset 10px 10px 20px rgba(255, 255, 255, 0.4),
+              0 0 30px rgba(56, 189, 248, 0.3);
+  will-change: background-position;
+}
+
+@keyframes spin-orbit-y {
+  0% { transform: rotateY(0deg); }
+  100% { transform: rotateY(360deg); }
+}
+
+.idle-center-container > div {
+  backface-visibility: hidden;
+  -webkit-font-smoothing: subpixel-antialiased;
+}
+
+/* ============================================================================
+   7. SNOW SMOKE METRIC CARDS
+   ============================================================================ */
+.metric-card-snow-smoke {
+  background: linear-gradient(135deg, rgba(241, 245, 249, 0.85) 0%, rgba(226, 232, 240, 0.5) 100%);
+  backdrop-filter: blur(16px) saturate(120%);
+  -webkit-backdrop-filter: blur(16px) saturate(120%);
+  border-radius: 14px;
+  border: 1px solid rgba(203, 213, 225, 0.6);
+  box-shadow:
+    0 10px 30px rgba(100, 116, 139, 0.15),
+    inset 0 0 25px rgba(255, 255, 255, 0.9),
+    inset 2px 2px 6px rgba(255, 255, 255, 1);
+  transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.3s ease;
+  position: relative;
+  overflow: hidden;
+}
+
+.metric-card-snow-smoke:hover {
+  transform: translateY(-4px) scale(1.02);
+  box-shadow:
+    0 15px 35px rgba(100, 116, 139, 0.22),
+    inset 0 0 35px rgba(255, 255, 255, 1),
+    inset 2px 2px 10px rgba(255, 255, 255, 1);
+}
+
+.metric-card-snow-smoke::before {
+  content: '';
+  position: absolute;
+  top: -50%;
+  left: -50%;
+  width: 200%;
+  height: 200%;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.7) 0%, transparent 60%);
+  transform: rotate(45deg);
+  pointer-events: none;
+  animation: driftSmoke 15s linear infinite;
+}
+
+@keyframes driftSmoke {
+  0% { transform: rotate(0deg) translate(0, 0); }
+  50% { transform: rotate(180deg) translate(10%, 10%); }
+  100% { transform: rotate(360deg) translate(0, 0); }
+}
+
+/* ============================================================================
+   8. UNIVERSAL READ-ONLY GLOBAL OBSERVER VISUAL LOCK
+   ============================================================================ */
+body.readonly-observer-mode main [data-ro-locked="true"],
+body.readonly-observer-mode main .ql-editor,
+body.readonly-observer-mode main .ql-toolbar,
+body.readonly-observer-mode main textarea,
+body.readonly-observer-mode main form input:not([type="search"]),
+body.readonly-observer-mode main form select,
+body.readonly-observer-mode main form button[type="submit"],
+body.readonly-observer-mode main .ql-container {
+  background-color: var(--kmp-bg-input-disabled) !important;
+  color: var(--kmp-text-muted) !important;
+  border-color: var(--kmp-border) !important;
+  cursor: not-allowed !important;
+  pointer-events: none !important;
+  opacity: 0.65 !important;
+}
+
+/* ============================================================================
+   8B. COMPACT DENSITY & VIEWPORT-LOCKED WORKSPACE (EXCLUDING COMMS & LOGS)
+   ============================================================================ */
+.tracking-wider,
+.tracking-widest {
+  letter-spacing: 0.025em;
+}
+
+@media (min-width: 1024px) {
+  .kmp-workspace-shell {
+    height: calc(100vh - 0.5rem);
+    max-height: calc(100vh - 0.5rem);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .kmp-workspace-grid {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .kmp-pane {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .kmp-pane-scroll {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+/* ============================================================================
+   SYSTEM-WIDE SCALE & COMPACT RESIZING (CONTROLS OVERALL UI SIZE FROM CSS)
+   ============================================================================ */
+@layer base {
+  html {
+    /* Adjust this single number to scale rem-based UI across the system:
+       e.g., 8.8px ≈ 80% zoom feel, 9.5px ≈ 86%, 11px ≈ standard compact */
+    font-size: 11px;
+  }
+
+  h1, .text-2xl, .text-3xl, .text-4xl {
+    font-size: 1.3rem !important;
+    line-height: 1.25 !important;
+    letter-spacing: -0.01em !important;
+  }
+
+  h2, .text-xl {
+    font-size: 1.12rem !important;
+    line-height: 1.3 !important;
+  }
+
+  h3, .text-lg {
+    font-size: 1rem !important;
+    line-height: 1.3 !important;
+  }
+}
+
+/* Tighten common oversized padding, gaps, vertical rhythm, and letter-spacing */
+.tracking-wider,
+.tracking-widest {
+  letter-spacing: 0.02em !important;
+}
+
+.p-6, .p-8 {
+  padding: 0.75rem !important;
+}
+
+.px-6, .px-8 {
+  padding-left: 0.75rem !important;
+  padding-right: 0.75rem !important;
+}
+
+.py-6, .py-8 {
+  padding-top: 0.6rem !important;
+  padding-bottom: 0.6rem !important;
+}
+
+.gap-6, .gap-8 {
+  gap: 0.55rem !important;
+}
+
+.space-y-6 > :not([hidden]) ~ :not([hidden]),
+.space-y-8 > :not([hidden]) ~ :not([hidden]) {
+  margin-top: 0.55rem !important;
+}
+
+
+/* ============================================================================
+   9. PRINT / DOSSIER EXPORT OVERRIDE
    ============================================================================ */
 @media print {
   html,
@@ -819,4 +685,16 @@ table tbody tr:hover {
     box-shadow: none !important;
     text-shadow: none !important;
   }
+
+  .receipt-font,
+  .receipt-font * {
+    font-family: var(--kmp-font-receipt) !important;
+  }
+}
+
+/* Prevent long titles, badges, and buttons from clipping or overflowing cards */
+.truncate-safe {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

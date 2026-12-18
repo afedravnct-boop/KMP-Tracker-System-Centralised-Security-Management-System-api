@@ -1,6 +1,6 @@
 // src/components/SystemAssistant.jsx
 import React, { useState, useRef, useEffect } from 'react';
-import { Sparkles, Send, Bot, User, Loader2, Minimize2, Maximize2, ChevronDown, Wrench, X, Database } from 'lucide-react';
+import { Sparkles, Send, Bot, User, Loader2, Minimize2, Maximize2, ChevronDown, Wrench, X, Database, BookOpen } from 'lucide-react';
 import { authFetch } from './api';
 
 const OPEN_ROUTE_LABELS = {
@@ -11,6 +11,12 @@ const OPEN_ROUTE_LABELS = {
   'nominal-roll': 'Open Nominal Roll',
   Admin_Communication: 'Open Command Comms',
   exhibits: 'Open Impounded Exhibits',
+  statistics: 'Open Disruptive OPS Stats',
+  analytics: 'Open Analytics Dashboard',
+  documents: 'Open Documents Hub',
+  approvals: 'Open Access Approvals',
+  consolidated: 'Open Command Master Ledger',
+  hr_establishments: 'Open HR & Establishments',
 };
 
 const renderInlineStyles = (text, onNavigate) => {
@@ -83,7 +89,7 @@ const FormattedMessage = ({ content, onNavigate }) => {
   );
 };
 
-const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, onNavigate }) => {
+const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, embedded = false, onNavigate }) => {
   const [isOpen, setIsOpen] = useState(embedded || false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
@@ -117,9 +123,10 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
       id: 'init-1',
       sender: 'ai',
       text: limitedMode
-        ? 'Greetings, Officer. I am your KMP Access Assistant. Tap a quick query below or type your question regarding individual credentials, Charge Office desk logins (OTP), 999 ERU clearance, and portal access.'
+        ? 'Greetings, Officer. I am your KMP Access Assistant. Tap a quick query below or type your question regarding individual credentials, Charge Office desk logins (OTP), 999 ERU clearance, email failover, or portal access.'
         : `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant**\n\nWelcome, ${currentUser?.rank || 'Officer'} ${currentUser?.name || ''}. How may I assist your command jurisdiction today?`,
       suggested_followups: [],
+      sources: [],
       metadata: null
     }
   ]);
@@ -189,21 +196,22 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
     ? [
         'How do Charge Office desk logins work?',
         'Who can access 999 ERU?',
+        'Missing onboarding or reset email?',
         'How do I request access?',
         'What format is my Force Number?',
         'Password requirements',
-        'Account approval status'
+        'Mobile site not loading (DNS)?'
       ]
     : [
         "Today's 999 ERU dispatches & avg response",
         'Active Charge Office desks & Duty Officers',
         'Recent Charge Office handovers',
+        'How to add a statement to an existing case',
         'Full rank census breakdown',
-        'Officers overdue for rotation (5+ yrs)',
-        'Regional manpower count'
+        'Officers overdue for rotation (5+ yrs)'
       ];
 
-  // Local rule-based engine for unauthenticated visitors on the login screen
+  // Local rule-based engine for unauthenticated visitors on the login screen (aligned with redacted v7 manual)
   const getLocalLoginAnswer = (query) => {
     const lower = query.toLowerCase();
 
@@ -211,8 +219,8 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
       return (
         "### 999 ERU (Emergency Response Unit)\n" +
         "• **Express Default Access:** ERU Regional Personnel, Commander ERU 999, KMP Commander, Deputy KMP Commander, KMP Admin, KMP Operations, RPCs, Deputy RPCs, Super Admins, and Assistant Super Admins.\n" +
-        "• **Other Officers:** Subject to clearance (`acc_eru_999`) granted under **Admin Approvals → Clearance Matrix**.\n" +
-        "• **Capabilities:** Logs emergency calls, patrol vehicle dispatches, auto-calculated response minutes, 8 standard categories plus custom manual categories, New/Update reclassification, and XLSX export."
+        "• **Other Officers:** Subject to clearance (`acc_eru_999`) granted under **Access Approvals → Clearance Matrix**.\n" +
+        "• **Capabilities:** Logs emergency calls, patrol vehicle dispatches, auto-calculated Time to Scene minutes (from 24-hour Reporting & Actual Arrival times), 9 tactical filter pills, and **EXPORT .XLSX**."
       );
     }
     if (
@@ -226,40 +234,77 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
     ) {
       return (
         "### Charge Office Accounts & Desk Login (OTP)\n" +
-        "• **Shared Station Terminals:** Charge Office accounts use the `CO-<STATION>` login ID and support up to **5 concurrent desks (`DESK 1`–`DESK 5`)** on a **12-hour shift lock**.\n" +
-        "• **Two-Gateway Verification (Inbuilt OTP):** After signing in, toggle an available desk (`DESK 1`–`DESK 5`) and enter the **OTP** sent to your personal phone/email. If a session times out from inactivity, use **Regain Access OTP** to resume your running 12-hour shift.\n" +
-        "• **Mandatory Shift Roster:** Every shift displays the imprinted **OC Station / OC Post** and requires the **Duty Officer**, **SD Constable**, and any additional on-duty personnel with their **Force Numbers, Ranks, Names, and contacts**.\n" +
-        "• **Sequential SD Locks:** Enforces `CLOSE SD` → `OPEN SD` at 23:59/00:00 and `DUTY HANDOVER` → `DUTY TAKEOVER`."
+        "• **Shared Station Terminals:** Charge Office accounts use the `CO-[STATION]` login ID and support up to **5 concurrent desks (`DESK 1`–`DESK 5`)** on a **12-hour shift lock**.\n" +
+        "• **Two-Gateway Verification (OTP):** Under Gateway 1, pick an **AVAILABLE** desk; under Gateway 2, enter the **6-digit SMS OTP** sent to your personal phone to lock the desk.\n" +
+        "• **Route Sandboxing:** Charge Office terminals are restricted to **6 station modules** (Charge Office Handover, Command Comms, Crime Registry, Daily Lock-up Matrix, OPS Statistics, Impounded Exhibits). Use your personal Force Number account for HR, Analytics, or 999 ERU."
       );
     }
-    if (lower.includes('statement') || lower.includes('sms') || lower.includes('email') || lower.includes('client')) {
+    if (lower.includes('statement') || lower.includes('existing case') || lower.includes('update button')) {
       return (
-        "### Case Statements & Client Notifications\n" +
-        "• **Statements Tab (Crime Registry):** Each logged incident supports structured **Complainant**, **Witness**, **Accused**, and **Reference Upgrade** statements tied directly to the SD Ref.\n" +
-        "• **Client SMS & Email Alerts:** Crime reports capture Complainant Name, Client Phone, Client Email, and Court Hearing Date, dispatching initial case reference notifications via SMS and Email."
+        "### Entering Statements for Existing Cases\n" +
+        "• **No Duplicate Cases Needed:** Locate the case in the **Crime/Incident Registry Ledger** and click **Update** on that row (or open the **Official Crime Dossier** and click **RECORD STATEMENT** / **MODIFY LEDGER**).\n" +
+        "• **Modes Supported:** Record Complainant, Witness, Accused, Suspect, or Charge & Caution statements via **Write**, **Upload .docx**, or **Scan Handwritten**.\n" +
+        "• **Client Receipts:** With **Auto-Send Ref** checked, complainants receive SMS and Email reference confirmations (plus AES-256 encrypted statement PDFs)."
       );
     }
-    if (lower.includes('timeout') || lower.includes('session')) {
+    if (lower.includes('email') || lower.includes('gmail') || lower.includes('onboarding') || lower.includes('not received')) {
       return (
-        "### Session Security & Timeout Policy\n" +
-        "• **Individual Accounts:** 60-minute sliding session with a privacy curtain after inactivity and a 60-second timeout warning requiring an explicit **'Continue Session'** click to renew.\n" +
-        "• **Charge Office Desks:** Locked to a **12-hour shift window** tied to the verified desk officer's personal OTP and digital signature."
+        "### Two-Option Email Failover (Onboarding Email + Gmail)\n" +
+        "• All outbound emails (onboarding, approvals, password resets, complainant receipts, and compliance alerts) try **Option 1** (primary institutional onboarding email) first.\n" +
+        "• If Option 1 stalls or throttles, the backend automatically fails over to **Option 2 (Gmail SMTP relay)**.\n" +
+        "• **Quick Fix:** Check both **Inbox** and **Spam/Junk** folders and verify your email address has no typos."
+      );
+    }
+    if (lower.includes('glitch') || lower.includes('crash') || lower.includes('white screen') || lower.includes('error')) {
+      return (
+        "### Glitched Page Fault Isolation (ErrorBoundary)\n" +
+        "• Every operational page is wrapped in an isolated **ErrorBoundary**—if one page glitches, the fault stays contained while the left sidebar, session, and all other pages continue working.\n" +
+        "• Refresh the affected page or report the module name via **Command Communications → Technical Glitches** (or submit a manual fault ticket below)."
+      );
+    }
+    if (lower.includes('dns') || lower.includes('mobile') || lower.includes('not loading') || lower.includes('isp')) {
+      return (
+        "### Mobile ISP / DNS Access Fix (Uganda)\n" +
+        "• If `kmp-tracker-system-csdms.vercel.app` fails to load on mobile data:\n" +
+        "• Open phone **Settings → Network & Internet → Private DNS**.\n" +
+        "• Set Private DNS provider hostname to `dns.google`, save, and reload the app."
+      );
+    }
+    if (lower.includes('zip') || lower.includes('export') || lower.includes('decrypt')) {
+      return (
+        "### AES-256 Encrypted ZIP Exports\n" +
+        "• Master Database, Crime Ledger, Suspect Register, Exhibits, HR, and Command Master Ledger exports are AES-256 encrypted.\n" +
+        "• Enter the downloading officer's exact case-sensitive **Force Number** (e.g., `A/XXXX` or `XXXXX`) as the ZIP password."
+      );
+    }
+    if (lower.includes('read-only') || lower.includes('observer') || lower.includes('greyed out')) {
+      return (
+        "### Global Observer Read-Only Mode\n" +
+        "• Accounts flagged as **Global Observer** lock all form inputs and editors to prevent accidental changes while keeping search, filters, and the AI Console active.\n" +
+        "• Super Admin can grant write clearance in **Access Approvals → Clearance Matrix** if needed."
+      );
+    }
+    if (lower.includes('timeout') || lower.includes('session') || lower.includes('globe') || lower.includes('curtain')) {
+      return (
+        "### Session Security & Idle Curtain\n" +
+        "• **Active Workspace Curtain:** Engages after 60 seconds of inactivity with a 3D KMP globe and national-color bands. Move your mouse or click **Continue Session** to resume.\n" +
+        "• **Charge Office Desks:** Locked to a **12-hour shift window** tied to the verified desk officer's OTP."
       );
     }
     if (lower.includes('access') || lower.includes('request') || lower.includes('signup') || lower.includes('account')) {
-      return "### Access Request Workflow\nTo request access as a new officer:\n• Click **'Sign Up (Request Access)'** on the main login card.\n• Fill out your official **Force Number** and **IPPS** details.\n• Upload your mandatory service identification photograph.\n• Accept the **Terms & Policy** before submitting your application for High Command review.";
+      return "### Access Request Workflow\nTo request access as a new officer:\n• Click **'Sign Up (Request Access)'** on the main login card.\n• Fill out your official **Force Number**, **IPPS**, and 14-character **NIN** (`CM`/`CF`).\n• Upload your mandatory service identification photograph.\n• Accept the **Terms & Policy** before submitting your application for Command review.";
     }
     if (lower.includes('force number') || lower.includes('fnum') || lower.includes('format')) {
-      return '### Force Number Formatting\n• Individual Force Numbers must be entered in official uppercase format (e.g., `A/2408` or numeric service IDs like `63034`).\n• Dedicated Charge Office terminals use the station desk format (e.g., `CO-SEETA` or `CO-JINJA-ROAD`).\n• Ensure it matches your active deployment records in the HR Nominal Roll.';
+      return '### Force Number Formatting\n• Individual Force Numbers must be entered in official uppercase format (e.g., `A/XXXX` or numeric service IDs like `XXXXX`).\n• Dedicated Charge Office terminals use the station desk format (e.g., `CO-[STATION]`).\n• Ensure it matches your active deployment records in the HR Nominal Roll.';
     }
     if (lower.includes('password') || lower.includes('key') || lower.includes('requirement')) {
       return '### Security Key & Password Policy\n• Passwords require a minimum of **8 characters** combining uppercase letters, lowercase letters, digits, and symbols.\n• Accounts trigger a temporary **30-second security lockout** after 3 consecutive failed login attempts.';
     }
     if (lower.includes('reset') || lower.includes('forgot')) {
-      return "### Password Recovery\n• Click **'Forgot Security Key?'** on the login form.\n• Enter your registered Force Number (or `CO-<STATION>` ID) and submit a reset request directly to Command review logs.";
+      return "### Password Recovery\n• Click **'Forgot Security Key?'** on the login form.\n• Enter your registered Force Number (or `CO-[STATION]` ID) and submit a reset request directly to Command review logs.";
     }
     if (lower.includes('status') || lower.includes('approval')) {
-      return '### Account Approval Status\n• New account requests are vetted by Super Administrators or Regional Commanders.\n• Once approved, your credentials will authorize successfully against the central database.';
+      return '### Account Approval Status\n• New account requests are vetted by Super Administrators or Regional Commanders under **Access Approvals → Authorizations**.\n• Once approved, your credentials will authorize successfully against the central database.';
     }
 
     return `### KMP Access Guide\nI received your query regarding "${query}". Because you are accessing the public portal prior to authorization, live database queries are restricted. Please consult the login screen navigation guide above or submit a manual fault ticket.`;
@@ -275,7 +320,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
     if (limitedMode) {
       setMessages((prev) => [
         ...prev,
-        { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, metadata: null }
+        { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, sources: [], metadata: null }
       ]);
       await new Promise((resolve) => setTimeout(resolve, 250));
       const localAnswer = getLocalLoginAnswer(currentPrompt);
@@ -286,6 +331,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
           sender: 'ai',
           text: localAnswer,
           suggested_followups: [],
+          sources: [],
           metadata: { ai_model_used: 'Local Rule Engine' }
         }
       ]);
@@ -305,8 +351,8 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
     const aiMsgId = `ai-${Date.now()}`;
     setMessages((prev) => [
       ...prev,
-      { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, metadata: null },
-      { id: aiMsgId, sender: 'ai', text: '', suggested_followups: [], metadata: null }
+      { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, sources: [], metadata: null },
+      { id: aiMsgId, sender: 'ai', text: '', suggested_followups: [], sources: [], metadata: null }
     ]);
     setStreamStatus('Analyzing request...');
 
@@ -315,6 +361,9 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
       formData.append('prompt', currentPrompt);
       formData.append('target_region', currentUser?.region || 'ALL REGIONS');
       formData.append('target_station', currentUser?.station || 'ALL STATIONS');
+      if (currentPage) {
+        formData.append('current_page', currentPage);
+      }
       if (historyPayload.length > 0) {
         formData.append('history', JSON.stringify(historyPayload));
       }
@@ -353,7 +402,11 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
           }
 
           if (evt.type === 'status') {
-            setStreamStatus(evt.text || 'Processing...');
+            setStreamStatus(evt.text || evt.step || 'Processing...');
+          } else if (evt.type === 'sources' && Array.isArray(evt.sources)) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === aiMsgId ? { ...m, sources: evt.sources } : m))
+            );
           } else if (evt.type === 'token') {
             setStreamStatus('');
             setMessages((prev) =>
@@ -369,6 +422,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
                       ...m,
                       text: evt.response ?? m.text,
                       suggested_followups: evt.suggested_followups || [],
+                      sources: evt.sources || m.sources || [],
                       metadata: {
                         tools_used: evt.tools_used || [],
                         records_scanned: evt.records_scanned || 0,
@@ -379,7 +433,7 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
               )
             );
           } else if (evt.type === 'error') {
-            throw new Error(evt.text || 'Streaming error');
+            throw new Error(evt.text || evt.detail || 'Streaming error');
           }
         }
       }
@@ -465,6 +519,21 @@ const SystemAssistant = ({ currentUser, limitedMode = false, embedded = false, o
           )}
         </div>
       </div>
+
+      {/* Manual Source Citations (from SSE RAG) */}
+      {m.sender === 'ai' && Array.isArray(m.sources) && m.sources.length > 0 && (
+        <div className="flex flex-wrap gap-1 mt-1 pl-7">
+          {m.sources.slice(0, 4).map((src, sIdx) => (
+            <span
+              key={sIdx}
+              className="inline-flex items-center gap-1 text-[9px] font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 px-2 py-0.5 rounded-full border border-amber-200 dark:border-amber-800"
+            >
+              <BookOpen size={9} />
+              {src.section || 'Manual'}{src.page ? ` (p.${src.page})` : ''}
+            </span>
+          ))}
+        </div>
+      )}
 
       {m.sender === 'ai' && Array.isArray(m.suggested_followups) && m.suggested_followups.length > 0 && (
         <div className="flex flex-wrap gap-1 mt-1.5 pl-7">

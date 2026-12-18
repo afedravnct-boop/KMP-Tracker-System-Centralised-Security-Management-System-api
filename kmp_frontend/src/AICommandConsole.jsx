@@ -1,15 +1,14 @@
 // src/AIcommand_console.jsx
 import React, { useState, useRef, useEffect } from 'react';
-import {  
-  Send,  
-  Bot,  
-  User,  
-  Database,  
-  FileText,  
-  Terminal,  
-  Shield,  
-  Sparkles,  
-  Loader2,  
+import {
+  Send,
+  Bot,
+  User,
+  Database,
+  Terminal,
+  Shield,
+  Sparkles,
+  Loader2,
   RefreshCw,
   Maximize2,
   Minimize2,
@@ -18,7 +17,7 @@ import {
   Wrench,
   CheckCircle2,
   Paperclip,
-  Image as ImageIcon
+  BookOpen
 } from 'lucide-react';
 import { authFetch } from './api';
 
@@ -30,15 +29,15 @@ const KNOWN_SYSTEM_ERRORS = [
     pattern: "models/gemini.*is not found|404 NOT FOUND.*generateContent",
     category: "Gemini Model Deprecation / API Version Mismatch",
     module: "routers/ai_router.py",
-    source: "Google API model rotation or free-tier restriction affecting older model endpoints (e.g., gemini-1.5-flash).",
-    fix: "Update candidate_models array in ai_router.py to target active free-tier models ('gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-2.5-flash')."
+    source: "Google API model rotation or free-tier restriction affecting older model endpoints.",
+    fix: "Update CANDIDATE_MODELS in ai_router.py to target active models ('gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite')."
   },
   {
     pattern: "Render waking up|503 Service Unavailable|gateway timeout|upstream request timeout",
     category: "Render Free-Tier Cold Start Delay",
     module: "Infrastructure / Render Hosting",
-    source: "Render free-tier server instance spinning down due to inactivity, causing initial request latency or temporary gateway timeout.",
-    fix: "Implement client-side auto-retry logic with a brief delay or utilize a keep-alive heartbeat ping."
+    source: "Render server instance spinning down due to inactivity, causing initial request latency or temporary gateway timeout.",
+    fix: "Wait 15–30 seconds for backend wake-up; client-side auto-retry and idle-aware heartbeat polling will recover automatically."
   },
   {
     pattern: "NeonDB|psycopg2\\.OperationalError|connection closed|server closed the connection unexpectedly|pool exhausted",
@@ -55,25 +54,39 @@ const KNOWN_SYSTEM_ERRORS = [
     fix: "Verify AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_BUCKET_NAME environment variables on Render, and check local fallback path logic."
   },
   {
-    pattern: "HTTP_402|Payment Required|Quota exceeded|Resource exhausted",
+    pattern: "HTTP_402|Payment Required|Quota exceeded|Resource exhausted|429",
     category: "API Quota / Rate Limit Exceeded",
     module: "routers/ai_router.py / External APIs",
-    source: "Google AI Studio free-tier request rate limit or daily token quota exhausted.",
-    fix: "Implement model fallback chains or wait for quota window reset; consider upgrading tier if production volume spikes."
+    source: "Google AI Studio request rate limit or Render/NeonDB 429 congestion triggered protective 60-second backoff.",
+    fix: "Wait 60 seconds for protective backoff or quota window reset; verify model fallback chain in ai_router.py."
   },
   {
-    pattern: "Network connectivity interrupted|Failed to fetch|ERR_CONNECTION_REFUSED|NET_DROP",
-    category: "Client-Server Network Connection Drop",
-    module: "src/api.js / Frontend Login",
-    source: "Intermittent local mobile/broadband network drops or CORS/gateway routing blockage between Vercel frontend and Render backend.",
-    fix: "Check VITE_API_URL environment variable on Vercel, verify backend health check endpoint, and utilize the local storage telemetry buffer for offline resilience."
+    pattern: "Network connectivity interrupted|Failed to fetch|ERR_CONNECTION_REFUSED|NET_DROP|DNS_PROBE_FINISHED",
+    category: "Client-Server Network Connection Drop / Mobile ISP DNS",
+    module: "src/api.js / Mobile ISP Routing",
+    source: "Intermittent local network drop or Ugandan mobile ISP DNS blockage affecting .vercel.app domains.",
+    fix: "On mobile devices in Uganda, set Private DNS to dns.google. Offline records queue locally and auto-flush every 30s once Live Sync Active returns."
+  },
+  {
+    pattern: "SMTP|Resend|email.*failed|mail.*timeout|gmail.*failover",
+    category: "Dual-Channel Email Delivery Failover",
+    module: "services/hybrid_mailer.py",
+    source: "Option 1 (primary institutional onboarding email) failed or throttled and fell back to Option 2 (Gmail SMTP relay).",
+    fix: "Have the recipient check both Inbox and Spam/Junk folders for the Gmail failover email, and verify Render SMTP/Resend credentials."
+  },
+  {
+    pattern: "ErrorBoundary|Component crashed|Isolated Module Error|Minified React error",
+    category: "Glitched Page Fault Isolation (ErrorBoundary)",
+    module: "src/App.jsx (Per-Module ErrorBoundary)",
+    source: "A runtime rendering exception occurred inside a single module; per-module ErrorBoundary contained the fault so other pages remain operational.",
+    fix: "Reload the affected module; all other sidebar pages remain usable. Inspect the console trace in Command Communications → Technical Glitches."
   },
   {
     pattern: "500 Internal Server Error",
     category: "Unhandled Backend Exception",
     module: "FastAPI Routers / SQLAlchemy",
     source: "An unhandled Python exception, missing database migration column, or null-pointer reference occurred during a request lifecycle.",
-    fix: "Inspect the backend terminal/Render logs or check the Admin Communications table where the automated crash report dispatched the AI Root-Cause Analysis."
+    fix: "Inspect the Render logs or check Command Communications where the automated crash report dispatched the AI Root-Cause Analysis."
   },
   {
     pattern: "Cannot read properties of undefined.*fnum|TypeError.*reading",
@@ -83,18 +96,32 @@ const KNOWN_SYSTEM_ERRORS = [
     fix: "Apply strict optional chaining (?.) and default null-state checks across component prop bindings."
   },
   {
-    pattern: "Signature verification failed|JWTError|Could not validate credentials",
+    pattern: "Signature verification failed|JWTError|Could not validate credentials|Ghost Session",
     category: "Expired or Corrupted Session Token",
     module: "app/core/security.py / auth.py",
-    source: "Token expiration due to inactivity or server secret key invalidation following a deployment restart.",
-    fix: "Trigger clearAuthSession() on the client and redirect user securely to the login portal."
+    source: "Token expiration due to inactivity, missing region metadata (Ghost Session), or server secret key rotation.",
+    fix: "Click 'Force Clear & Restart App' (or clearAuthSession()) and sign in again to issue a fresh JWT."
   },
   {
     pattern: "already toggled and locked|Desk Verification Required|12-hour shift|Verification code expired",
     category: "Charge Office Desk Lock / OTP Gate Enforcement",
     module: "routers/charge_office_handover.py / DeskConfirmationGate.jsx",
     source: "Charge Office terminal attempted to access an occupied desk, expired OTP, or completed 12-hour shift window.",
-    fix: "Select an available desk (DESK 1–5), request a fresh personal phone SMS OTP, or complete a formal shift handover to release the desk."
+    fix: "Click Refresh Desks, select an AVAILABLE desk (DESK 1–5), enter a fresh 6-digit personal phone SMS OTP, or complete formal handover."
+  },
+  {
+    pattern: "readonly-observer-mode|Global Observer|inputs.*disabled|greyed out",
+    category: "Global Observer Read-Only Mode Active",
+    module: "src/App.jsx / Clearance Matrix",
+    source: "Account is flagged with global_observer=true without write override, locking all form inputs and editors.",
+    fix: "Search, filters, and AI Console remain active. Super Admin must grant write clearance in Access Approvals → CLEARANCE MATRIX if edits are required."
+  },
+  {
+    pattern: "Incorrect password.*zip|AES-256|cannot extract.*zip",
+    category: "AES-256 Encrypted Export Decryption",
+    module: "Export Engine (PyZipper)",
+    source: "All Master Database, Registry, Suspect, Exhibit, HR, and Command Master Ledger ZIP exports are AES-256 encrypted.",
+    fix: "Enter the downloading officer's exact case-sensitive Force Number (e.g., A/XXXX or XXXXX) as the ZIP extraction password."
   }
 ];
 
@@ -117,7 +144,11 @@ const OPEN_ROUTE_LABELS = {
   Admin_Communication: 'Open Command Comms',
   exhibits: 'Open Impounded Exhibits',
   statistics: 'Open OPS Statistics',
-  approvals: 'Open Admin Approvals',
+  approvals: 'Open Access Approvals',
+  consolidated: 'Open Command Master Ledger',
+  hr_establishments: 'Open HR & Establishments',
+  analytics: 'Open Analytics Dashboard',
+  documents: 'Open Documents Hub',
 };
 
 const renderCleanAiMessage = (rawText, onNavigate) => {
@@ -177,44 +208,40 @@ const renderCleanAiMessage = (rawText, onNavigate) => {
     });
 };
 
-const AICommandConsole = ({ currentUser, onBack, onNavigate }) => {
+const AICommandConsole = ({ currentUser, currentPage = 'ai_console', onBack, onNavigate }) => {
   const officerFnum = currentUser?.fnum || 'N/A';
   const officerRank = currentUser?.rank || 'OFFICER';
   const officerName = currentUser?.name || 'OPERATIVE';
-  const isSuperAdmin = ['SUPER_ADMIN', 'ADMIN'].includes(currentUser?.role);
 
-  // 🟢 High-Command Check for Technical Glitch Verification Clearance
-  const hasDiagnosticClearance = 
+  // High-Command Check for Technical Glitch Verification Clearance
+  const hasDiagnosticClearance =
     ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes((currentUser?.role || '').toUpperCase()) ||
     (currentUser?.position || '').toUpperCase().includes('KMP COMMANDER') ||
     (currentUser?.position || '').toUpperCase().includes('DEPUTY KMP COMMANDER');
 
   const [messages, setMessages] = useState([
-  {
-    id: 'init-1',
-    sender: 'ai',
-    text: `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant (Gemini Multimodal RAG)**
+    {
+      id: 'init-1',
+      sender: 'ai',
+      text: `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant (Gemini Multimodal RAG + Master Manual SSE)**
 
-Standing by for commander queries across all system modules. Here is an architectural overview of the system's operational interface:
+Standing by for commander queries, operational guidance, and system diagnostics across all modules:
 
-- **Home Dashboard:** Central command hub for individual officer accounts providing high-level operational summaries, quick-access metrics, and system status indicators.
-- **Charge Office Handover & Desk Sessions:** Dedicated shared station terminals (\`CO-<STATION>\`) supporting up to **5 concurrent desks (\`DESK 1\`–\`DESK 5\`)** with inbuilt personal-phone **SMS OTP verification (Gateway 1 & 2)**, a **12-hour shift lock**, personal digital signatures, mandatory **OC Station** display, **Duty Officer**, **SD Constable**, and additional shift personnel contacts. Charge Office accounts bypass the standard Home Dashboard, land directly on Charge Office Handover, and are strictly scoped to operational station modules.
-- **999 ERU (Emergency Response Unit):** Tracks emergency calls, patrol vehicle dispatches, auto-calculated response minutes, 8 standard categories plus Custom manual categories, New/Update reclassification, and XLSX export.
-- **Command Communications:** Secure internal messaging network used to dispatch and track official directives, circulars, station-isolated compliance alerts, and upward escalations across regions, divisions, and specific stations.
-- **Crime / Incident Registry & Statements Tab:** Core investigative ledger managing Station Diary (SD) references, offense categories, narratives, suspect demographics, integrated lock-up population matrices, structured **Case Statements** (Complainant, Witness, Accused, Reference Upgrades), and **Client SMS & Email Notifications** (Complainant Name, Phone, Email, Court Hearing Date).
-- **Disruptive OPS Statistics:** Statistical tracking interface for operational metrics including arrests, police bonds given, cautioned cases, court committals, remands, convictions, and specialized agricultural crime summaries.
-- **Success Stories:** Dedicated archive logging high-impact operational breakthroughs, recoveries, and successful public safety missions.
-- **Impounded Exhibits:** Secure tracking ledger for confiscated vehicles, motorcycles, currency, and property exhibits. Fully integrated into the AI intelligence engine for automated property searches, status summaries, and jurisdiction-scoped queries.
-- **Establishments:** Structural command registry monitoring authorized personnel allocations versus actual deployment numbers across main stations, sub-stations, police posts, and security booths.
-- **Nominal Roll & HR Transfers:** Comprehensive personnel database tracking force/file numbers, ranks, IPPS/NIN records, officer email reminders, archival/reintegration history, and live tenure analytics (Length of Service, Station Deployment Duration / Overdue Rotations, Period on Current Rank, and Age Demographics).
-- **AI Command Console:** Natural language intelligence engine allowing authorized commanders to query live database records securely with full multimodal photo and screenshot analysis support.
+- **Charge Office Handover & Desk Sessions:** Shared station terminals (\`CO-<STATION>\`) supporting up to **5 concurrent desks (\`DESK 1\`–\`DESK 5\`)** with personal-phone **6-digit SMS OTP verification**, **12-hour shift locks**, **Auto SD Ref** sync, **For-Record Item Tags**, and strict 6-module station sandboxing.
+- **999 ERU (Emergency Response Unit):** Emergency call intake, patrol vehicle dispatches, **Auto-Calculated Time to Scene** minutes, 5 live KPI cards, **9 tactical category filter pills**, and **EXPORT .XLSX**.
+- **Crime / Incident Registry & Existing-Case Statements:** Core investigative ledger with **AUTO/MANUAL SD sync**, tactical filters (Agri-Crimes, Accidents, Fires), **View Statements** repository, Case Reference Escalation, and **Update button** support for adding Complainant/Witness/Accused statements to existing cases without duplicates, plus SMS/Email receipts.
+- **Daily Lock-Up Matrix & 11:00 Hrs EAT Sweep:** Independent 3-tab custody census (**Log Census**, **Matrix Ledger**, **Suspect Register**) with automated 11:00 AM EAT defaulting-station compliance alerts.
+- **Disruptive OPS, Impounded Exhibits & Success Stories:** Weekly enforcement aggregates with Accountability Logic, Agricultural Produce & Recoveries ledger, 8-status Exhibits chain-of-custody register, and photographic Achievement Dossiers.
+- **Master Nominal Roll & HR/Establishments Ledger:** 29-attribute personnel ledger with Archive Returnee checks, automated +256 SMS/Email notices, plus the executive **HR & Establishments Ledger** (Manpower Summary matrix & Hierarchical Police Establishments).
+- **Command Master Ledger (Consolidated Entries) & 7-Tab Access Approvals:** Date-filtered Regional Crime/Agricultural Summaries, General Crime & Agricultural Produce rollup, AES-256 Force-Number-keyed ZIP exports, **Dual-Channel Email Failover** (Onboarding Email + Gmail), and per-module **ErrorBoundary** fault isolation.
 
 *Clearance Scope:* \`${officerFnum}\` | \`${officerRank}\` | \`${officerName}\`
 Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station || 'ALL'}\``,
-    timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    metadata: null
-  }
-]);
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      sources: [],
+      metadata: null
+    }
+  ]);
 
   const [inputQuery, setInputQuery] = useState('');
   const [selectedFile, setSelectedFile] = useState(null);
@@ -254,8 +281,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
   });
   const canTogglePersonalRef = useRef(initHasClearance && !initIsHC);
 
-
-  // 🟢 Technical Glitch Verification States
+  // Technical Glitch Verification States
   const [showVerificationModal, setShowVerificationModal] = useState(false);
   const [verifyCategory, setVerifyCategory] = useState('');
   const [verifyPage, setVerifyPage] = useState('');
@@ -265,13 +291,13 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
   const [verificationResult, setVerificationResult] = useState(null);
   const [capturedCrashes, setCapturedCrashes] = useState([]);
 
-  // 🟢 Live Telemetry Buffer Ref
+  // Live Telemetry Buffer Ref
   const capturedLogsRef = useRef({ console: [], network: [] });
 
   const chatEndRef = useRef(null);
   const fileInputRef = useRef(null);
 
-  // 🟢 Capture Real-Time Browser Console & Network Errors
+  // Capture Real-Time Browser Console & Network Errors
   useEffect(() => {
     const originalConsoleError = console.error;
     console.error = (...args) => {
@@ -286,7 +312,6 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     };
     window.addEventListener('error', handleWindowError);
 
-    // Read from global telemetry store initialized in api.js
     const globalBuffer = window.__kmp_global_telemetry || { console: [], network: [] };
     if (globalBuffer.network.length > 0) {
       capturedLogsRef.current.network = [...globalBuffer.network];
@@ -300,7 +325,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, setIsLoading]);
+  }, [messages, isLoading]);
 
   const fetchDbQueryStatus = async () => {
     try {
@@ -318,7 +343,6 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
   useEffect(() => {
     fetchDbQueryStatus();
 
-    // Auto-reset personal AI Nominal Roll/DB query toggle when a regional/delegated user leaves the console
     return () => {
       if (canTogglePersonalRef.current) {
         authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
@@ -366,7 +390,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     if (onBack) onBack();
   };
 
-  // 🟢 Open Modal, Fetch Live Backend Logs, and Auto-Categorize Errors
+  // Open Modal, Fetch Live Backend Logs, and Auto-Categorize Errors
   const openVerificationModal = async () => {
     setShowVerificationModal(true);
     setVerificationResult(null);
@@ -376,7 +400,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     try {
       const res = await authFetch('/api/v1/ai/crashes');
       let logText = "";
-      
+
       if (res.ok) {
         const data = await res.json();
         setCapturedCrashes(data);
@@ -385,15 +409,12 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
         }
       }
 
-      // Fallback or combine with global telemetry network drop logs
       const globalBuffer = window.__kmp_global_telemetry || { console: [], network: [] };
       const networkLogs = (globalBuffer.network || []).join('\n');
-      
-      // 🟢 FIXED: Corrected Boolean filter & join syntax
+
       const combinedLogs = [logText, networkLogs].filter(Boolean).join('\n') || "No recent system errors captured.";
       setVerifyLogs(combinedLogs);
 
-      // Intelligent Auto-Categorization based on captured log patterns
       if (combinedLogs.includes("Failed to fetch") || combinedLogs.includes("NET_DROP")) {
         setVerifyCategory("Client-Server Network Connection Drop");
         setVerifyElement("API Fetch / Heartbeat Polling");
@@ -407,7 +428,6 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
         setVerifyCategory("General Runtime / Network Exception");
         setVerifyElement("Component Tree / API Controller");
       }
-
     } catch (err) {
       setVerifyLogs(`Error fetching logs: ${err.message}`);
       setVerifyCategory("Telemetry Sync Error");
@@ -415,7 +435,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     }
   };
 
-  // 🟢 Instant Client-Side Dictionary Check with Backend AI Fallback
+  // Instant Client-Side Dictionary Check with Backend AI Fallback
   const handleVerifyGlitchDiagnosis = async (e) => {
     e.preventDefault();
     setIsVerifying(true);
@@ -479,6 +499,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
       text: cleanPrompt || '[Attached Screenshot/Photo]',
       image: overridePrompt ? null : filePreview,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      sources: [],
       metadata: null
     };
 
@@ -499,6 +520,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
         sender: 'ai',
         text: '',
         suggested_followups: [],
+        sources: [],
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         metadata: null,
       },
@@ -515,6 +537,9 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
       formData.append('prompt', cleanPrompt || 'Analyze this attached image/screenshot.');
       formData.append('target_region', currentUser?.region || 'ALL REGIONS');
       formData.append('target_station', currentUser?.station || 'ALL STATIONS');
+      if (currentPage) {
+        formData.append('current_page', currentPage);
+      }
       if (historyPayload.length > 0) {
         formData.append('history', JSON.stringify(historyPayload));
       }
@@ -558,7 +583,11 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
           }
 
           if (evt.type === 'status') {
-            setStreamStatus(evt.text || 'Processing...');
+            setStreamStatus(evt.text || evt.step || 'Processing...');
+          } else if (evt.type === 'sources' && Array.isArray(evt.sources)) {
+            setMessages((prev) =>
+              prev.map((m) => (m.id === aiMsgId ? { ...m, sources: evt.sources } : m))
+            );
           } else if (evt.type === 'token') {
             setStreamStatus('');
             setMessages((prev) =>
@@ -574,6 +603,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
                       ...m,
                       text: evt.response ?? m.text,
                       suggested_followups: evt.suggested_followups || [],
+                      sources: evt.sources || m.sources || [],
                       metadata: {
                         database_query_status:
                           (evt.tools_used || []).length > 0
@@ -587,7 +617,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
               )
             );
           } else if (evt.type === 'error') {
-            throw new Error(evt.text || 'Streaming error');
+            throw new Error(evt.text || evt.detail || 'Streaming error');
           }
         }
       }
@@ -609,38 +639,38 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     }
   };
 
-
   const quickPrompts = [
     "Summarize today's 999 ERU dispatches and average response time",
     "Show active Charge Office desks, OC Stations, and Duty Officers",
+    "How do I add a statement to an existing case without duplicating it?",
     "Summarize recent Charge Office shift handovers",
     "Provide a full rank census breakdown across KMP",
-    "Which officers are overdue for rotation (5+ years at current station)?",
-    "What is the status of recently impounded vehicles?"
+    "Which officers are overdue for rotation (5+ years at current station)?"
   ];
-
 
   return (
     <div className={`flex flex-col bg-[#020617] text-slate-100 rounded-2xl border-2 border-slate-700 shadow-2xl overflow-hidden transition-all duration-300 ${
       isFullScreen ? 'fixed inset-4 z-[9999] h-[calc(100vh-2rem)] max-w-none m-0' : 'h-[calc(100vh-6rem)] max-w-7xl mx-auto my-0 px-2 sm:px-6'
     }`}>
-      
-      {/* 🟢 Technical Glitch Verification Modal (Restricted to High Command) */}
+
+      {/* Technical Glitch Verification Modal (Restricted to High Command) */}
       {showVerificationModal && hasDiagnosticClearance && (
         <div className="fixed inset-0 z-[200] bg-slate-900/80 backdrop-blur-sm flex justify-center items-center p-4">
           <div className="bg-[#0f172a] rounded-2xl shadow-2xl max-w-2xl w-full overflow-hidden border-2 border-amber-500/50">
             <div className="bg-[#020617] text-white px-6 py-4 flex justify-between items-center border-b border-slate-700">
-               <h3 className="font-extrabold flex items-center text-sm text-amber-400">
-                 <Wrench size={18} className="mr-2"/> AI Technical Glitch Diagnosis Auditor (Live Feed & Dictionary Match)
-               </h3>
-               <button onClick={() => setShowVerificationModal(false)} className="hover:bg-slate-800 p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer"><X size={18}/></button>
+              <h3 className="font-extrabold flex items-center text-sm text-amber-400">
+                <Wrench size={18} className="mr-2" /> AI Technical Glitch Diagnosis Auditor (Live Feed &amp; Dictionary Match)
+              </h3>
+              <button onClick={() => setShowVerificationModal(false)} className="hover:bg-slate-800 p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer">
+                <X size={18} />
+              </button>
             </div>
-            
+
             <form onSubmit={handleVerifyGlitchDiagnosis} className="p-6 space-y-4">
               {capturedCrashes.length > 0 && (
                 <div>
                   <label className="block text-xs font-bold text-amber-400 uppercase mb-1">Select Recent Backend-Captured Error</label>
-                  <select 
+                  <select
                     onChange={(e) => {
                       const selected = capturedCrashes.find(c => c.id.toString() === e.target.value);
                       if (selected) {
@@ -663,70 +693,69 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-300 uppercase mb-1">Glitch Category</label>
-                  <input 
-                    type="text" 
-                    value={verifyCategory} 
-                    onChange={(e) => setVerifyCategory(e.target.value)} 
+                  <input
+                    type="text"
+                    value={verifyCategory}
+                    onChange={(e) => setVerifyCategory(e.target.value)}
                     placeholder="E.g., Missing Data, 500 Error, etc."
-                    className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg text-xs font-bold text-white outline-none focus:border-amber-500" 
-                    required 
+                    className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg text-xs font-bold text-white outline-none focus:border-amber-500"
+                    required
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-300 uppercase mb-1">Target Page</label>
-                  <input 
-                    type="text" 
-                    value={verifyPage} 
-                    onChange={(e) => setVerifyPage(e.target.value)} 
-                    className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg text-xs font-bold text-white outline-none focus:border-amber-500" 
-                    required 
+                  <input
+                    type="text"
+                    value={verifyPage}
+                    onChange={(e) => setVerifyPage(e.target.value)}
+                    className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg text-xs font-bold text-white outline-none focus:border-amber-500"
+                    required
                   />
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-slate-300 uppercase mb-1">Element / Component Coordinate</label>
-                <input 
-                  type="text" 
-                  value={verifyElement} 
-                  onChange={(e) => setVerifyElement(e.target.value)} 
+                <input
+                  type="text"
+                  value={verifyElement}
+                  onChange={(e) => setVerifyElement(e.target.value)}
                   placeholder="E.g., Save Button, Dashboard Table, etc."
-                  className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg text-xs font-bold text-white outline-none focus:border-amber-500" 
-                  required 
+                  className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg text-xs font-bold text-white outline-none focus:border-amber-500"
+                  required
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-300 uppercase mb-1">Auto-Fed Live Console & Network Error Log</label>
-                <textarea 
-                  value={verifyLogs} 
-                  onChange={(e) => setVerifyLogs(e.target.value)} 
+                <label className="block text-xs font-bold text-slate-300 uppercase mb-1">Auto-Fed Live Console &amp; Network Error Log</label>
+                <textarea
+                  value={verifyLogs}
+                  onChange={(e) => setVerifyLogs(e.target.value)}
                   rows={4}
-                  className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg font-mono text-xs text-amber-300 outline-none focus:border-amber-500" 
-                  required 
+                  className="w-full p-2.5 bg-[#020617] border border-slate-700 rounded-lg font-mono text-xs text-amber-300 outline-none focus:border-amber-500"
+                  required
                 />
               </div>
 
               {verificationResult && (
                 <div className="bg-[#020617] border border-amber-500/40 p-4 rounded-xl text-xs text-slate-200 whitespace-pre-wrap max-h-48 overflow-y-auto custom-scrollbar font-mono">
                   <div className="text-amber-400 font-bold mb-1 flex items-center gap-1.5">
-                    <CheckCircle2 size={14}/> Audit Verification Output:
+                    <CheckCircle2 size={14} /> Audit Verification Output:
                   </div>
                   <div className="space-y-0.5">{renderCleanAiMessage(verificationResult)}</div>
-
                 </div>
               )}
 
               <div className="flex justify-end gap-3 pt-2 border-t border-slate-700">
-                <button 
-                  type="button" 
+                <button
+                  type="button"
                   onClick={() => setShowVerificationModal(false)}
                   className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-colors cursor-pointer"
                 >
                   Close
                 </button>
-                <button 
-                  type="submit" 
+                <button
+                  type="submit"
                   disabled={isVerifying}
                   className="px-6 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-xl text-xs font-extrabold flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-50 shadow-lg"
                 >
@@ -770,7 +799,6 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
             </button>
           )}
 
-          {/* 1. High Command (Super Admin, Asst Super Admin, KMP Cmdr, Deputy KMP Cmdr, KMP Admin): Global Toggle */}
           {dbQueryStatus.can_toggle_global && (
             <button
               onClick={() => handleKillSwitchToggle('GLOBAL')}
@@ -786,7 +814,6 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
             </button>
           )}
 
-          {/* 3. Cleared Regional / Delegated Users ONLY: Personal Session Toggle (resets on close) */}
           {dbQueryStatus.can_toggle_personal && (
             <button
               onClick={() => handleKillSwitchToggle('PERSONAL')}
@@ -806,7 +833,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
           <button onClick={() => setMessages([messages[0]])} className="p-2 bg-[#020617] hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-300 hover:text-white transition-colors cursor-pointer" title="Reset Stream">
             <RefreshCw className="w-4 h-4" />
           </button>
-          
+
           <button onClick={() => setIsFullScreen(!isFullScreen)} className="p-2 bg-[#020617] hover:bg-slate-800 border border-slate-700 rounded-lg text-slate-300 hover:text-white transition-colors cursor-pointer">
             {isFullScreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
           </button>
@@ -850,6 +877,21 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
                     : msg.text}
                 </div>
               </div>
+
+              {/* Manual Source Citations (from SSE RAG) */}
+              {msg.sender === 'ai' && Array.isArray(msg.sources) && msg.sources.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {msg.sources.slice(0, 4).map((src, sIdx) => (
+                    <span
+                      key={sIdx}
+                      className="inline-flex items-center gap-1 text-[10px] font-bold bg-amber-950/70 text-amber-300 border border-amber-700/70 px-2.5 py-0.5 rounded-full"
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      {src.section || 'Manual'}{src.page ? ` (p.${src.page})` : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               {msg.sender === 'ai' && Array.isArray(msg.suggested_followups) && msg.suggested_followups.length > 0 && (
                 <div className="flex flex-wrap gap-1.5 mt-2">
@@ -921,16 +963,16 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
 
       {/* Input Bar */}
       <form onSubmit={handleSendQuery} className="p-4 sm:px-12 bg-[#0f172a] border-t-2 border-slate-700 flex items-center gap-3 shrink-0">
-        <input 
-          type="file" 
-          ref={fileInputRef} 
-          onChange={handleFileChange} 
-          accept="image/*" 
-          className="hidden" 
+        <input
+          type="file"
+          ref={fileInputRef}
+          onChange={handleFileChange}
+          accept="image/*"
+          className="hidden"
         />
-        <button 
-          type="button" 
-          onClick={() => fileInputRef.current?.click()} 
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
           className="p-3 bg-[#020617] hover:bg-slate-800 border-2 border-slate-700 rounded-xl text-slate-300 hover:text-white transition-colors cursor-pointer shrink-0"
           title="Attach Screenshot or Photo"
         >

@@ -209,8 +209,52 @@ def _extract_suggested_followups(reply_text: str) -> tuple[str, List[str]]:
 
 
 # ====================================================================
-# 2. ON-DEMAND DATABASE TOOLS (FUNCTION CALLING)
+# 2. MANUAL RAG & ON-DEMAND DATABASE TOOLS (FUNCTION CALLING)
 # ====================================================================
+def _build_manual_guide_tool(db: Session, current_page: Optional[str], tracker: Dict[str, Any]):
+    def search_system_manual(query_text: str, module_hint: str = "") -> str:
+        """Search the official KMP CSDMS Master Technical Manual & Troubleshooting Guide
+        for step-by-step UI instructions, feature explanations, policies, and error diagnostics.
+        """
+        tracker["tools_used"].append("KMP Master Manual")
+        try:
+            active_mod = (module_hint or current_page or "").strip()
+            search_input = f"{active_mod} {query_text}".strip()
+            vec = get_embedding_vector(search_input)
+
+            rows = db.execute(
+                text("""
+                    SELECT section_title, page_number, module_key, content,
+                           1 - (embedding <=> CAST(:vec AS vector)) AS score
+                    FROM manual_chunks
+                    ORDER BY
+                        (CASE WHEN :mod <> '' AND LOWER(module_key) = LOWER(:mod) THEN 0.08 ELSE 0 END)
+                        + (1 - (embedding <=> CAST(:vec AS vector))) DESC
+                    LIMIT 5
+                """),
+                {"vec": str(vec), "mod": active_mod},
+            ).fetchall()
+
+            if not rows:
+                return "No matching section found in the KMP Master Manual."
+
+            for r in rows:
+                src = {"section": r.section_title, "page": r.page_number}
+                if src not in tracker["sources"]:
+                    tracker["sources"].append(src)
+
+            return "\n\n".join(
+                f"[{r.section_title} | Page {r.page_number}]\n{str(r.content)[:1200]}"
+                for r in rows
+            )
+        except Exception as e:
+            db.rollback()
+            tracker["errors"].append(f"Manual RAG: {str(e)}")
+            return f"Manual search unavailable: {str(e)}"
+
+    return search_system_manual
+
+
 def _build_user_scoped_tools(
     db: Session,
     current_user: models.Users,
@@ -579,7 +623,12 @@ def _build_user_scoped_tools(
     ]
 
 
-def _build_system_rules(current_user: models.Users, can_view_confidential_hr: bool, is_first_turn: bool) -> str:
+def _build_system_rules(
+    current_user: models.Users,
+    can_view_confidential_hr: bool,
+    is_first_turn: bool,
+    current_page: Optional[str] = None,
+) -> str:
     officer_short = f"{current_user.rank or ''} {current_user.name or ''}".strip() or current_user.fnum
     greeting_rule = (
         f"This is the first message in the conversation—greet {officer_short} briefly and naturally (e.g., 'Good afternoon, {officer_short}.'), then answer directly."
@@ -598,14 +647,17 @@ def _build_system_rules(current_user: models.Users, can_view_confidential_hr: bo
         f"{greeting_rule}\n"
         "STYLE:\n"
         "- Be warm, concise, and direct. Avoid robotic templates or unnecessary fluff.\n"
-        "- Only call database tools when the user asks for live operational data, records, or uploaded documents. For greetings, explanations, or navigation help, answer immediately without calling tools.\n"
+        f"- Active Screen Context: The officer is currently viewing `{current_page or 'Home Dashboard'}`.\n"
+        "- For any 'how do I', feature explanation, policy, or troubleshooting/error question, call `search_system_manual` and give concise numbered steps matching the exact UI labels from the manual.\n"
+        "- Only call live database tools when the user asks for live operational data, records, or uploaded documents. For simple greetings, answer immediately without calling tools.\n"
         "- If a request is ambiguous (e.g., 'show me today's report' without specifying a module), give a brief answer or ask one short clarifying question.\n"
-        "- When directing a user to a module, you may include an inline navigation tag like [OPEN:eru_999], [OPEN:charge_office_handover], [OPEN:lockup-matrix], [OPEN:reports], [OPEN:nominal-roll], or [OPEN:Admin_Communication].\n"
-        "- At the very end of your response, add a single line starting with `FOLLOWUPS:` containing 2 to 3 short, clickable next-step suggestions separated by `|` (e.g., `FOLLOWUPS: Filter by False Alarms | Check Mukono Lock-up | Open 999 ERU`).\n\n"
+        "- When directing a user to a module, you may include an inline navigation tag like [OPEN:eru_999], [OPEN:charge_office_handover], [OPEN:lockup-matrix], [OPEN:reports], [OPEN:nominal-roll], [OPEN:Admin_Communication], [OPEN:exhibits], [OPEN:consolidated], or [OPEN:hr_establishments].\n"
+        "- At the very end of your response, add a single line starting with `FOLLOWUPS:` containing 2 to 3 short, clickable next-step suggestions separated by `|` (e.g., `FOLLOWUPS: Filter by False Alarms | Check Lock-up Compliance | Open 999 ERU`).\n\n"
         f"{pii_rule}\n\n"
         "PLATFORM MODULES:\n"
-        "- Charge Office Handover (`charge_office_handover`): Station accounts (CO-<STATION>, e.g., CO-SEETA, CO-MUKONO) use Desk Toggle + Personal Phone/Email OTP for 12-hour locked shifts, Regain Access OTP after inactivity timeout, sequential SD locks (CLOSE SD -> OPEN SD at 23:59/00:00 and DUTY HANDOVER -> DUTY TAKEOVER), AES-256 ZIP exports, and station-scoped compliance alerts.\n"
-        "- 999 ERU (`eru_999`): Emergency calls, patrol vehicle dispatches, auto-calculated response minutes, 8 standard categories (Accident Casualty Evacuation, Criminal Activity, Fire, Public Disorder, Territorial Support, Escort Duty, Medical Evacuation, False Alarm) plus Custom manual categories, New/Update reclassification, full-screen ledger expand/collapse, and XLSX export. Restricted to ERU Regional Personnel, Commander ERU 999, KMP Command/Admin/Ops, RPCs/Deputy RPCs, Super Admins, and officers granted `acc_eru_999` in Admin Approvals."
+        "- Charge Office Handover (`charge_office_handover`): Station accounts (`CO-<STATION>`) use Desk Toggle + Personal Phone/Email OTP for 12-hour locked shifts, Regain Access OTP after inactivity timeout, sequential SD locks, Auto SD Ref sync, For-Record Item Tags, and 6-module station sandboxing.\n"
+        "- 999 ERU (`eru_999`): Emergency calls, patrol vehicle dispatches, auto-calculated Time to Scene response minutes, 9 tactical category filter pills, New/Update reclassification, full-screen ledger expand/collapse, and XLSX export. Restricted to ERU Regional Personnel, Commander ERU 999, KMP Command/Admin/Ops, RPCs/Deputy RPCs, Super Admins, and officers granted `acc_eru_999` in Access Approvals.\n"
+        "- Resilience & Core Updates: Dual-Channel Email Failover (Option 1 primary onboarding email -> Option 2 Gmail SMTP relay), per-module ErrorBoundary glitched-page isolation, existing-case statement entry via the Crime Registry Update button, HR & Establishments Ledger, Command Master Ledger, and 7-tab Access Approvals."
     )
 
 
@@ -784,7 +836,7 @@ async def process_public_tactical_query(
         client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
         system_rules = (
             "You are the friendly, concise public-facing Kampala Metropolitan Police (KMP) System Support Assistant. "
-            "Help visitors with login/signup, Charge Office desk OTP gates, password resets, account approvals, and platform navigation. "
+            "Help visitors with login/signup, Charge Office desk OTP gates, password resets, email failover, account approvals, and platform navigation. "
             "You have NO access to live operational data, crime records, or nominal rolls—never fabricate live metrics. "
             "End with a `FOLLOWUPS:` line containing 2-3 short helpful next questions separated by `|`."
         )
@@ -792,14 +844,35 @@ async def process_public_tactical_query(
         retrieved_docs = ""
         try:
             prompt_vector = get_embedding_vector(payload.prompt)
-            results = db.execute(
-                text("SELECT title, content FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3"),
-                {"vector": str(prompt_vector)},
-            ).fetchall()
-            if results:
-                retrieved_docs = "SYSTEM DOCUMENTATION:\n" + "\n".join(
-                    f"--- [{r.title}] ---\n{str(r.content)[:600]}" for r in results
+            manual_rows = []
+            try:
+                manual_rows = db.execute(
+                    text("""
+                        SELECT section_title, page_number, content
+                        FROM manual_chunks
+                        WHERE audience = 'public_login'
+                        ORDER BY embedding <=> CAST(:vector AS vector)
+                        LIMIT 3
+                    """),
+                    {"vector": str(prompt_vector)},
+                ).fetchall()
+            except Exception:
+                db.rollback()
+
+            if manual_rows:
+                retrieved_docs = "SYSTEM MANUAL EXCERPTS:\n" + "\n".join(
+                    f"--- [{r.section_title} | Page {r.page_number}] ---\n{str(r.content)[:700]}"
+                    for r in manual_rows
                 )
+            else:
+                results = db.execute(
+                    text("SELECT title, content FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3"),
+                    {"vector": str(prompt_vector)},
+                ).fetchall()
+                if results:
+                    retrieved_docs = "SYSTEM DOCUMENTATION:\n" + "\n".join(
+                        f"--- [{r.title}] ---\n{str(r.content)[:600]}" for r in results
+                    )
         except Exception as embed_err:
             db.rollback()
             print(f"Public vector search notice: {embed_err}")
@@ -848,6 +921,7 @@ async def process_tactical_query(
     prompt: str = Form(...),
     target_region: str = Form("ALL REGIONS"),
     target_station: str = Form("ALL STATIONS"),
+    current_page: Optional[str] = Form(default=None),
     history: Optional[str] = Form(default=None),
     file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
@@ -877,29 +951,37 @@ async def process_tactical_query(
         user_tier_scope = f"Station: {current_user.station}, Region: {current_user.region}"
 
         parsed_history = _parse_history(history)
-        system_rules = _build_system_rules(current_user, can_view_confidential_hr, is_first_turn=(len(parsed_history) == 0))
-
-        tracker = {"records_scanned": 0, "tools_used": [], "errors": []}
-        tools_list = (
-            _build_user_scoped_tools(
-                db=db,
-                current_user=current_user,
-                is_top_admin=is_top_admin,
-                has_ai_hr_access=has_ai_hr_access,
-                can_view_confidential_hr=can_view_confidential_hr,
-                tracker=tracker,
-            )
-            if (db_queries_allowed and can_run_db_query)
-            else None
+        system_rules = _build_system_rules(
+            current_user,
+            can_view_confidential_hr,
+            is_first_turn=(len(parsed_history) == 0),
+            current_page=current_page,
         )
+
+        tracker = {"records_scanned": 0, "tools_used": [], "sources": [], "errors": []}
+        manual_tool = _build_manual_guide_tool(db=db, current_page=current_page, tracker=tracker)
+        tools_list = [manual_tool]
+        db_tools_active = bool(db_queries_allowed and can_run_db_query)
+        if db_tools_active:
+            tools_list.extend(
+                _build_user_scoped_tools(
+                    db=db,
+                    current_user=current_user,
+                    is_top_admin=is_top_admin,
+                    has_ai_hr_access=has_ai_hr_access,
+                    can_view_confidential_hr=can_view_confidential_hr,
+                    tracker=tracker,
+                )
+            )
 
         file_bytes = await file.read() if file else None
         file_mime = file.content_type if file else None
         contents = _build_conversation_contents(parsed_history, prompt, file_bytes, file_mime)
 
-        config_kwargs: Dict[str, Any] = {"system_instruction": system_rules}
-        if tools_list:
-            config_kwargs["tools"] = tools_list
+        config_kwargs: Dict[str, Any] = {
+            "system_instruction": system_rules,
+            "tools": tools_list,
+        }
 
         response, used_model, last_exception = None, None, None
         for m in CANDIDATE_MODELS:
@@ -949,8 +1031,9 @@ async def process_tactical_query(
         return {
             "response": clean_reply,
             "suggested_followups": followups,
+            "sources": tracker["sources"],
             "metadata": {
-                "database_query_status": "Active (On-Demand Tools)" if tools_list else "Restricted / Disabled",
+                "database_query_status": "Active (On-Demand Tools + Manual RAG)" if db_tools_active else "Manual RAG Only (DB Restricted/Disabled)",
                 "jurisdiction_tier": user_tier_scope,
                 "structured_records_count": tracker["records_scanned"],
                 "tools_used": tracker["tools_used"],
@@ -971,6 +1054,7 @@ async def stream_tactical_query(
     prompt: str = Form(...),
     target_region: str = Form("ALL REGIONS"),
     target_station: str = Form("ALL STATIONS"),
+    current_page: Optional[str] = Form(default=None),
     history: Optional[str] = Form(default=None),
     file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
@@ -995,25 +1079,32 @@ async def stream_tactical_query(
     )
     can_view_confidential_hr = is_top_admin or user_perms.get("ai_hr_confidential") is True
 
-    system_rules = _build_system_rules(current_user, can_view_confidential_hr, is_first_turn=(len(parsed_history) == 0))
-    tracker = {"records_scanned": 0, "tools_used": [], "errors": []}
-    tools_list = (
-        _build_user_scoped_tools(
-            db=db,
-            current_user=current_user,
-            is_top_admin=is_top_admin,
-            has_ai_hr_access=has_ai_hr_access,
-            can_view_confidential_hr=can_view_confidential_hr,
-            tracker=tracker,
-        )
-        if (db_queries_allowed and can_run_db_query)
-        else None
+    system_rules = _build_system_rules(
+        current_user,
+        can_view_confidential_hr,
+        is_first_turn=(len(parsed_history) == 0),
+        current_page=current_page,
     )
+    tracker = {"records_scanned": 0, "tools_used": [], "sources": [], "errors": []}
+    manual_tool = _build_manual_guide_tool(db=db, current_page=current_page, tracker=tracker)
+    tools_list = [manual_tool]
+    if db_queries_allowed and can_run_db_query:
+        tools_list.extend(
+            _build_user_scoped_tools(
+                db=db,
+                current_user=current_user,
+                is_top_admin=is_top_admin,
+                has_ai_hr_access=has_ai_hr_access,
+                can_view_confidential_hr=can_view_confidential_hr,
+                tracker=tracker,
+            )
+        )
 
     contents = _build_conversation_contents(parsed_history, prompt, file_bytes, file_mime)
-    config_kwargs: Dict[str, Any] = {"system_instruction": system_rules}
-    if tools_list:
-        config_kwargs["tools"] = tools_list
+    config_kwargs: Dict[str, Any] = {
+        "system_instruction": system_rules,
+        "tools": tools_list,
+    }
 
     def event_generator():
         client = genai.Client(api_key=api_key, http_options={"api_version": "v1"})
@@ -1074,13 +1165,14 @@ async def stream_tactical_query(
             changes_summary=f"{current_user.fnum} streamed Tactical AI query (Tools: {', '.join(tracker['tools_used']) or 'None'}): \"{prompt[:120]}\"",
         )
 
-        yield f"data: {json.dumps({'type': 'done', 'response': clean_reply, 'suggested_followups': followups, 'tools_used': tracker['tools_used'], 'records_scanned': tracker['records_scanned'], 'ai_model_used': used_model})}\n\n"
+        yield f"data: {json.dumps({'type': 'done', 'response': clean_reply, 'suggested_followups': followups, 'sources': tracker['sources'], 'tools_used': tracker['tools_used'], 'records_scanned': tracker['records_scanned'], 'ai_model_used': used_model})}\n\n"
 
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
         headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
     )
+
 
 # ====================================================================
 # 7. CRASH TELEMETRY & BACKGROUND PROCESSING
