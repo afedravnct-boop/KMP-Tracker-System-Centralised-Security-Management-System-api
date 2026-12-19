@@ -60,18 +60,17 @@ def _get_candidate_models() -> List[str]:
         for m in (os.getenv("GEMINI_FALLBACK_MODELS") or "").split(",")
         if m.strip()
     ]
-    defaults = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    defaults = ["gemini-3.8-flash"]
     ordered = ([env_primary] if env_primary else []) + env_fallbacks + defaults
 
     seen = set()
     result = []
     for model_name in ordered:
         clean = model_name.removeprefix("models/").strip()
-        if clean and clean not in seen:
+        if clean and clean not in seen and not clean.startswith("gemini-2.0"):
             seen.add(clean)
             result.append(clean)
     return result
-
 
 def _is_retryable_model_error(err: Exception) -> bool:
     code = getattr(err, "code", None) or getattr(err, "status_code", None)
