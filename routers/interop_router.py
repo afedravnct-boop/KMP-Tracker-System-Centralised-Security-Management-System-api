@@ -1712,60 +1712,100 @@ async def get_case_interop_status(
     exhibits = _find_matching_exhibits(db, link)
     return _serialize_case_link(link, recent_txs=recent_txs, exhibits=exhibits, access=access)
 
-@router.get("/hierarchy")
-def get_interop_hierarchy(
+def _expand_interop_station_variants(station_val: str) -> List[str]:
+    raw = str(station_val or "").strip().upper()
+    norm = _normalize_interop_station(raw)
+    variants = {raw, norm}
+
+    aliases = {
+        "OLD KAMPALA": {
+            "OLD KAMPALA",
+            "OLD KLA",
+            "OK",
+            "OLD K",
+            "O/K",
+            "OLD KAMPALA DIVISION",
+            "OLD KAMPALA POLICE STATION",
+        },
+        "KAWEMPE": {
+            "KAWEMPE",
+            "KAWEMPE POLICE STATION",
+            "KAWEMPE DIVISION",
+        },
+    }
+
+    for canonical, group in aliases.items():
+        if raw in group or norm == canonical:
+            variants.update(group)
+
+    try:
+        variants.update(str(v).strip().upper() for v in _expand_unit_variants({raw, norm}) if v)
+    except Exception:
+        pass
+
+    expanded = set()
+    for v in list(variants):
+        if not v:
+            continue
+        expanded.add(v)
+        for suffix in (" POLICE STATION", " POL STN", " P/STN", " DIVISION", " DIV"):
+            if v.endswith(suffix):
+                expanded.add(v[: -len(suffix)].strip())
+            else:
+                expanded.add(f"{v}{suffix}")
+
+    return [v for v in expanded if v]
+
+
+@router.get("/station-cases")
+def get_interop_station_cases(
+    station: str = Query(..., min_length=1),
     region: Optional[str] = Query(default=None),
-    division: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=300),
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
-    """Returns scoped Region -> Division -> Station/Sub-Station/Post mappings from Establishments."""
+    """Returns lightweight SD-reference rows for a single station (no full report blobs)."""
     access = resolve_interop_access(current_user)
-    Est = models.Establishments
+    Report = models.Crime_Reports
 
-    rows = (
-        db.query(Est.region, Est.division, Est.station, Est.sub_station, Est.post)
-        .filter(Est.station.isnot(None))
-        .all()
+    stn_variants = _expand_interop_station_variants(station)
+    q = db.query(
+        Report.id,
+        Report.region,
+        Report.station,
+        Report.sd_ref,
+        Report.offence_category,
+    ).filter(
+        Report.sd_ref.isnot(None),
+        func.upper(func.trim(Report.station)).in_(stn_variants),
     )
 
-    hierarchy: Dict[str, Dict[str, List[str]]] = {}
-    user_region = str(getattr(current_user, "region", "") or "").strip().upper()
-    is_global = access.scope in {"GLOBAL", "ALL"} or str(getattr(current_user, "role", "")).upper() in {
-        "SUPER_ADMIN",
-        "ASSISTANT_SUPER_ADMIN",
-    }
+    if region and region.strip().upper() not in {"", "ALL", "ALL REGIONS"}:
+        norm_reg = _normalize_interop_region(region)
+        reg_variants = {region.strip().upper(), norm_reg}
+        if norm_reg == "KMP HEADQUARTERS":
+            reg_variants.update({"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"})
+        q = q.filter(func.upper(func.trim(Report.region)).in_(list(reg_variants)))
 
-    for r_raw, d_raw, s_raw, sub_raw, p_raw in rows:
-        reg = str(r_raw or "").strip().upper()
-        if not reg:
-            continue
-        if not is_global and user_region and reg != user_region:
-            continue
-        if region and region.strip().upper() not in {"", "ALL", "ALL REGIONS"} and reg != region.strip().upper():
-            continue
+    if access.scope not in {"GLOBAL", "ALL"} and getattr(current_user, "region", None):
+        user_reg = _normalize_interop_region(current_user.region)
+        q = q.filter(func.upper(func.trim(Report.region)) == user_reg)
 
-        div = str(d_raw or s_raw or reg).strip().upper()
-        if division and division.strip().upper() not in {"", "ALL", "ALL DIVISIONS"} and div != division.strip().upper():
-            continue
+    rows = q.order_by(Report.id.desc()).limit(limit).all()
+    cases = [
+        {
+            "id": r.id,
+            "region": _normalize_interop_region(r.region or region or "KMP HEADQUARTERS"),
+            "station": _normalize_interop_station(r.station or station),
+            "sd_ref": (r.sd_ref or "").strip().upper(),
+            "offence_category": (r.offence_category or "GENERAL CRIME").strip().upper(),
+            "station_code": build_station_code(r.region or region or "KMP", r.station or station),
+        }
+        for r in rows
+    ]
 
-        hierarchy.setdefault(reg, {}).setdefault(div, set())
-        for unit in (s_raw, sub_raw, p_raw):
-            u = str(unit or "").strip().upper()
-            if u and u not in {"NIL", "N/A", "NONE"}:
-                hierarchy[reg][div].add(u)
-
-    formatted = {
-        reg: {div: sorted(units) for div, units in sorted(divs.items())}
-        for reg, divs in sorted(hierarchy.items())
-    }
-
-    return {
-        "is_global": is_global,
-        "user_region": user_region,
-        "regions": list(formatted.keys()),
-        "hierarchy": formatted,
-    }
+    return {"count": len(cases), "cases": cases}
 
 
 @router.get("/station-cases")
