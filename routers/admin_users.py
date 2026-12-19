@@ -1452,7 +1452,12 @@ def heartbeat(db: Session = Depends(get_db), current_user: models.Users = Depend
 
         from app.core import security
         new_token = security.create_access_token(data={"sub": current_user.fnum})
-        return {"status": "alive", "access_token": new_token}
+        return {
+            "status": "alive",
+            "access_token": new_token,
+            "new_token": new_token,
+            "token_type": "bearer",
+        }
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))

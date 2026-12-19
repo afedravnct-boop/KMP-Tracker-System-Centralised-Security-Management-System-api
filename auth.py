@@ -1529,3 +1529,47 @@ def log_user_timeout(
         details=f"Officer {current_user.fnum} {current_user.rank or ''} {current_user.name or ''} session timed out due to inactivity.".strip()
     )
     return {"status": "success", "message": "Session timeout recorded."}
+
+@router.post("/heartbeat")
+@router.post("/heartbeat/")
+@router.post("/api/v1/users/heartbeat")
+@router.post("/api/v1/users/heartbeat/")
+def auth_heartbeat(
+    request: Request,
+    token: Optional[str] = Depends(oauth2_scheme),
+    db: Session = Depends(database.get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    current_user.last_active_at = get_eat_datetime()
+    db.commit()
+
+    token_data: Dict[str, Any] = {"sub": current_user.fnum}
+
+    raw_token = token
+    if not raw_token and request:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            raw_token = auth_header.split(" ", 1)[1].strip()
+        elif request.cookies:
+            raw_token = request.cookies.get("access_token")
+
+    expires_delta = timedelta(minutes=security.ACCESS_TOKEN_EXPIRE_MINUTES)
+    if raw_token:
+        try:
+            claims = jwt.decode(raw_token, security.SECRET_KEY, algorithms=[security.ALGORITHM])
+            if claims.get("account_type") == "CHARGE_OFFICE":
+                for k in ("co_jti", "co_desk", "desk_number", "account_type"):
+                    if k in claims:
+                        token_data[k] = claims[k]
+                expires_delta = timedelta(hours=CHARGE_OFFICE_SHIFT_HOURS)
+        except JWTError:
+            pass
+
+    new_token = security.create_access_token(data=token_data, expires_delta=expires_delta)
+    return {
+        "status": "alive",
+        "access_token": new_token,
+        "new_token": new_token,
+        "token_type": "bearer",
+    }
+

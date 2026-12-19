@@ -1424,12 +1424,6 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
                   e.preventDefault();
                   e.stopPropagation();
 
-                  activityRef.current = Date.now();
-                  setIdleCountdown(60);
-                  setIsTimedOut(false);
-                  setShowIdleWarning(false);
-                  setIsWorkspaceIdle(false);
-
                   try {
                     const res = await authFetch('/api/v1/users/heartbeat', {
                       method: 'POST',
@@ -1438,27 +1432,41 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
                         user_active: true
                       })
                     });
-                    if (res.ok) {
-                      const data = await res.json().catch(() => ({}));
-                      const renewedToken = data.new_token || data.access_token || getAuthToken();
-                      if (renewedToken && currentUser?.fnum) {
-                        setAuthSession(renewedToken, currentUser.fnum);
-                      }
+
+                    if (!res.ok) {
+                      setShowIdleWarning(false);
+                      setIsTimedOut(true);
+                      return;
+                    }
+
+                    const data = await res.json().catch(() => ({}));
+                    const renewedToken = data.new_token || data.access_token;
+                    if (!renewedToken || !currentUser?.fnum) {
+                      setShowIdleWarning(false);
+                      setIsTimedOut(true);
+                      return;
+                    }
+
+                    setAuthSession(renewedToken, currentUser.fnum);
+                    activityRef.current = Date.now();
+                    setIdleCountdown(60);
+                    setIsTimedOut(false);
+                    setShowIdleWarning(false);
+                    setIsWorkspaceIdle(false);
+
+                    if (typeof onSessionContinued === 'function') {
+                      onSessionContinued();
                     }
                   } catch (err) {
                     console.warn('Session renewal ping failed:', err);
-                  }
-
-
-                  if (typeof onSessionContinued === 'function') {
-                    onSessionContinued();
+                    setShowIdleWarning(false);
+                    setIsTimedOut(true);
                   }
                 }}
                 className="w-full py-3.5 bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl shadow-md transition cursor-pointer"
               >
                 Continue Session
               </button>
-
             </>
           )}
         </div>
@@ -1538,8 +1546,9 @@ const DashboardLayout = ({
 
         if (hb.ok) {
           const hbData = await hb.json().catch(() => ({}));
-          if (hbData.new_token && currentUser?.fnum) {
-            setAuthSession(hbData.new_token, currentUser.fnum);
+          const freshToken = hbData.new_token || hbData.access_token;
+          if (freshToken && currentUser?.fnum) {
+            setAuthSession(freshToken, currentUser.fnum);
           }
         }
 
