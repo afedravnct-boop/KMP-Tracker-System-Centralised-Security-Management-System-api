@@ -39,6 +39,8 @@ import LoginScreen from './Login';
 import ChargeOfficeHandover from './ChargeOfficeHandover';
 import DeskConfirmationGate from './DeskConfirmationGate';
 import Eru999 from './Eru999';
+import ExportIntegrityVerifier from './components/ExportIntegrityVerifier';
+
 
 import { isStationEquivalent, checkClearance, isChargeOfficeAccount, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
 
@@ -553,6 +555,18 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
           </div>
         )}
         
+        {canViewApprovals && (
+          <div onClick={() => setCurrentPage('export_integrity')} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
+            <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
+              <Shield size={15} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Export Forensics</h3>
+              <p className="text-[10px] text-slate-400 font-medium mt-0.5 leading-snug truncate">Verify workbook seals &amp; metadata.</p>
+            </div>
+          </div>
+        )}
+
         {canViewConsolidated && (
           <div onClick={onViewConsolidated} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
             <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
@@ -2925,6 +2939,30 @@ if (forceReload) {
             onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }} 
           />
         ); 
+
+      case 'export_integrity':
+        return checkClearance(
+          currentUser,
+          'acc_approvals',
+          ['ADMIN', 'SUPER_ADMIN', 'RPC', 'Deputy Commander', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser.role)
+        ) ? (
+          <ErrorBoundary>
+            <ExportIntegrityVerifier
+              currentUser={currentUser}
+              setCurrentPage={handlePageChange}
+            />
+          </ErrorBoundary>
+        ) : (
+          <HomeDashboard 
+            currentUser={currentUser} 
+            setCurrentPage={handlePageChange} 
+            onMasterExport={handleMasterExport} 
+            onViewConsolidated={handleViewConsolidated} 
+            adminCommsData={adminCommsData} 
+            onAcknowledgeComm={handleAcknowledgeComm} 
+            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }} 
+          />
+        );
 
       case 'profile':  
         return checkClearance(currentUser, 'acc_profile', true) ? (

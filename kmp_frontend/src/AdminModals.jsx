@@ -145,7 +145,9 @@ export const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdate
   const clearanceLocks = userPerms._clearance_locks || {};
 
   const actorFnum = (currentUser?.fnum || "").trim().toUpperCase();
-  const isPrincipalSuperAdmin = "A/2408" in actorFnum || currentUser?.role === "SUPER_ADMIN";
+// ✅ Valid JS
+const isPrincipalSuperAdmin = actorFnum.includes("A/2408") || currentUser?.role === "SUPER_ADMIN";
+
 
   const handleToggleBox = (permKey, currentVal) => {
     const lockInfo = clearanceLocks[permKey];

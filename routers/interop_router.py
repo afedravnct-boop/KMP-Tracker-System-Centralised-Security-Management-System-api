@@ -2,44 +2,57 @@
 """
 KMP-CSDMS Inter-Agency Interoperability Router (/api/v1/interop)
 
-Provides idempotent, audit-logged gateway endpoints for:
+Provides RBAC-gated, territorially scoped, idempotent, audit-logged endpoints for:
   1. UPF internal CRMS case-reference synchronization
   2. CID perusal / investigation handoff (with 48-hour custody alert flags)
-  3. ODPP PROCAMIS sanction submission (via NITA-U UGHub VPN/mTLS)
-  4. Judiciary ECCMIS / ODPP read-only status callbacks (hearing dates, bail/remand)
-  5. Cross-agency case correlation lookup & gateway readiness probe
+  3. ODPP PROCAMIS sanction submission (CRB & TAR via NITA-U UGHub VPN/mTLS)
+  4. Signed inbound read-only callbacks from:
+       - ODPP PROCAMIS / Judiciary ECCMIS (/callbacks/court-status)
+       - UPF CID / CRMS (/callbacks/cid-status)
+       - Uganda Prisons Service UPS (/callbacks/prison-status)
+  5. Closed-loop Court Exhibit Disposal Order confirmation synced to impounded_exhibits
+  6. Scoped case correlation dashboard, lookup by crime_report_id or escalated ref,
+     caller clearance probe (/my-access), and gateway readiness probe (/health)
 
 Default mode is SAFE STUB / DRY-RUN (`INTEROP_ENABLED=false`) so this router
-can be mounted immediately without transmitting live data before MOUs, SLAs,
-and NITA-U UGHub VPN credentials are provisioned.
+can run in production without transmitting live data before MOUs, SLAs, and
+NITA-U UGHub VPN credentials are provisioned.
 """
 
 import hashlib
 import hmac
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Literal, Optional
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
+from app import models
 from app.database import get_db, get_logs_db
+from app.models import InteropCaseLink, InteropTransactionLog, get_eat_time
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
-
-try:
-    from models.interop_models import InteropCaseLink, InteropTransactionLog
-except ImportError:
-    from app.models import InteropCaseLink, InteropTransactionLog  # type: ignore
-
+from services.interop_access import (
+    InteropAccess,
+    _expand_unit_variants,
+    apply_interop_scope,
+    assert_case_in_interop_scope,
+    build_station_code,
+    detect_ref_type,
+    resolve_interop_access,
+)
 
 router = APIRouter(
     prefix="/api/v1/interop",
-    tags=["Inter-Agency Interoperability (CRMS / CID / ODPP / ECCMIS)"],
+    tags=["Inter-Agency Interoperability (CRMS / CID / ODPP / ECCMIS / UPS)"],
 )
 
 EAT_TZ = timezone(timedelta(hours=3))
@@ -57,6 +70,8 @@ PROHIBITED_METADATA_KEYS = {
     "otp",
     "ipps_secret",
 }
+
+PROSECUTABLE_ODPP_REF_TYPES = {"CRB", "TAR"}
 
 
 # ====================================================================
@@ -87,31 +102,89 @@ def _get_config() -> Dict[str, Any]:
     }
 
 
+def _to_naive_eat(dt: Optional[datetime]) -> Optional[datetime]:
+    """Converts aware datetimes to naive EAT for uniform PostgreSQL storage."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(EAT_TZ).replace(tzinfo=None)
+    return dt
+
+
+def _ref_variants(ref_val: Optional[str]) -> List[str]:
+    """Builds uppercase match variants for SD / CRB / GEF / DEF / CRR / TAR references."""
+    raw = str(ref_val or "").strip().upper()
+    if not raw:
+        return []
+    variants = {raw}
+    stripped_sd = re.sub(r"^SD\s*REF\s*:\s*", "", raw).strip()
+    if stripped_sd and stripped_sd != raw:
+        variants.update({stripped_sd, f"SD REF: {stripped_sd}", f"SD REF:{stripped_sd}"})
+    elif detect_ref_type(raw) == "SD" and not raw.startswith("SD REF"):
+        bare = re.sub(r"^SD[\s/:]+", "", raw).strip()
+        if bare:
+            variants.update({bare, f"SD REF: {bare}", f"SD REF:{bare}", f"SD/{bare}"})
+    no_colon = re.sub(r":\s*", " ", raw).strip()
+    variants.add(no_colon)
+    return list(variants)
+
+
+def _officer_signature(user) -> str:
+    fnum = str(getattr(user, "fnum", "") or "").strip()
+    rank = str(getattr(user, "rank", "") or "").strip()
+    name = str(getattr(user, "name", "") or "").strip()
+    return f"{fnum} {rank} {name}".strip().upper() or "UNKNOWN OFFICER"
+
+
 # ====================================================================
-# 2. PYDANTIC SCHEMAS (kmp_case_handoff_v1 & court_status_callback_v1)
+# 2. PYDANTIC SCHEMAS (v2 WITH v1 BACKWARDS COMPATIBILITY)
 # ====================================================================
 class CorrelationKeys(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kmp_sd_ref: str = Field(..., min_length=3, max_length=64, examples=["SD/01/18/12/2026"])
-    station_code: str = Field(..., min_length=3, max_length=40, examples=["KMP-S-NSANGI"])
+    crime_report_id: Optional[int] = Field(default=None, ge=1)
+    kmp_sd_ref: Optional[str] = Field(default=None, min_length=3, max_length=64, examples=["SD/01/18/12/2026"])
+    origin_ref: Optional[str] = Field(default=None, min_length=3, max_length=64)
+    current_ref: Optional[str] = Field(default=None, min_length=3, max_length=64)
+    ref_type: Optional[Literal["SD", "CRB", "GEF", "DEF", "CRR", "TAR", "CID"]] = None
+    station_code: Optional[str] = Field(default=None, min_length=3, max_length=40, examples=["KMP-SOUTH-NSANGI"])
     crms_ref: Optional[str] = Field(default=None, max_length=64)
     cid_crb_no: Optional[str] = Field(default=None, max_length=64, examples=["NSG/CRB/0000/2026"])
     procamis_case_id: Optional[str] = Field(default=None, max_length=80)
     eccmis_file_no: Optional[str] = Field(default=None, max_length=80)
 
-    @field_validator("kmp_sd_ref", "station_code", mode="before")
+    @field_validator(
+        "kmp_sd_ref",
+        "origin_ref",
+        "current_ref",
+        "station_code",
+        "crms_ref",
+        "cid_crb_no",
+        "procamis_case_id",
+        "eccmis_file_no",
+        mode="before",
+    )
     @classmethod
-    def normalize_required_ids(cls, v: Any) -> str:
-        return str(v or "").strip().upper()
-
-    @field_validator("crms_ref", "cid_crb_no", "procamis_case_id", "eccmis_file_no", mode="before")
-    @classmethod
-    def normalize_optional_ids(cls, v: Any) -> Optional[str]:
+    def normalize_ids(cls, v: Any) -> Optional[str]:
         if v is None:
             return None
         s = str(v).strip().upper()
         return s or None
+
+    @model_validator(mode="after")
+    def ensure_reference_consistency(self):
+        primary_origin = self.origin_ref or self.kmp_sd_ref or self.current_ref or self.cid_crb_no
+        if not primary_origin and not self.crime_report_id and not self.eccmis_file_no and not self.procamis_case_id:
+            raise ValueError("At least one case reference (`kmp_sd_ref`, `current_ref`, `origin_ref`, or `crime_report_id`) is required.")
+        if primary_origin:
+            self.origin_ref = primary_origin
+            self.kmp_sd_ref = self.kmp_sd_ref or primary_origin
+            self.current_ref = self.current_ref or self.kmp_sd_ref or primary_origin
+            if not self.ref_type:
+                self.ref_type = detect_ref_type(self.current_ref)  # type: ignore
+            if self.ref_type == "CRB" and not self.cid_crb_no:
+                self.cid_crb_no = self.current_ref
+        return self
 
 
 class CustodyFlag(BaseModel):
@@ -124,11 +197,11 @@ class CustodyFlag(BaseModel):
 
 
 class CaseHandoffPayload(BaseModel):
-    """Minimized inter-agency case packet conforming to kmp_case_handoff_v1."""
+    """Minimized inter-agency case packet conforming to kmp_case_handoff_v1/v2."""
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0", "2.0"] = "1.0"
     correlation: CorrelationKeys
     stage: Literal[
         "STATION_REGISTERED",
@@ -142,6 +215,7 @@ class CaseHandoffPayload(BaseModel):
     eru_999_ref: Optional[str] = Field(default=None, max_length=64)
     cctv_clip_ref: Optional[str] = Field(default=None, max_length=80)
     region: Optional[str] = Field(default=None, max_length=40)
+    division: Optional[str] = Field(default=None, max_length=80)
     station_name: Optional[str] = Field(default=None, max_length=80)
     dispatched_by_fnum: str = Field(..., min_length=2, max_length=40)
     dispatched_at_eat: str = Field(
@@ -149,15 +223,18 @@ class CaseHandoffPayload(BaseModel):
     )
     checksum_sha256: Optional[str] = Field(default=None, max_length=64)
 
-    @field_validator("offence_category")
+    @field_validator("offence_category", "dispatched_by_fnum")
     @classmethod
-    def uppercase_offence(cls, v: str) -> str:
+    def uppercase_required_fields(cls, v: str) -> str:
         return v.strip().upper()
 
-    @field_validator("dispatched_by_fnum")
+    @field_validator("region", "division", "station_name", mode="before")
     @classmethod
-    def uppercase_fnum(cls, v: str) -> str:
-        return v.strip().upper()
+    def uppercase_location(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip().upper()
+        return s or None
 
 
 class CourtStatusCallbackPayload(BaseModel):
@@ -165,23 +242,102 @@ class CourtStatusCallbackPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["1.0"] = "1.0"
+    schema_version: Literal["1.0", "2.0"] = "1.0"
     source_system: Literal["ODPP_PROCAMIS", "JUDICIARY_ECCMIS", "UPF_CRMS"]
     correlation: CorrelationKeys
     new_stage: Literal[
         "SYNCED_TO_CRMS",
+        "HANDED_TO_CID",
+        "SUBMITTED_TO_ODPP_FOR_SANCTION",
         "RETURNED_BY_ODPP",
         "FILED_IN_ECCMIS",
         "COURT_HEARING_SCHEDULED",
         "DISPOSED",
     ]
+    odpp_decision: Optional[Literal["SANCTIONED", "DECLINED", "RETURNED_FOR_INQUIRY", "UNDER_REVIEW"]] = None
+    odpp_sanctioned_at: Optional[datetime] = None
     court_name: Optional[str] = Field(default=None, max_length=120)
     next_hearing_date: Optional[datetime] = None
-    custody_outcome: Optional[Literal["REMANDED", "BAILED", "DISCHARGED", "CONVICTED", "RELEASED_ON_BOND"]] = None
+    custody_outcome: Optional[
+        Literal["REMANDED", "BAILED", "DISCHARGED", "CONVICTED", "ACQUITTED", "RELEASED_ON_BOND"]
+    ] = None
     exhibit_disposal_order: Optional[str] = Field(default=None, max_length=160)
+    disposal_order_type: Optional[
+        Literal["RETURN_TO_OWNER", "FORFEIT_TO_STATE", "DESTROY", "AUCTION", "RETAIN_PENDING_APPEAL"]
+    ] = None
+    disposal_order_ref: Optional[str] = Field(default=None, max_length=100)
+    disposal_order_date: Optional[datetime] = None
     feedback_note: Optional[str] = Field(default=None, max_length=500)
     event_timestamp_eat: str
     checksum_sha256: Optional[str] = Field(default=None, max_length=64)
+
+
+class CidStatusCallbackPayload(BaseModel):
+    """Inbound read-only investigation milestone update from UPF CID / CRMS."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0", "2.0"] = "2.0"
+    source_system: Literal["UPF_CRMS", "UPF_CID"] = "UPF_CID"
+    correlation: CorrelationKeys
+    cid_status: Literal[
+        "TAKEN_OVER",
+        "IO_ASSIGNED",
+        "UNDER_INQUIRY",
+        "FORWARDED_TO_ODPP",
+        "RETURNED_FOR_INQUIRY",
+        "PUT_AWAY",
+        "CLOSED",
+    ]
+    assigned_io_ref: Optional[str] = Field(default=None, max_length=120)
+    new_stage: Optional[
+        Literal["SYNCED_TO_CRMS", "HANDED_TO_CID", "SUBMITTED_TO_ODPP_FOR_SANCTION", "RETURNED_BY_ODPP", "DISPOSED"]
+    ] = None
+    note: Optional[str] = Field(default=None, max_length=500)
+    event_timestamp_eat: str
+    checksum_sha256: Optional[str] = Field(default=None, max_length=64)
+
+
+class PrisonStatusCallbackPayload(BaseModel):
+    """Inbound read-only remand, production warrant & release update from Uganda Prisons Service (UPS)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0", "2.0"] = "2.0"
+    source_system: Literal["PRISONS_UPS"] = "PRISONS_UPS"
+    correlation: CorrelationKeys
+    prison_facility: str = Field(..., min_length=2, max_length=120)
+    prison_remand_no: Optional[str] = Field(default=None, max_length=80)
+    prison_custody_status: Literal[
+        "REMANDED",
+        "TRANSFERRED",
+        "RELEASED_BAIL",
+        "SERVING_SENTENCE",
+        "DISCHARGED",
+        "ESCAPED_ALERT",
+    ]
+    remand_expiry_date: Optional[datetime] = None
+    next_production_date: Optional[datetime] = None
+    note: Optional[str] = Field(default=None, max_length=500)
+    event_timestamp_eat: str
+    checksum_sha256: Optional[str] = Field(default=None, max_length=64)
+
+
+class ExhibitDisposalConfirmPayload(BaseModel):
+    """Physical execution confirmation for a Court Exhibit Disposal Order."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    execution_action: Literal[
+        "RETURNED TO OWNER",
+        "FORFEITED TO STATE",
+        "DESTROYED",
+        "AUCTIONED",
+        "RETAINED PENDING APPEAL",
+    ]
+    disposal_proof_ref: str = Field(..., min_length=3, max_length=160)
+    exhibit_ids: Optional[List[int]] = None
+    remarks: Optional[str] = Field(default=None, max_length=400)
 
 
 class InteropDispatchResponse(BaseModel):
@@ -189,7 +345,12 @@ class InteropDispatchResponse(BaseModel):
     mode: str
     target_system: str
     idempotency_key: str
+    case_link_id: Optional[int] = None
+    crime_report_id: Optional[int] = None
     kmp_sd_ref: str
+    origin_ref: Optional[str] = None
+    current_ref: Optional[str] = None
+    ref_type: Optional[str] = None
     station_code: str
     current_stage: str
     delivery_channel: str
@@ -200,7 +361,7 @@ class InteropDispatchResponse(BaseModel):
 
 
 # ====================================================================
-# 3. INTEGRITY, OPSEC & AUTHENTICATION HELPERS
+# 3. INTEGRITY, OPSEC & CORRELATION HELPERS
 # ====================================================================
 def compute_payload_checksum(payload_dict: Dict[str, Any]) -> str:
     """Computes deterministic SHA-256 hash excluding `checksum_sha256`."""
@@ -231,37 +392,241 @@ def _apply_custody_flags(flag: CustodyFlag, cfg: Dict[str, Any]) -> CustodyFlag:
     return flag
 
 
-def _require_interop_operator(current_user) -> None:
-    role = (getattr(current_user, "role", "") or "").strip().upper()
-    perms = getattr(current_user, "permissions", None) or {}
-    if isinstance(perms, str):
-        try:
-            perms = json.loads(perms)
-        except Exception:
-            perms = {}
-    allowed_roles = {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "ADMIN", "RPC", "DEPUTY_RPC"}
-    if role in allowed_roles or perms.get("interop_dispatch") is True or perms.get("can_approve") is True:
-        return
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Clearance Denied: Inter-agency case dispatch requires command/admin or `interop_dispatch` clearance.",
-    )
+def _infer_station_from_code(station_code: Optional[str]) -> Optional[str]:
+    code = str(station_code or "").strip().upper()
+    if not code:
+        return None
+    parts = [p for p in re.split(r"[-_]+", code) if p]
+    if len(parts) >= 3 and parts[0] == "KMP" and parts[1] in {"N", "S", "E", "NORTH", "SOUTH", "EAST", "HQ"}:
+        return " ".join(parts[2:])
+    return parts[-1] if parts else code
 
 
-def _enforce_station_scope(current_user, station_code: str) -> None:
-    role = (getattr(current_user, "role", "") or "").strip().upper()
-    if role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}:
-        return
-    user_station = (getattr(current_user, "station", "") or "").strip().upper()
-    if not user_station or user_station in ("KMP HEADQUARTERS", "POLICE HEADQUARTERS"):
-        return
-    if user_station.replace(" ", "-") not in station_code.upper().replace(" ", "-"):
-        # Allow RPC/divisional review only if caller explicitly holds regional scope
-        if role not in {"RPC", "DEPUTY_RPC", "ADMIN"}:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Scope Denied: Officer from {user_station} cannot dispatch for {station_code}.",
+def _hydrate_payload_hierarchy(db: Session, payload: CaseHandoffPayload) -> None:
+    """Hydrates region/division/station_name and deterministic station_code from Crime_Reports when linked."""
+    if payload.correlation.crime_report_id:
+        report = (
+            db.query(models.Crime_Reports)
+            .filter(models.Crime_Reports.id == payload.correlation.crime_report_id)
+            .first()
+        )
+        if report:
+            if not payload.region and report.region:
+                payload.region = str(report.region).strip().upper()
+            if not payload.station_name and report.station:
+                payload.station_name = str(report.station).strip().upper()
+            if not payload.correlation.current_ref and report.sd_ref:
+                payload.correlation.current_ref = str(report.sd_ref).strip().upper()
+            if not payload.correlation.kmp_sd_ref and report.sd_ref:
+                payload.correlation.kmp_sd_ref = str(report.sd_ref).strip().upper()
+            if not payload.correlation.origin_ref and report.sd_ref:
+                payload.correlation.origin_ref = str(report.sd_ref).strip().upper()
+
+    if not payload.station_name and payload.correlation.station_code:
+        payload.station_name = _infer_station_from_code(payload.correlation.station_code)
+
+    if not payload.division and payload.station_name:
+        est = (
+            db.query(models.Establishments.division)
+            .filter(
+                or_(
+                    func.upper(func.trim(models.Establishments.station)) == payload.station_name,
+                    func.upper(func.trim(models.Establishments.sub_station)) == payload.station_name,
+                    func.upper(func.trim(models.Establishments.post)) == payload.station_name,
+                )
             )
+            .first()
+        )
+        if est and est[0]:
+            payload.division = str(est[0]).strip().upper()
+
+    if not payload.correlation.station_code:
+        payload.correlation.station_code = build_station_code(
+            payload.region or "KMP",
+            payload.station_name or "HQ",
+        )
+
+
+def _find_case_link_for_callback(db: Session, corr: CorrelationKeys) -> Optional[InteropCaseLink]:
+    """Resolves a case across crime_report_id, external IDs, origin_ref, or escalated current_ref."""
+    if corr.crime_report_id:
+        link = db.query(InteropCaseLink).filter(InteropCaseLink.crime_report_id == corr.crime_report_id).first()
+        if link:
+            return link
+
+    for col_name, val in (
+        ("eccmis_file_no", corr.eccmis_file_no),
+        ("procamis_case_id", corr.procamis_case_id),
+        ("cid_crb_no", corr.cid_crb_no),
+        ("crms_ref", corr.crms_ref),
+    ):
+        if val:
+            link = db.query(InteropCaseLink).filter(func.upper(getattr(InteropCaseLink, col_name)) == val).first()
+            if link:
+                return link
+
+    ref_pool = set()
+    for r in (corr.kmp_sd_ref, corr.origin_ref, corr.current_ref, corr.cid_crb_no):
+        ref_pool.update(_ref_variants(r))
+
+    if ref_pool:
+        q = db.query(InteropCaseLink).filter(
+            or_(
+                func.upper(InteropCaseLink.kmp_sd_ref).in_(list(ref_pool)),
+                func.upper(InteropCaseLink.origin_ref).in_(list(ref_pool)),
+                func.upper(InteropCaseLink.current_ref).in_(list(ref_pool)),
+                func.upper(InteropCaseLink.cid_crb_no).in_(list(ref_pool)),
+            )
+        )
+        if corr.station_code:
+            scoped = q.filter(func.upper(InteropCaseLink.station_code) == corr.station_code).first()
+            if scoped:
+                return scoped
+        return q.first()
+
+    return None
+
+
+def _find_matching_exhibits(
+    db: Session,
+    link: InteropCaseLink,
+    exhibit_ids: Optional[List[int]] = None,
+) -> List[models.Impounded_Exhibits]:
+    """Matches Impounded_Exhibits rows across original SD and escalated CRB/GEF/DEF/CRR/TAR references."""
+    ExhibitModel = models.Impounded_Exhibits
+    ref_pool = set()
+    for r in (link.current_ref, link.origin_ref, link.kmp_sd_ref, link.cid_crb_no):
+        ref_pool.update(_ref_variants(r))
+    if not ref_pool:
+        return []
+
+    q = db.query(ExhibitModel).filter(func.upper(func.trim(ExhibitModel.case_no)).in_(list(ref_pool)))
+    if link.station_name:
+        stn_variants = _expand_unit_variants({link.station_name})
+        if stn_variants:
+            q = q.filter(func.upper(func.trim(ExhibitModel.station)).in_(list(stn_variants)))
+    if exhibit_ids:
+        q = q.filter(ExhibitModel.id.in_(exhibit_ids))
+    return q.order_by(ExhibitModel.id.asc()).all()
+
+
+def _serialize_case_link(
+    link: InteropCaseLink,
+    recent_txs: Optional[List[InteropTransactionLog]] = None,
+    exhibits: Optional[List[models.Impounded_Exhibits]] = None,
+    access: Optional[InteropAccess] = None,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "case_link_id": link.id,
+        "crime_report_id": link.crime_report_id,
+        "hierarchy": {
+            "region": link.region,
+            "division": link.division,
+            "station_name": link.station_name,
+            "station_code": link.station_code,
+        },
+        "correlation": {
+            "kmp_sd_ref": link.kmp_sd_ref,
+            "origin_ref": link.origin_ref or link.kmp_sd_ref,
+            "current_ref": link.current_ref or link.kmp_sd_ref,
+            "ref_type": link.ref_type or detect_ref_type(link.current_ref or link.kmp_sd_ref),
+            "ref_history": link.ref_history or [],
+            "station_code": link.station_code,
+            "crms_ref": link.crms_ref,
+            "cid_crb_no": link.cid_crb_no,
+            "procamis_case_id": link.procamis_case_id,
+            "eccmis_file_no": link.eccmis_file_no,
+        },
+        "offence_category": link.offence_category,
+        "current_stage": link.current_stage,
+        "delivery_channel": link.delivery_channel,
+        "custody_flag": {
+            "suspects_in_custody": link.suspects_in_custody,
+            "hours_since_arrest": link.hours_since_arrest,
+            "overstay_warning": link.overstay_warning,
+        },
+        "cid_status": {
+            "status": link.cid_status,
+            "assigned_io_ref": link.assigned_io_ref,
+            "last_action_at": link.cid_last_action_at.isoformat() if link.cid_last_action_at else None,
+        },
+        "odpp_status": {
+            "decision": link.odpp_decision,
+            "sanctioned_at": link.odpp_sanctioned_at.isoformat() if link.odpp_sanctioned_at else None,
+            "feedback_note": link.odpp_feedback_note,
+        },
+        "court_status": {
+            "court_name": link.court_name,
+            "next_hearing_date": link.next_hearing_date.isoformat() if link.next_hearing_date else None,
+            "custody_outcome": link.custody_outcome,
+            "exhibit_disposal_order": link.exhibit_disposal_order,
+            "odpp_feedback_note": link.odpp_feedback_note,
+        },
+        "prison_status": {
+            "prison_facility": link.prison_facility,
+            "prison_remand_no": link.prison_remand_no,
+            "custody_status": link.prison_custody_status,
+            "remand_expiry_date": link.remand_expiry_date.isoformat() if link.remand_expiry_date else None,
+            "next_production_date": link.next_production_date.isoformat() if link.next_production_date else None,
+        },
+        "exhibit_disposal": {
+            "exhibit_count": link.exhibit_count,
+            "status": link.exhibit_disposal_status or "NONE",
+            "order_type": link.disposal_order_type,
+            "order_ref": link.disposal_order_ref,
+            "order_date": link.disposal_order_date.isoformat() if link.disposal_order_date else None,
+            "order_text": link.exhibit_disposal_order,
+            "proof_ref": link.disposal_proof_ref,
+            "executed_by": link.disposal_executed_by,
+            "executed_at": link.disposal_executed_at.isoformat() if link.disposal_executed_at else None,
+        },
+        "updated_at": link.updated_at.isoformat() if link.updated_at else None,
+    }
+
+    if exhibits is not None:
+        out["linked_exhibits"] = [
+            {
+                "id": ex.id,
+                "category": ex.category,
+                "reg_no": ex.reg_no,
+                "type_make": ex.type_make,
+                "colour": ex.colour,
+                "case_no": ex.case_no,
+                "status": ex.status,
+                "unit_responsible": ex.unit_responsible,
+                "date_impounded": ex.date_impounded,
+                "date_cleared": ex.date_cleared,
+                "comment": ex.comment,
+            }
+            for ex in exhibits
+        ]
+
+    if recent_txs is not None:
+        out["recent_transactions"] = [
+            {
+                "id": t.id,
+                "direction": t.direction,
+                "source_system": t.source_system,
+                "target_system": t.target_system,
+                "status": t.status,
+                "external_reference": t.external_reference,
+                "payload_sha256": t.payload_sha256,
+                "created_at": t.created_at.isoformat() if t.created_at else None,
+            }
+            for t in recent_txs
+        ]
+
+    if access is not None:
+        out["caller_access"] = {
+            "tier": access.tier,
+            "scope": access.scope,
+            "can_dispatch": access.can_dispatch,
+            "can_execute_disposal": access.can_execute_disposal,
+            "portfolio_filter": access.portfolio_filter,
+            "via_escalation": access.via_escalation,
+        }
+
+    return out
 
 
 async def verify_inbound_callback_signature(
@@ -308,19 +673,27 @@ async def verify_inbound_callback_signature(
 
 
 def _upsert_case_link(db: Session, payload: CaseHandoffPayload, checksum: str) -> InteropCaseLink:
-    link = (
-        db.query(InteropCaseLink)
-        .filter(
-            InteropCaseLink.kmp_sd_ref == payload.correlation.kmp_sd_ref,
-            InteropCaseLink.station_code == payload.correlation.station_code,
-        )
-        .first()
+    link = _find_case_link_for_callback(db, payload.correlation)
+
+    origin_ref = payload.correlation.origin_ref or payload.correlation.kmp_sd_ref or ""
+    current_ref = payload.correlation.current_ref or origin_ref
+    ref_type = payload.correlation.ref_type or detect_ref_type(current_ref)
+    station_code = payload.correlation.station_code or build_station_code(
+        payload.region or "KMP",
+        payload.station_name or "HQ",
     )
+
     if not link:
         link = InteropCaseLink(
-            kmp_sd_ref=payload.correlation.kmp_sd_ref,
-            station_code=payload.correlation.station_code,
+            crime_report_id=payload.correlation.crime_report_id,
+            kmp_sd_ref=origin_ref,
+            origin_ref=origin_ref,
+            current_ref=current_ref,
+            ref_type=ref_type,
+            ref_history=[],
+            station_code=station_code,
             region=payload.region,
+            division=payload.division,
             station_name=payload.station_name,
             offence_category=payload.offence_category,
             current_stage=payload.stage,
@@ -328,12 +701,44 @@ def _upsert_case_link(db: Session, payload: CaseHandoffPayload, checksum: str) -
         )
         db.add(link)
         db.flush()
+    else:
+        if payload.correlation.crime_report_id and not link.crime_report_id:
+            link.crime_report_id = payload.correlation.crime_report_id
+        if payload.region and not link.region:
+            link.region = payload.region
+        if payload.division and not link.division:
+            link.division = payload.division
+        if payload.station_name and not link.station_name:
+            link.station_name = payload.station_name
+        if not link.origin_ref:
+            link.origin_ref = link.kmp_sd_ref or origin_ref
+
+        # Track reference progression if current_ref advanced (e.g., SD -> CRB/GEF/DEF/CRR/TAR)
+        if current_ref and link.current_ref and current_ref != link.current_ref:
+            history = list(link.ref_history or [])
+            history.append({
+                "from": link.current_ref,
+                "to": current_ref,
+                "ref_type": ref_type,
+                "reason": f"UPDATED_DURING_{payload.stage}",
+                "actor_fnum": payload.dispatched_by_fnum,
+                "upgraded_at": datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT"),
+            })
+            link.ref_history = history
+            flag_modified(link, "ref_history")
+            link.current_ref = current_ref
+            link.ref_type = ref_type
+        elif not link.current_ref:
+            link.current_ref = current_ref
+            link.ref_type = ref_type
 
     # Preserve non-null correlation IDs
     if payload.correlation.crms_ref:
         link.crms_ref = payload.correlation.crms_ref
     if payload.correlation.cid_crb_no:
         link.cid_crb_no = payload.correlation.cid_crb_no
+    elif ref_type == "CRB" and not link.cid_crb_no:
+        link.cid_crb_no = current_ref
     if payload.correlation.procamis_case_id:
         link.procamis_case_id = payload.correlation.procamis_case_id
     if payload.correlation.eccmis_file_no:
@@ -382,8 +787,13 @@ async def _dispatch_to_gateway(
             mode="IDEMPOTENT_REPLAY",
             target_system=existing_tx.target_system,
             idempotency_key=idempotency_key,
-            kmp_sd_ref=link.kmp_sd_ref if link else payload.correlation.kmp_sd_ref,
-            station_code=link.station_code if link else payload.correlation.station_code,
+            case_link_id=link.id if link else None,
+            crime_report_id=link.crime_report_id if link else payload.correlation.crime_report_id,
+            kmp_sd_ref=link.kmp_sd_ref if link else (payload.correlation.kmp_sd_ref or ""),
+            origin_ref=link.origin_ref if link else payload.correlation.origin_ref,
+            current_ref=link.current_ref if link else payload.correlation.current_ref,
+            ref_type=link.ref_type if link else payload.correlation.ref_type,
+            station_code=link.station_code if link else (payload.correlation.station_code or ""),
             current_stage=link.current_stage if link else payload.stage,
             delivery_channel=link.delivery_channel if link else delivery_channel,
             payload_sha256=existing_tx.payload_sha256,
@@ -480,10 +890,11 @@ async def _dispatch_to_gateway(
         fnum=getattr(current_user, "fnum", "SYSTEM"),
         action_type="INTEROP_DISPATCH",
         module="INTEROP_GATEWAY",
-        target_id=payload.correlation.kmp_sd_ref,
+        target_id=link.current_ref or link.kmp_sd_ref,
         changes_summary=(
             f"Target={target_system} | Mode={mode} | Status={tx_status} | "
-            f"Station={payload.correlation.station_code} | SHA256={checksum[:12]}..."
+            f"Ref={link.current_ref or link.kmp_sd_ref} ({link.ref_type}) | "
+            f"Station={link.station_code} | SHA256={checksum[:12]}..."
         ),
     )
 
@@ -492,7 +903,12 @@ async def _dispatch_to_gateway(
         mode=mode,
         target_system=target_system,
         idempotency_key=idempotency_key,
+        case_link_id=link.id,
+        crime_report_id=link.crime_report_id,
         kmp_sd_ref=link.kmp_sd_ref,
+        origin_ref=link.origin_ref,
+        current_ref=link.current_ref,
+        ref_type=link.ref_type,
         station_code=link.station_code,
         current_stage=link.current_stage,
         delivery_channel=link.delivery_channel,
@@ -503,8 +919,27 @@ async def _dispatch_to_gateway(
     )
 
 
+def _enforce_dispatch_access(db: Session, current_user, payload: CaseHandoffPayload) -> InteropAccess:
+    access = resolve_interop_access(current_user)
+    if not access.can_dispatch:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Clearance Denied: Your {access.tier} tier has read-only Interoperability oversight and cannot dispatch cases.",
+        )
+    _hydrate_payload_hierarchy(db, payload)
+    assert_case_in_interop_scope(
+        db,
+        current_user,
+        access,
+        payload.region,
+        payload.division,
+        payload.station_name,
+    )
+    return access
+
+
 # ====================================================================
-# 4. INTEROPERABILITY ENDPOINTS
+# 4. HEALTH & CALLER CLEARANCE PROBES
 # ====================================================================
 @router.get("/health")
 async def interop_health():
@@ -512,12 +947,14 @@ async def interop_health():
     cfg = _get_config()
     return {
         "service": "kmp_csdms_interop_gateway",
-        "schema_version": "1.0",
+        "schema_version": "2.0",
         "interop_enabled": cfg["interop_enabled"],
         "gateways": {
             "upf_crms": {"enabled": cfg["crms_enabled"], "configured": bool(cfg["crms_base_url"])},
             "cid_queue": {"enabled": cfg["cid_enabled"], "mode": "INTERNAL_UPF"},
             "ughub_odpp_procamis": {"enabled": cfg["ughub_enabled"], "configured": bool(cfg["ughub_base_url"])},
+            "judiciary_eccmis_callbacks": {"enabled": bool(cfg["webhook_hmac_secret"])},
+            "prisons_ups_callbacks": {"enabled": bool(cfg["webhook_hmac_secret"])},
             "fallback_aes256_export": {"enabled": cfg["fallback_export_enabled"]},
         },
         "mtls_required_for_callbacks": cfg["mtls_required"],
@@ -525,6 +962,27 @@ async def interop_health():
     }
 
 
+@router.get("/my-access")
+def get_my_interop_access(current_user=Depends(get_current_user)):
+    """Returns the authenticated officer's resolved Interop clearance (or HTTP 403 if unauthorized)."""
+    access = resolve_interop_access(current_user)
+    return {
+        "allowed": True,
+        "tier": access.tier,
+        "scope": access.scope,
+        "can_dispatch": access.can_dispatch,
+        "can_execute_disposal": access.can_execute_disposal,
+        "portfolio_filter": access.portfolio_filter,
+        "via_escalation": access.via_escalation,
+        "region": getattr(current_user, "region", None),
+        "division": getattr(current_user, "division", None),
+        "station": getattr(current_user, "station", None),
+    }
+
+
+# ====================================================================
+# 5. OUTBOUND DISPATCH ENDPOINTS (CRMS / CID / ODPP)
+# ====================================================================
 @router.post("/crms/sync", response_model=InteropDispatchResponse)
 async def sync_case_to_crms(
     payload: CaseHandoffPayload,
@@ -533,11 +991,11 @@ async def sync_case_to_crms(
     logs_db: Session = Depends(get_logs_db),
     current_user=Depends(get_current_user),
 ):
-    """Synchronizes station-level SD reference & offence category upward into UPF CRMS."""
-    _require_interop_operator(current_user)
-    _enforce_station_scope(current_user, payload.correlation.station_code)
+    """Synchronizes station-level case reference & offence category upward into UPF CRMS."""
+    _enforce_dispatch_access(db, current_user, payload)
     cfg = _get_config()
-    idem = idempotency_key or f"CRMS-{payload.correlation.station_code}-{payload.correlation.kmp_sd_ref}-{payload.stage}"
+    active_ref = payload.correlation.current_ref or payload.correlation.kmp_sd_ref or ""
+    idem = idempotency_key or f"CRMS-{payload.correlation.station_code}-{active_ref}-{payload.stage}"
     target_url = f"{cfg['crms_base_url']}/cases/sync" if cfg["crms_base_url"] else ""
     return await _dispatch_to_gateway(
         db=db,
@@ -562,10 +1020,10 @@ async def handoff_case_to_cid(
     current_user=Depends(get_current_user),
 ):
     """Hands off station case metadata, exhibit count, and 48-hour custody alert flags to CID."""
-    _require_interop_operator(current_user)
-    _enforce_station_scope(current_user, payload.correlation.station_code)
+    _enforce_dispatch_access(db, current_user, payload)
     cfg = _get_config()
-    idem = idempotency_key or f"CID-{payload.correlation.station_code}-{payload.correlation.kmp_sd_ref}-{uuid.uuid4().hex[:8]}"
+    active_ref = payload.correlation.current_ref or payload.correlation.kmp_sd_ref or ""
+    idem = idempotency_key or f"CID-{payload.correlation.station_code}-{active_ref}-{uuid.uuid4().hex[:8]}"
     target_url = f"{cfg['crms_base_url']}/cid/handoff" if cfg["crms_base_url"] else ""
     return await _dispatch_to_gateway(
         db=db,
@@ -591,17 +1049,21 @@ async def submit_case_to_odpp_procamis(
 ):
     """
     Submits a sanitized case handoff packet to ODPP PROCAMIS via NITA-U UGHub VPN/mTLS.
-    Falls back cleanly to recommending AES-256 encrypted dossier export for offices not yet onboarded.
+    Requires a CID CRB number (or an escalated TAR traffic prosecution reference).
     """
-    _require_interop_operator(current_user)
-    _enforce_station_scope(current_user, payload.correlation.station_code)
-    if not payload.correlation.cid_crb_no:
+    _enforce_dispatch_access(db, current_user, payload)
+    active_ref = payload.correlation.current_ref or payload.correlation.kmp_sd_ref or ""
+    ref_type = payload.correlation.ref_type or detect_ref_type(active_ref)
+
+    if not payload.correlation.cid_crb_no and ref_type not in PROSECUTABLE_ODPP_REF_TYPES:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="CID CRB number (`correlation.cid_crb_no`) is required before submitting to ODPP PROCAMIS.",
+            detail="CID CRB number (`correlation.cid_crb_no`) or escalated CRB/TAR reference is required before submitting to ODPP PROCAMIS.",
         )
+
+    prosecution_ref = payload.correlation.cid_crb_no or active_ref
     cfg = _get_config()
-    idem = idempotency_key or f"ODPP-{payload.correlation.cid_crb_no}-{payload.stage}"
+    idem = idempotency_key or f"ODPP-{prosecution_ref}-{payload.stage}"
     target_url = f"{cfg['ughub_base_url']}/odpp/procamis/v1/sanction-requests" if cfg["ughub_base_url"] else ""
     return await _dispatch_to_gateway(
         db=db,
@@ -617,6 +1079,9 @@ async def submit_case_to_odpp_procamis(
     )
 
 
+# ====================================================================
+# 6. SIGNED INBOUND CALLBACKS (ODPP/ECCMIS, CID/CRMS, PRISONS/UPS)
+# ====================================================================
 @router.post("/callbacks/court-status")
 async def receive_court_or_odpp_callback(
     request: Request,
@@ -627,7 +1092,8 @@ async def receive_court_or_odpp_callback(
 ):
     """
     Inbound read-only status callback from ODPP PROCAMIS or Judiciary ECCMIS via NITA-U UGHub.
-    Updates court case number, next hearing date, bail/remand outcome, and exhibit disposal orders.
+    Updates court file number, ODPP sanction decision, hearing date, custody outcome,
+    and flags matching Impounded Exhibits when a Court Exhibit Disposal Order arrives.
     """
     try:
         data = json.loads(raw_body.decode("utf-8"))
@@ -641,32 +1107,17 @@ async def receive_court_or_odpp_callback(
     _assert_no_prohibited_fields(data)
     checksum = compute_payload_checksum(data)
     if cb.checksum_sha256 and not hmac.compare_digest(cb.checksum_sha256.lower(), checksum):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Payload SHA-256 checksum mismatch.",
-        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload SHA-256 checksum mismatch.")
 
     idem = idempotency_key or f"CB-{cb.source_system}-{checksum[:24]}"
-    existing = (
-        db.query(InteropTransactionLog)
-        .filter(InteropTransactionLog.idempotency_key == idem)
-        .first()
-    )
-    if existing:
+    if db.query(InteropTransactionLog).filter(InteropTransactionLog.idempotency_key == idem).first():
         return {"status": "ACKNOWLEDGED_DUPLICATE", "idempotency_key": idem}
 
-    link = (
-        db.query(InteropCaseLink)
-        .filter(
-            InteropCaseLink.kmp_sd_ref == cb.correlation.kmp_sd_ref,
-            InteropCaseLink.station_code == cb.correlation.station_code,
-        )
-        .first()
-    )
+    link = _find_case_link_for_callback(db, cb.correlation)
     if not link:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Unknown case correlation {cb.correlation.kmp_sd_ref} @ {cb.correlation.station_code}.",
+            detail=f"Unknown case correlation {cb.correlation.current_ref or cb.correlation.kmp_sd_ref}.",
         )
 
     if cb.correlation.crms_ref:
@@ -679,16 +1130,46 @@ async def receive_court_or_odpp_callback(
         link.eccmis_file_no = cb.correlation.eccmis_file_no
 
     link.current_stage = cb.new_stage
+    if cb.odpp_decision:
+        link.odpp_decision = cb.odpp_decision
+    if cb.odpp_sanctioned_at:
+        link.odpp_sanctioned_at = _to_naive_eat(cb.odpp_sanctioned_at)
     if cb.court_name:
         link.court_name = cb.court_name
     if cb.next_hearing_date:
-        link.next_hearing_date = cb.next_hearing_date
+        link.next_hearing_date = _to_naive_eat(cb.next_hearing_date)
     if cb.custody_outcome:
         link.custody_outcome = cb.custody_outcome
-    if cb.exhibit_disposal_order:
-        link.exhibit_disposal_order = cb.exhibit_disposal_order
     if cb.feedback_note:
         link.odpp_feedback_note = cb.feedback_note
+
+    # Closed-loop Court Exhibit Disposal Order intake (flags exhibits; never auto-deletes)
+    exhibits_flagged = 0
+    has_disposal_order = bool(cb.exhibit_disposal_order or cb.disposal_order_type or cb.disposal_order_ref)
+    if has_disposal_order:
+        if cb.exhibit_disposal_order:
+            link.exhibit_disposal_order = cb.exhibit_disposal_order
+        if cb.disposal_order_type:
+            link.disposal_order_type = cb.disposal_order_type
+        if cb.disposal_order_ref:
+            link.disposal_order_ref = cb.disposal_order_ref
+        if cb.disposal_order_date:
+            link.disposal_order_date = _to_naive_eat(cb.disposal_order_date)
+        if link.exhibit_disposal_status != "EXECUTED":
+            link.exhibit_disposal_status = "ORDER_RECEIVED"
+
+        order_summary = cb.disposal_order_type or cb.exhibit_disposal_order or "COURT ORDER"
+        order_ref_txt = cb.disposal_order_ref or link.eccmis_file_no or "ECCMIS"
+        flag_note = f"[COURT DISPOSAL ORDER PENDING EXECUTION: {order_summary} | Ref: {order_ref_txt}]"
+        for ex in _find_matching_exhibits(db, link):
+            cur_status = str(ex.status or "").strip().upper()
+            if cur_status not in {"RETURNED TO OWNER", "FORFEITED TO STATE", "DESTROYED", "AUCTIONED", "CLEARED"}:
+                ex.status = "DISPOSAL ORDER PENDING"
+            prev_comment = str(ex.comment or "").strip()
+            if flag_note not in prev_comment:
+                ex.comment = f"{prev_comment} {flag_note}".strip() if prev_comment and prev_comment != "NIL" else flag_note
+            exhibits_flagged += 1
+
     link.last_payload_sha256 = checksum
 
     db.add(
@@ -714,20 +1195,416 @@ async def receive_court_or_odpp_callback(
         fnum=f"SYSTEM:{cb.source_system}",
         action_type="INTEROP_CALLBACK",
         module="INTEROP_GATEWAY",
-        target_id=link.kmp_sd_ref,
+        target_id=link.current_ref or link.kmp_sd_ref,
         changes_summary=(
-            f"Source={cb.source_system} | Stage={cb.new_stage} | "
-            f"ECCMIS={link.eccmis_file_no or 'N/A'} | Custody={cb.custody_outcome or 'UNCHANGED'}"
+            f"Source={cb.source_system} | Stage={cb.new_stage} | ECCMIS={link.eccmis_file_no or 'N/A'} | "
+            f"Custody={cb.custody_outcome or 'UNCHANGED'} | ExhibitsFlagged={exhibits_flagged}"
         ),
     )
 
     return {
         "status": "ACKNOWLEDGED",
+        "case_link_id": link.id,
         "kmp_sd_ref": link.kmp_sd_ref,
+        "current_ref": link.current_ref,
         "station_code": link.station_code,
         "new_stage": link.current_stage,
+        "exhibits_flagged": exhibits_flagged,
         "idempotency_key": idem,
     }
+
+
+@router.post("/callbacks/cid-status")
+async def receive_cid_status_callback(
+    request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    raw_body: bytes = Depends(verify_inbound_callback_signature),
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+):
+    """Inbound read-only CID / CRMS investigation milestone callback (IO assignment, CRB issuance, inquiries)."""
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+        cb = CidStatusCallbackPayload.model_validate(data)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid CID callback payload: {str(exc)}",
+        )
+
+    _assert_no_prohibited_fields(data)
+    checksum = compute_payload_checksum(data)
+    if cb.checksum_sha256 and not hmac.compare_digest(cb.checksum_sha256.lower(), checksum):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload SHA-256 checksum mismatch.")
+
+    idem = idempotency_key or f"CB-CID-{checksum[:24]}"
+    if db.query(InteropTransactionLog).filter(InteropTransactionLog.idempotency_key == idem).first():
+        return {"status": "ACKNOWLEDGED_DUPLICATE", "idempotency_key": idem}
+
+    link = _find_case_link_for_callback(db, cb.correlation)
+    if not link:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown case correlation for CID update.")
+
+    if cb.correlation.crms_ref:
+        link.crms_ref = cb.correlation.crms_ref
+    if cb.correlation.cid_crb_no:
+        link.cid_crb_no = cb.correlation.cid_crb_no
+    link.cid_status = cb.cid_status
+    if cb.assigned_io_ref:
+        link.assigned_io_ref = cb.assigned_io_ref.strip().upper()
+    link.cid_last_action_at = get_eat_time()
+    if cb.new_stage:
+        link.current_stage = cb.new_stage
+    if cb.note and not link.odpp_feedback_note:
+        link.odpp_feedback_note = cb.note
+    link.last_payload_sha256 = checksum
+
+    db.add(
+        InteropTransactionLog(
+            case_link_id=link.id,
+            direction="INBOUND",
+            source_system=cb.source_system,
+            target_system="KMP-CSDMS",
+            endpoint_path="/api/v1/interop/callbacks/cid-status",
+            idempotency_key=idem,
+            payload_sha256=checksum,
+            payload_metadata=data,
+            status="ACKNOWLEDGED",
+            http_status_code=200,
+            external_reference=cb.correlation.cid_crb_no or cb.correlation.crms_ref,
+            actor_fnum=f"SYSTEM:{cb.source_system}",
+        )
+    )
+    db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=f"SYSTEM:{cb.source_system}",
+        action_type="INTEROP_CALLBACK",
+        module="INTEROP_GATEWAY",
+        target_id=link.current_ref or link.kmp_sd_ref,
+        changes_summary=f"Source={cb.source_system} | CIDStatus={cb.cid_status} | IO={link.assigned_io_ref or 'N/A'}",
+    )
+
+    return {
+        "status": "ACKNOWLEDGED",
+        "case_link_id": link.id,
+        "cid_status": link.cid_status,
+        "cid_crb_no": link.cid_crb_no,
+        "idempotency_key": idem,
+    }
+
+
+@router.post("/callbacks/prison-status")
+async def receive_prison_status_callback(
+    request: Request,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    raw_body: bytes = Depends(verify_inbound_callback_signature),
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+):
+    """Inbound read-only Uganda Prisons Service (UPS) remand, transfer, production warrant & release callback."""
+    try:
+        data = json.loads(raw_body.decode("utf-8"))
+        cb = PrisonStatusCallbackPayload.model_validate(data)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid Prison callback payload: {str(exc)}",
+        )
+
+    _assert_no_prohibited_fields(data)
+    checksum = compute_payload_checksum(data)
+    if cb.checksum_sha256 and not hmac.compare_digest(cb.checksum_sha256.lower(), checksum):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload SHA-256 checksum mismatch.")
+
+    idem = idempotency_key or f"CB-UPS-{checksum[:24]}"
+    if db.query(InteropTransactionLog).filter(InteropTransactionLog.idempotency_key == idem).first():
+        return {"status": "ACKNOWLEDGED_DUPLICATE", "idempotency_key": idem}
+
+    link = _find_case_link_for_callback(db, cb.correlation)
+    if not link:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown case correlation for Prisons update.")
+
+    link.prison_facility = cb.prison_facility.strip().upper()
+    if cb.prison_remand_no:
+        link.prison_remand_no = cb.prison_remand_no.strip().upper()
+    link.prison_custody_status = cb.prison_custody_status
+    if cb.remand_expiry_date:
+        link.remand_expiry_date = _to_naive_eat(cb.remand_expiry_date)
+    if cb.next_production_date:
+        link.next_production_date = _to_naive_eat(cb.next_production_date)
+    if cb.prison_custody_status in {"REMANDED", "DISCHARGED"} and not link.custody_outcome:
+        link.custody_outcome = cb.prison_custody_status
+    link.last_payload_sha256 = checksum
+
+    db.add(
+        InteropTransactionLog(
+            case_link_id=link.id,
+            direction="INBOUND",
+            source_system="PRISONS_UPS",
+            target_system="KMP-CSDMS",
+            endpoint_path="/api/v1/interop/callbacks/prison-status",
+            idempotency_key=idem,
+            payload_sha256=checksum,
+            payload_metadata=data,
+            status="ACKNOWLEDGED",
+            http_status_code=200,
+            external_reference=link.prison_remand_no,
+            actor_fnum="SYSTEM:PRISONS_UPS",
+        )
+    )
+    db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum="SYSTEM:PRISONS_UPS",
+        action_type="INTEROP_CALLBACK",
+        module="INTEROP_GATEWAY",
+        target_id=link.current_ref or link.kmp_sd_ref,
+        changes_summary=(
+            f"UPS={link.prison_facility} | Status={link.prison_custody_status} | "
+            f"RemandNo={link.prison_remand_no or 'N/A'}"
+        ),
+    )
+
+    return {
+        "status": "ACKNOWLEDGED",
+        "case_link_id": link.id,
+        "prison_facility": link.prison_facility,
+        "prison_custody_status": link.prison_custody_status,
+        "idempotency_key": idem,
+    }
+
+
+# ====================================================================
+# 7. CLOSED-LOOP EXHIBIT DISPOSAL ORDER CONFIRMATION
+# ====================================================================
+@router.post("/cases/{case_link_id}/exhibit-disposal/confirm")
+def confirm_exhibit_disposal_execution(
+    case_link_id: int,
+    payload: ExhibitDisposalConfirmPayload,
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user=Depends(get_current_user),
+):
+    """
+    Confirms physical execution of a Court Exhibit Disposal Order, updates matching
+    Impounded_Exhibits rows (status, date_cleared, audit comment), and records an
+    outbound compliance receipt for Judiciary ECCMIS / CID.
+    """
+    access = resolve_interop_access(current_user)
+    if not access.can_execute_disposal:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Clearance Denied: Your appointment cannot execute Court Exhibit Disposal Orders.",
+        )
+
+    link = db.query(InteropCaseLink).filter(InteropCaseLink.id == case_link_id).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Interoperability case link not found.")
+
+    assert_case_in_interop_scope(db, current_user, access, link.region, link.division, link.station_name)
+
+    if link.exhibit_disposal_status == "NONE" and not link.exhibit_disposal_order and not link.disposal_order_ref:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No Court Exhibit Disposal Order is on file for this case.",
+        )
+
+    now_eat = get_eat_time()
+    today_str = now_eat.strftime("%Y-%m-%d")
+    officer_sig = _officer_signature(current_user)
+    proof_clean = payload.disposal_proof_ref.strip().upper()
+    order_ref_txt = link.disposal_order_ref or link.eccmis_file_no or "COURT_ORDER"
+
+    matched_exhibits = _find_matching_exhibits(db, link, payload.exhibit_ids)
+    updated_ids: List[int] = []
+    exec_note = (
+        f"[DISPOSAL EXECUTED {today_str}: {payload.execution_action} | "
+        f"Order: {order_ref_txt} | Proof: {proof_clean} | By: {officer_sig}]"
+    )
+    if payload.remarks:
+        exec_note += f" ({payload.remarks.strip()})"
+
+    for ex in matched_exhibits:
+        ex.status = payload.execution_action
+        ex.date_cleared = today_str
+        prev_comment = str(ex.comment or "").strip()
+        ex.comment = f"{prev_comment} {exec_note}".strip() if prev_comment and prev_comment != "NIL" else exec_note
+        updated_ids.append(ex.id)
+
+    link.exhibit_disposal_status = "EXECUTED"
+    link.disposal_proof_ref = proof_clean
+    link.disposal_executed_by = officer_sig
+    link.disposal_executed_at = now_eat
+
+    receipt_meta = {
+        "case_link_id": link.id,
+        "current_ref": link.current_ref or link.kmp_sd_ref,
+        "eccmis_file_no": link.eccmis_file_no,
+        "disposal_order_ref": order_ref_txt,
+        "execution_action": payload.execution_action,
+        "disposal_proof_ref": proof_clean,
+        "exhibits_updated_ids": updated_ids,
+        "executed_by": officer_sig,
+        "executed_at_eat": now_eat.isoformat(timespec="seconds"),
+    }
+    checksum = compute_payload_checksum(receipt_meta)
+    idem = f"DISP-EXEC-{link.id}-{uuid.uuid4().hex[:10]}"
+
+    db.add(
+        InteropTransactionLog(
+            case_link_id=link.id,
+            direction="OUTBOUND",
+            source_system="KMP-CSDMS",
+            target_system="JUDICIARY_ECCMIS",
+            endpoint_path=f"/api/v1/interop/cases/{link.id}/exhibit-disposal/confirm",
+            idempotency_key=idem,
+            payload_sha256=checksum,
+            payload_metadata=receipt_meta,
+            status="QUEUED_STUB",
+            external_reference=order_ref_txt,
+            actor_fnum=str(getattr(current_user, "fnum", "UNKNOWN")).strip().upper(),
+        )
+    )
+    db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=getattr(current_user, "fnum", "UNKNOWN"),
+        action_type="EXHIBIT_DISPOSAL_EXECUTED",
+        module="INTEROP_GATEWAY",
+        target_id=link.current_ref or link.kmp_sd_ref,
+        changes_summary=(
+            f"Executed Court Exhibit Disposal ({payload.execution_action}) for {link.current_ref or link.kmp_sd_ref} "
+            f"| Proof={proof_clean} | ExhibitsUpdated={len(updated_ids)}"
+        ),
+    )
+
+    return {
+        "status": "EXECUTED",
+        "case_link_id": link.id,
+        "exhibit_disposal_status": link.exhibit_disposal_status,
+        "execution_action": payload.execution_action,
+        "disposal_proof_ref": proof_clean,
+        "exhibits_updated_count": len(updated_ids),
+        "exhibits_updated_ids": updated_ids,
+        "executed_by": officer_sig,
+        "executed_at": now_eat.isoformat(),
+    }
+
+
+# ====================================================================
+# 8. SCOPED CASE LOOKUP & OVERSIGHT DASHBOARD ENDPOINTS
+# ====================================================================
+@router.get("/cases")
+def list_scoped_interop_cases(
+    region: Optional[str] = Query(default=None),
+    division: Optional[str] = Query(default=None),
+    station: Optional[str] = Query(default=None),
+    stage: Optional[str] = Query(default=None),
+    ref_type: Optional[str] = Query(default=None),
+    disposal_status: Optional[str] = Query(default=None),
+    prison_status: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Returns territorially scoped Interop cases for authorized Command, CID, CI, CFPU, and Traffic tiers."""
+    access = resolve_interop_access(current_user)
+    query = apply_interop_scope(db, current_user, access, db.query(InteropCaseLink), InteropCaseLink)
+
+    # Specialist portfolio filters (unless Admin elevated with interop_portfolio_all)
+    if access.portfolio_filter == "TRAFFIC":
+        query = query.filter(
+            or_(
+                func.upper(InteropCaseLink.ref_type) == "TAR",
+                InteropCaseLink.offence_category.ilike("%TRAFFIC%"),
+                InteropCaseLink.offence_category.ilike("%ACCIDENT%"),
+            )
+        )
+    elif access.portfolio_filter == "CFPU":
+        query = query.filter(
+            or_(
+                InteropCaseLink.offence_category.ilike("%CHILD%"),
+                InteropCaseLink.offence_category.ilike("%FAMILY%"),
+                InteropCaseLink.offence_category.ilike("%DOMESTIC%"),
+                InteropCaseLink.offence_category.ilike("%DEFILEMENT%"),
+                InteropCaseLink.offence_category.ilike("%CFPU%"),
+                InteropCaseLink.offence_category.ilike("%JUVENILE%"),
+            )
+        )
+
+    if region and region.strip().upper() not in {"ALL", "ALL REGIONS"}:
+        query = query.filter(func.upper(InteropCaseLink.region) == region.strip().upper())
+    if division and division.strip().upper() not in {"ALL", "ALL DIVISIONS"}:
+        query = query.filter(func.upper(InteropCaseLink.division) == division.strip().upper())
+    if station and station.strip().upper() not in {"ALL", "ALL STATIONS"}:
+        stn_vars = _expand_unit_variants({station})
+        query = query.filter(func.upper(InteropCaseLink.station_name).in_(list(stn_vars)))
+    if stage and stage.strip().upper() != "ALL":
+        query = query.filter(func.upper(InteropCaseLink.current_stage) == stage.strip().upper())
+    if ref_type and ref_type.strip().upper() != "ALL":
+        query = query.filter(func.upper(InteropCaseLink.ref_type) == ref_type.strip().upper())
+    if disposal_status and disposal_status.strip().upper() != "ALL":
+        query = query.filter(func.upper(InteropCaseLink.exhibit_disposal_status) == disposal_status.strip().upper())
+    if prison_status and prison_status.strip().upper() != "ALL":
+        query = query.filter(func.upper(InteropCaseLink.prison_custody_status) == prison_status.strip().upper())
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                InteropCaseLink.kmp_sd_ref.ilike(term),
+                InteropCaseLink.origin_ref.ilike(term),
+                InteropCaseLink.current_ref.ilike(term),
+                InteropCaseLink.cid_crb_no.ilike(term),
+                InteropCaseLink.procamis_case_id.ilike(term),
+                InteropCaseLink.eccmis_file_no.ilike(term),
+                InteropCaseLink.prison_remand_no.ilike(term),
+                InteropCaseLink.offence_category.ilike(term),
+                InteropCaseLink.station_name.ilike(term),
+            )
+        )
+
+    rows = query.order_by(InteropCaseLink.updated_at.desc()).limit(limit).all()
+    return {
+        "count": len(rows),
+        "caller_access": {
+            "tier": access.tier,
+            "scope": access.scope,
+            "can_dispatch": access.can_dispatch,
+            "can_execute_disposal": access.can_execute_disposal,
+            "portfolio_filter": access.portfolio_filter,
+        },
+        "cases": [_serialize_case_link(row) for row in rows],
+    }
+
+
+@router.get("/cases/by-report/{crime_report_id}")
+def get_case_interop_by_report_id(
+    crime_report_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Primary UI lookup anchored on Crime_Reports.id so SD -> CRB/GEF/DEF/CRR/TAR escalations never break links."""
+    access = resolve_interop_access(current_user)
+    link = db.query(InteropCaseLink).filter(InteropCaseLink.crime_report_id == crime_report_id).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="No interoperability correlation link found for this crime report.")
+
+    assert_case_in_interop_scope(db, current_user, access, link.region, link.division, link.station_name)
+
+    recent_txs = (
+        db.query(InteropTransactionLog)
+        .filter(InteropTransactionLog.case_link_id == link.id)
+        .order_by(InteropTransactionLog.created_at.desc())
+        .limit(20)
+        .all()
+    )
+    exhibits = _find_matching_exhibits(db, link)
+    return _serialize_case_link(link, recent_txs=recent_txs, exhibits=exhibits, access=access)
 
 
 @router.get("/cases/{station_code}/{kmp_sd_ref:path}/status")
@@ -737,61 +1614,35 @@ async def get_case_interop_status(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
-    """Returns cross-agency correlation mapping and recent transaction history for a case."""
-    _enforce_station_scope(current_user, station_code)
+    """Returns cross-agency correlation mapping, CID/Court/Prisons status, exhibits, and audit trail."""
+    access = resolve_interop_access(current_user)
+    clean_code = station_code.strip().upper()
+    ref_vars = _ref_variants(kmp_sd_ref)
+
     link = (
         db.query(InteropCaseLink)
         .filter(
-            InteropCaseLink.station_code == station_code.strip().upper(),
-            InteropCaseLink.kmp_sd_ref == kmp_sd_ref.strip().upper(),
+            func.upper(InteropCaseLink.station_code) == clean_code,
+            or_(
+                func.upper(InteropCaseLink.kmp_sd_ref).in_(ref_vars),
+                func.upper(InteropCaseLink.origin_ref).in_(ref_vars),
+                func.upper(InteropCaseLink.current_ref).in_(ref_vars),
+                func.upper(InteropCaseLink.cid_crb_no).in_(ref_vars),
+            ),
         )
         .first()
     )
     if not link:
-        raise HTTPException(status_code=404, detail="No interoperability correlation link found for this SD Ref.")
+        raise HTTPException(status_code=404, detail="No interoperability correlation link found for this reference.")
 
-    recent_txs: List[InteropTransactionLog] = (
+    assert_case_in_interop_scope(db, current_user, access, link.region, link.division, link.station_name)
+
+    recent_txs = (
         db.query(InteropTransactionLog)
         .filter(InteropTransactionLog.case_link_id == link.id)
         .order_by(InteropTransactionLog.created_at.desc())
-        .limit(15)
+        .limit(20)
         .all()
     )
-
-    return {
-        "correlation": {
-            "kmp_sd_ref": link.kmp_sd_ref,
-            "station_code": link.station_code,
-            "crms_ref": link.crms_ref,
-            "cid_crb_no": link.cid_crb_no,
-            "procamis_case_id": link.procamis_case_id,
-            "eccmis_file_no": link.eccmis_file_no,
-        },
-        "current_stage": link.current_stage,
-        "delivery_channel": link.delivery_channel,
-        "custody_flag": {
-            "suspects_in_custody": link.suspects_in_custody,
-            "hours_since_arrest": link.hours_since_arrest,
-            "overstay_warning": link.overstay_warning,
-        },
-        "court_status": {
-            "court_name": link.court_name,
-            "next_hearing_date": link.next_hearing_date.isoformat() if link.next_hearing_date else None,
-            "custody_outcome": link.custody_outcome,
-            "exhibit_disposal_order": link.exhibit_disposal_order,
-            "odpp_feedback_note": link.odpp_feedback_note,
-        },
-        "recent_transactions": [
-            {
-                "id": t.id,
-                "direction": t.direction,
-                "source_system": t.source_system,
-                "target_system": t.target_system,
-                "status": t.status,
-                "external_reference": t.external_reference,
-                "payload_sha256": t.payload_sha256,
-                "created_at": t.created_at.isoformat(),
-            }
-            for t in recent_txs
-        ],
-    }
+    exhibits = _find_matching_exhibits(db, link)
+    return _serialize_case_link(link, recent_txs=recent_txs, exhibits=exhibits, access=access)

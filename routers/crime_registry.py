@@ -2151,7 +2151,7 @@ async def parse_handwritten_statement(
         raise HTTPException(status_code=500, detail=f"Handwritten statement parsing failed: {str(e)}")
 
 # ====================================================================
-# 7. UPGRADE / MODIFY CASE REFERENCE
+# 7. UPGRADE / MODIFY CASE REFERENCE (SYNCED TO EXHIBITS & INTEROP)
 # ====================================================================
 @router.put("/reports/{sn}/upgrade-reference")
 def upgrade_case_reference(
@@ -2161,8 +2161,12 @@ def upgrade_case_reference(
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
+    from services.interop_access import detect_ref_type
+
     CrimeModel = get_model_safe('Crime_Reports', 'CrimeReports')
     StatementModel = get_model_safe('Case_Statements', 'CaseStatements')
+    ExhibitModel = get_model_safe('Impounded_Exhibits', 'Exhibits', 'impounded_exhibits')
+    InteropLinkModel = get_model_safe('InteropCaseLink')
 
     query_filter = []
     if hasattr(CrimeModel, 'sn'):
@@ -2177,13 +2181,15 @@ def upgrade_case_reference(
     if not verify_record_mutation_clearance(current_user, str(report.station).upper(), str(report.region).upper()):
         raise HTTPException(status_code=403, detail="Jurisdiction Denied: You lack clearance to modify records at this station.")
 
-    old_ref = getattr(report, 'sd_ref', getattr(report, 'sdRef', 'UNKNOWN'))
+    old_ref = str(getattr(report, 'sd_ref', getattr(report, 'sdRef', 'UNKNOWN')) or 'UNKNOWN').strip().upper()
     new_ref = payload.new_reference.strip().upper()
+    new_ref_type = detect_ref_type(new_ref)
+    officer_sig = get_officer_signature(current_user)
 
     try:
         if hasattr(report, 'sd_ref'): report.sd_ref = new_ref
         if hasattr(report, 'sdRef'): report.sdRef = new_ref
-        report.last_updated_by = get_officer_signature(current_user)
+        report.last_updated_by = officer_sig
 
         if StatementModel:
             transition_log = StatementModel(
@@ -2195,89 +2201,89 @@ def upgrade_case_reference(
                 place_recorded=str(report.station).upper(),
                 sd_ref=new_ref,
                 content=f"CASE ESCALATION / TRANSITION:\nOriginal Reference: {old_ref}\nNew Reference: {new_ref}\nReason: {payload.reason.upper()}",
-                recorded_by=get_officer_signature(current_user)
+                recorded_by=officer_sig
             )
             db.add(transition_log)
+
+        # 1. Keep Impounded Exhibits linked to the escalated CRB/GEF/DEF/CRR/TAR
+        exhibits_synced = 0
+        if ExhibitModel and old_ref and old_ref != new_ref:
+            old_variants = _sd_ref_variants(old_ref)
+            stn_variants = _station_match_variants(report.station)
+            ex_q = db.query(ExhibitModel).filter(
+                func.upper(func.trim(ExhibitModel.case_no)).in_(old_variants)
+            )
+            if stn_variants and hasattr(ExhibitModel, "station"):
+                ex_q = ex_q.filter(func.upper(func.trim(ExhibitModel.station)).in_(stn_variants))
+            for ex in ex_q.all():
+                ex.case_no = new_ref
+                prev_comment = str(getattr(ex, "comment", "") or "").strip()
+                note = f"[REF UPGRADED: {old_ref} -> {new_ref}]"
+                if note not in prev_comment:
+                    ex.comment = f"{prev_comment} {note}".strip() if prev_comment and prev_comment != "NIL" else note
+                exhibits_synced += 1
+
+        # 2. Keep InteropCaseLink intact across escalations (preserve origin_ref, advance current_ref)
+        interop_synced = False
+        if InteropLinkModel and hasattr(InteropLinkModel, "current_ref"):
+            old_variants = _sd_ref_variants(old_ref)
+            stn_variants = _station_match_variants(report.station)
+            link_conds = []
+            if hasattr(InteropLinkModel, "crime_report_id"):
+                link_conds.append(InteropLinkModel.crime_report_id == report.id)
+            if old_variants:
+                link_conds.append(
+                    and_(
+                        or_(
+                            func.upper(InteropLinkModel.current_ref).in_(old_variants),
+                            func.upper(InteropLinkModel.kmp_sd_ref).in_(old_variants),
+                        ),
+                        func.upper(InteropLinkModel.station_name).in_(stn_variants) if stn_variants else True,
+                    )
+                )
+            link = db.query(InteropLinkModel).filter(or_(*link_conds)).first() if link_conds else None
+            if link:
+                if not getattr(link, "crime_report_id", None):
+                    link.crime_report_id = report.id
+                if not getattr(link, "origin_ref", None):
+                    link.origin_ref = old_ref
+                link.current_ref = new_ref
+                link.ref_type = new_ref_type
+                if new_ref_type == "CRB":
+                    link.cid_crb_no = new_ref
+                history = list(link.ref_history or [])
+                history.append({
+                    "from": old_ref,
+                    "to": new_ref,
+                    "ref_type": new_ref_type,
+                    "reason": payload.reason.strip().upper(),
+                    "actor_fnum": str(current_user.fnum or "").strip().upper(),
+                    "upgraded_at": datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT"),
+                })
+                link.ref_history = history
+                interop_synced = True
 
         db.commit()
 
         record_neon_activity(
             logs_db=logs_db, fnum=current_user.fnum, action_type="UPDATE", module="CRIME_REGISTRY",
-            target_id=str(sn), changes_summary=f"Upgraded case reference from {old_ref} to {new_ref}. Reason: {payload.reason}"
+            target_id=str(sn),
+            changes_summary=(
+                f"Upgraded case reference from {old_ref} to {new_ref} ({new_ref_type}). "
+                f"Synced {exhibits_synced} exhibits, interop_linked={interop_synced}. Reason: {payload.reason}"
+            )
         )
-        return {"status": "success", "message": f"Case escalated to {new_ref}"}
+        return {
+            "status": "success",
+            "message": f"Case escalated to {new_ref}",
+            "ref_type": new_ref_type,
+            "exhibits_synced": exhibits_synced,
+            "interop_synced": interop_synced,
+        }
     except Exception as e:
         db.rollback()
         logs_db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to upgrade reference: {str(e)}")
-
-@router.get("/reports/statements")
-def list_all_statements(
-    search: Optional[str] = Query(default=None),
-    category: Optional[str] = Query(default=None),
-    region: Optional[str] = Query(default=None),
-    station: Optional[str] = Query(default=None),
-    limit: int = Query(default=100, le=500),
-    db: Session = Depends(get_db),
-    current_user: models.Users = Depends(get_current_user),
-):
-    CrimeModel = get_model_safe("Crime_Reports", "CrimeReports", "crime_reports", "Reports", "reports")
-    StatementModel = get_model_safe("Case_Statements", "CaseStatements")
-    if not StatementModel or not CrimeModel:
-        return []
-
-    # Scope through parent Crime_Reports so OPSEC jurisdiction rules remain intact
-    report_query = apply_opsec_scope(current_user, db.query(CrimeModel.id, CrimeModel.station, CrimeModel.region, CrimeModel.offence), CrimeModel)
-
-    if region and region.upper() not in ["ALL REGIONS", "ALL"] and hasattr(CrimeModel, "region"):
-        report_query = report_query.filter(func.upper(CrimeModel.region) == region.upper())
-
-    if station and station.upper() not in ["ALL STATIONS", "ALL"] and hasattr(CrimeModel, "station"):
-        clean_stn = station.upper().replace(" HEADQUARTERS", "").replace(" HQ", "")
-        report_query = report_query.filter(
-            or_(
-                func.upper(CrimeModel.station) == station.upper(),
-                func.upper(CrimeModel.station) == clean_stn,
-                func.upper(CrimeModel.station) == f"{clean_stn} HEADQUARTERS",
-            )
-        )
-
-    scoped_reports = {r.id: r for r in report_query.all()}
-    if not scoped_reports:
-        return []
-
-    stmt_query = db.query(StatementModel).filter(StatementModel.report_id.in_(list(scoped_reports.keys())))
-
-    if category and category.upper() not in ["ALL", ""]:
-        stmt_query = stmt_query.filter(func.upper(StatementModel.statement_category) == category.strip().upper())
-    else:
-        stmt_query = stmt_query.filter(func.upper(StatementModel.statement_category) != "REFERENCE_UPGRADE")
-
-    if search:
-        term = f"%{search.strip()}%"
-        stmt_query = stmt_query.filter(
-            or_(
-                StatementModel.person_name.ilike(term),
-                StatementModel.sd_ref.ilike(term),
-                StatementModel.place_recorded.ilike(term),
-                StatementModel.content.ilike(term),
-            )
-        )
-
-    order_col = getattr(StatementModel, "created_at", getattr(StatementModel, "id", None))
-    if order_col is not None:
-        stmt_query = stmt_query.order_by(order_col.desc())
-
-    results = []
-    for s in stmt_query.limit(limit).all():
-        d = clean_model_dict(s)
-        parent = scoped_reports.get(s.report_id)
-        d["station"] = getattr(parent, "station", d.get("place_recorded", ""))
-        d["region"] = getattr(parent, "region", "")
-        d["offence"] = getattr(parent, "offence", "")
-        results.append(d)
-
-    return results
 
 # ====================================================================
 # 8. AES-256 SECURE STATEMENT EXPORT

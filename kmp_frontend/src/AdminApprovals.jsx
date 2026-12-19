@@ -12,13 +12,14 @@ import AuditLogDossierModal from './AuditLogDossierModal';
 import AccountActivityHistoryTab from './AccountActivityHistoryTab';
 
 import { 
-  TOP_TIER_ROLES, getRoleWeight, canModifyUser, 
-  grantExpressAccess, CLEARANCE_MATRIX_COLS, formatOfficerHeader 
-} from './adminUtils';
-
-import { 
   HRModificationModal, LockdownMatrixModal, RevocationModal, ToggleSwitch 
 } from './AdminModals';
+
+import { 
+  TOP_TIER_ROLES, getRoleWeight, canModifyUser, 
+  grantExpressAccess, CLEARANCE_MATRIX_COLS, formatOfficerHeader,
+  canManageInteropAccess, isChargeOfficeAccount, buildRevokedInteropPermissions 
+} from './adminUtils';
 
 const REGIONAL_HIERARCHY = {
   "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
@@ -266,7 +267,7 @@ const BriefingPreviewModal = ({ isOpen, onClose, onDispatch, isDispatching }) =>
   );
 };
 
-const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermissions }) => {
+const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermissions, onRevokeInterop }) => {
   if (!user) return null;
 
   const userPerms = user.permissions || {};
@@ -283,6 +284,10 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
     actorPos.includes("KMP COMMANDER") ||
     actorPos.includes("DEPUTY KMP COMMANDER") ||
     actorPos.includes("KMP ADMIN");
+  const canManageInterop = canManageInteropAccess(currentUser);
+  const targetIsChargeOffice = isChargeOfficeAccount(user);
+  const isInteropRevoked = Boolean(userPerms.interop_revoked);
+
 
   const handleToggleBox = (permKey, currentVal) => {
     const lockInfo = clearanceLocks[permKey];
@@ -332,30 +337,56 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
           </div>
 
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-2xs space-y-3">
-            <h4 className="font-extrabold text-slate-800 uppercase tracking-wider flex items-center text-xs border-b pb-2">
-              <Lock size={14} className="mr-1.5 text-blue-600"/> Granular Access Clearances Matrix
-            </h4>
+            <div className="flex items-center justify-between border-b pb-2">
+              <h4 className="font-extrabold text-slate-800 uppercase tracking-wider flex items-center text-xs">
+                <Lock size={14} className="mr-1.5 text-blue-600"/> Granular Access Clearances Matrix
+              </h4>
+              {canManageInterop && !targetIsChargeOffice && user.fnum !== currentUser?.fnum && (
+                <button
+                  type="button"
+                  onClick={() => onRevokeInterop && onRevokeInterop(user)}
+                  className={`px-3 py-1 rounded-lg text-[10px] font-extrabold uppercase cursor-pointer ${
+                    isInteropRevoked
+                      ? 'bg-slate-200 text-slate-700 border border-slate-300'
+                      : 'bg-red-600 hover:bg-red-700 text-white'
+                  }`}
+                >
+                  {isInteropRevoked ? 'Interop Turned Off' : 'Turn Off Interop'}
+                </button>
+              )}
+            </div>
+
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
-              {CLEARANCE_MATRIX_COLS.map((col) => {
-                const key = col.key;
-                const label = col.label;
-                const isEruCol = key === 'acc_eru_999';
-                const hasDefaultEru = isEruCol && hasDefaultEru999Access(user);
-                const canManageEru = canGrantEru999Clearance(currentUser);
+{CLEARANCE_MATRIX_COLS.filter((col) => !col.interopOnly || canManageInterop).map((col) => {
+  const key = col.key;
+  const label = col.label;
+  const isEruCol = key === 'acc_eru_999';
+  const isInteropCol = key === 'acc_interop' || key === 'interop_revoked';
+  const hasDefaultEru = isEruCol && hasDefaultEru999Access(user);
+  const canManageEru = canGrantEru999Clearance(currentUser);
 
-                const isChecked = isEruCol
-                  ? (hasDefaultEru || Boolean(userPerms[key]))
-                  : (userPerms[key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(user.role) || Boolean(userPerms[key])) : false);
-                
-                const lockInfo = clearanceLocks[key];
-                const isLockedByApex = lockInfo && lockInfo.revoked_by_fnum?.includes("A/2408");
+  const isChecked = isEruCol
+    ? (hasDefaultEru || Boolean(userPerms[key]))
+    : key === 'interop_revoked'
+      ? Boolean(userPerms[key])
+      : (userPerms[key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(user.role) || Boolean(userPerms[key])) : false);
 
-                const isSelf = user.fnum === currentUser?.fnum;
-                const isObserverCol = key === 'global_observer';
-                const isOpenCol = key === 'global_open';
-                const isAiHrCol = key === 'ai_hr_access' || key === 'ai_hr_confidential';
-                const isMutuallyDisabled = (isObserverCol && Boolean(userPerms.global_open)) || (isOpenCol && Boolean(userPerms.global_observer));
-                const isDisabled = isSelf || isMutuallyDisabled || hasDefaultEru || (isOpenCol && !isPrincipalSuperAdmin) || (isAiHrCol && !isHighCommandAiController) || (isEruCol && !canManageEru);
+  const lockInfo = clearanceLocks[key];
+  const isLockedByApex = lockInfo && lockInfo.revoked_by_fnum?.includes("A/2408");
+
+  const isSelf = user.fnum === currentUser?.fnum;
+  const isObserverCol = key === 'global_observer';
+  const isOpenCol = key === 'global_open';
+  const isAiHrCol = key === 'ai_hr_access' || key === 'ai_hr_confidential';
+  const isMutuallyDisabled = (isObserverCol && Boolean(userPerms.global_open)) || (isOpenCol && Boolean(userPerms.global_observer));
+  const isDisabled =
+    isSelf ||
+    isMutuallyDisabled ||
+    hasDefaultEru ||
+    (isOpenCol && !isPrincipalSuperAdmin) ||
+    (isAiHrCol && !isHighCommandAiController) ||
+    (isEruCol && !canManageEru) ||
+    (isInteropCol && (!canManageInterop || targetIsChargeOffice));
 
                 return (
                   <div 
@@ -982,6 +1013,62 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     finally { setIsProcessingAction(false); }
   };
 
+const canManageInterop = canManageInteropAccess(currentUser) && !isReadOnlyObserver;
+const visibleMatrixCols = useMemo(
+  () => CLEARANCE_MATRIX_COLS.filter(col => !col.interopOnly || canManageInterop),
+  [canManageInterop]
+);
+
+const handleRevokeInterop = useCallback(async (targetUser) => {
+  if (!targetUser) return;
+  if (!canManageInteropAccess(currentUser) || isReadOnlyObserver) {
+    return alert("SECURITY RESTRICTION: Only Super Admin, KMP Commander, or KMP CID can turn off Interoperability.");
+  }
+  if (isChargeOfficeAccount(targetUser)) {
+    return alert("OPSEC NOTICE: Charge Office accounts are already locked out of Interoperability.");
+  }
+
+  const alreadyRevoked = Boolean(targetUser?.permissions?.interop_revoked);
+  const nextPermissions = alreadyRevoked
+    ? {
+        ...(targetUser.permissions || {}),
+        interop_revoked: false,
+        super_admin_locks: Object.fromEntries(
+          Object.entries((targetUser.permissions || {}).super_admin_locks || {}).filter(
+            ([k]) => !['acc_interop', 'interop_access', 'interop_dispatch', 'interop_execute_disposal', 'interop_portfolio_all'].includes(k)
+          )
+        ),
+      }
+    : buildRevokedInteropPermissions(targetUser.permissions || {});
+
+  setAllSystemUsers((prev) =>
+    prev.map((u) => (u.fnum === targetUser.fnum ? { ...u, permissions: nextPermissions } : u))
+  );
+  setSelectedClearanceUser((prev) =>
+    prev && prev.fnum === targetUser.fnum ? { ...prev, permissions: nextPermissions } : prev
+  );
+
+  try {
+    const res = await authFetch(`/api/v1/admin/users/${encodeURIComponent(targetUser.fnum.trim())}/access`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: targetUser.role, permissions: nextPermissions }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || 'Failed to update Interoperability clearance.');
+    }
+    alert(
+      alreadyRevoked
+        ? `✅ Interoperability lock lifted for ${targetUser.fnum}.`
+        : `🛑 Interoperability turned OFF for ${targetUser.fnum}.`
+    );
+  } catch (err) {
+    alert(`Interop Update Failed: ${err.message}`);
+    fetchAllSystemUsers();
+  }
+}, [currentUser, isReadOnlyObserver]);
+
   const handleRevokeAccessCompletely = async (fnum, name) => {
     if (fnum === 'A/2408') return alert("SECURITY ERROR: Principal Super Admin (A/2408) account cannot be revoked under any circumstances.");
     if (isReadOnlyObserver) return alert("Read-only clearance restricts revocation.");
@@ -1116,9 +1203,11 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     const canManageEru = canGrantEru999Clearance(currentUser);
     CLEARANCE_MATRIX_COLS.forEach(col => {
       if (col.key === 'acc_eru_999' && (!canManageEru || hasDefaultEru999Access(targetUser))) return;
+      if (col.interopOnly) return; // Never bulk-toggle Interop or interop_revoked via Check All
       newPermissions[col.key] = setAllToTrue;
     });
 
+    setAllSystemUsers(prev => prev.map(u => u.fnum === cleanFnum ? { ...u, permissions: newPermissions } : u));
 
     try {
       await authFetch(`/api/v1/admin/users/${encodeURIComponent(cleanFnum.trim())}/access`, {
@@ -1129,9 +1218,15 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
 
   const handleToggleEntireColumn = async (permissionKey, shouldEnable) => {
     if (isReadOnlyObserver) return;
+    const isInteropKey = ['acc_interop', 'interop_revoked'].includes(permissionKey);
+    if (isInteropKey && !canManageInterop) {
+      return alert("SECURITY RESTRICTION: Only Super Admin, KMP Commander, or KMP CID can manage Interoperability.");
+    }
+
     const updatedUsers = allSystemUsers.map(u => {
       const uRole = (u.role || '').toUpperCase();
       if (uRole === 'SUPER_ADMIN' || uRole === 'ASSISTANT_SUPER_ADMIN') return u;
+      if (isInteropKey && isChargeOfficeAccount(u)) return u;
       const p = { ...(u.permissions || {}) };
       p[permissionKey] = shouldEnable;
       return { ...u, permissions: p };
@@ -1142,6 +1237,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
       await Promise.all(updatedUsers.map(u => {
         const uRole = (u.role || '').toUpperCase();
         if (uRole === 'SUPER_ADMIN' || uRole === 'ASSISTANT_SUPER_ADMIN') return Promise.resolve();
+        if (isInteropKey && isChargeOfficeAccount(u)) return Promise.resolve();
         return authFetch(`/api/v1/admin/users/${encodeURIComponent(u.fnum.trim())}/access`, {
           method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: u.role, permissions: u.permissions })
         });
@@ -1149,6 +1245,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
       alert(`✅ Successfully ${shouldEnable ? 'ENABLED' : 'DISABLED'} column [${permissionKey}] for all eligible officers.`);
     } catch (err) { alert(`Column bulk toggle error: ${err.message}`); fetchAllSystemUsers(); }
   };
+
 
   const handleGranularPermissionChange = async (fnum, permissionKey, value) => {
     if (isReadOnlyObserver) return;
@@ -1759,14 +1856,16 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                       <th className="p-2.5 text-left md:sticky md:left-0 z-20 bg-slate-100 dark:bg-slate-950 text-blue-900 dark:text-blue-100 w-[240px] min-w-[240px]">Officer Details</th>
                       <th className="p-2.5 text-center md:sticky md:left-[240px] z-20 bg-slate-100 dark:bg-slate-950 text-blue-900 dark:text-blue-100 w-[120px] min-w-[120px]">Administrative Tier</th>
                       <th className="p-2.5 text-center md:sticky md:left-[360px] z-20 bg-slate-100 dark:bg-slate-950 text-blue-900 dark:text-blue-100 w-[100px] min-w-[100px]">Quick Actions</th>
-                      {CLEARANCE_MATRIX_COLS.map((col, idx) => {
+                      {visibleMatrixCols.map((col, idx) => {
                         const allChecked = filteredSystemUsers.length > 0 && filteredSystemUsers.every(u => {
                           const r = (u.role || '').toUpperCase();
-                          if (r === 'SUPER_ADMIN' || r === 'ASSISTANT_SUPER_ADMIN') return true;
+                          if (r === 'SUPER_ADMIN' || r === 'ASSISTANT_SUPER_ADMIN') return col.key !== 'interop_revoked';
                           const p = u.permissions || {};
                           if (col.key === 'acc_eru_999') return hasDefaultEru999Access(u) || Boolean(p[col.key]);
+                          if (col.key === 'interop_revoked') return Boolean(p[col.key]);
                           return p[col.key] !== false && (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key]));
                         });
+
 
                         return (
                           <th key={idx} className="p-2 border-l border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 w-20 min-w-[80px] align-middle">
@@ -1844,18 +1943,46 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                               )}
                             </div>
                           </td>
-                          {CLEARANCE_MATRIX_COLS.map((col, idx) => {
+                              {canManageInterop && !isChargeOfficeAccount(u) && !isSelf && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRevokeInterop(u)}
+                                  title={p.interop_revoked ? "Lift Interop Lock" : "Turn Off Interop"}
+                                  className={`p-1 rounded border cursor-pointer ${
+                                    p.interop_revoked
+                                      ? 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-400'
+                                      : 'bg-red-600 text-white border-red-700 hover:bg-red-700'
+                                  }`}
+                                >
+                                  <Power size={12} />
+                                </button>
+                              )}
+
+                          {visibleMatrixCols.map((col, idx) => {
                             const isObserverCol = col.key === 'global_observer';
                             const isOpenCol = col.key === 'global_open';
                             const isAiHrCol = col.key === 'ai_hr_access' || col.key === 'ai_hr_confidential';
                             const isEruCol = col.key === 'acc_eru_999';
+                            const isInteropCol = Boolean(col.interopOnly);
                             const hasDefaultEru = isEruCol && hasDefaultEru999Access(u);
                             const canManageEru = canGrantEru999Clearance(currentUser);
                             const isMutuallyDisabled = (isObserverCol && Boolean(p.global_open)) || (isOpenCol && Boolean(p.global_observer));
-                            const isDisabled = isSelf || isMutuallyDisabled || !canModifyThisUser || isReadOnlyObserver || hasDefaultEru || (isOpenCol && !isSuperAdmin) || (isAiHrCol && !isHighCommandAiController) || (isEruCol && !canManageEru);
+                            const isDisabled =
+                              isSelf ||
+                              isMutuallyDisabled ||
+                              !canModifyThisUser ||
+                              isReadOnlyObserver ||
+                              hasDefaultEru ||
+                              (isOpenCol && !isSuperAdmin) ||
+                              (isAiHrCol && !isHighCommandAiController) ||
+                              (isEruCol && !canManageEru) ||
+                              (isInteropCol && (!canManageInterop || isChargeOfficeAccount(u)));
                             const isColChecked = isEruCol
                               ? (hasDefaultEru || Boolean(p[col.key]))
-                              : (p[col.key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key])) : false);
+                              : col.key === 'interop_revoked'
+                                ? Boolean(p[col.key])
+                                : (p[col.key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key])) : false);
+
 
                             return (
                               <td key={idx} className="p-2 text-center border-l border-slate-100 dark:border-slate-800 w-20 min-w-[80px]">
@@ -2326,7 +2453,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
                       <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800 space-y-1.5">
                         <span className="text-[9px] font-extrabold uppercase tracking-wider text-slate-400 block">Scoped Acting Powers Checklist:</span>
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[10px]">
-                          {CLEARANCE_MATRIX_COLS.map(col => {
+                          {CLEARANCE_MATRIX_COLS.filter(col => !col.interopOnly).map(col => {
                             const isEruCol = col.key === 'acc_eru_999';
                             const hasDefaultEru = isEruCol && hasDefaultEru999Access(u);
                             const isEruLocked = isEruCol && (hasDefaultEru || !canGrantEru999Clearance(currentUser));
@@ -2382,6 +2509,7 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
         onClose={() => setSelectedClearanceUser(null)} 
         currentUser={currentUser} 
         onUpdatePermissions={handleGranularPermissionChange} 
+        onRevokeInterop={handleRevokeInterop}
       />
       <TransferDossierModal req={selectedModRequest} onClose={() => setSelectedModRequest(null)} handleReviewRequest={handleReviewRequest} isReadOnlyObserver={isReadOnlyObserver} />
       <LockdownMatrixModal isOpen={showLockdownModal} onClose={() => setShowLockdownModal(false)} activeLockdownSummary={activeLockdownSummary} lockdownData={lockdownData} handleToggleLockdown={handleToggleLockdown} lockdownRegionFilter={lockdownRegionFilter} setLockdownRegionFilter={setLockdownRegionFilter} />

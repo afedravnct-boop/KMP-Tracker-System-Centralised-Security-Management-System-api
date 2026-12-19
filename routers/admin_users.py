@@ -26,96 +26,6 @@ from services.hybrid_mailer import build_smtp_config, send_email_async, send_ema
 
 conf = build_smtp_config()
 
-async def _try_resend_admin_email(
-    client: httpx.AsyncClient,
-    recipient: str,
-    subject: str,
-    html_body: str,
-    plain_text: str,
-    force_attempt: bool = False,
-) -> Optional[str]:
-    api_key = _first_env("RESEND_API_KEY")
-    if not api_key:
-        return None
-
-    configured_from = _first_env("RESEND_FROM_EMAIL", "OFFICIAL_FROM_EMAIL", "MAIL_FROM")
-    resend_from = (
-        "onboarding@resend.dev"
-        if (not configured_from or configured_from.lower().endswith("@gmail.com"))
-        else configured_from
-    )
-    resend_owner = _first_env("RESEND_OWNER_EMAIL").lower()
-    is_sandbox = resend_from.lower().endswith("@resend.dev")
-
-    if not force_attempt and is_sandbox and resend_owner and recipient.strip().lower() != resend_owner:
-        return None
-
-    resp = await client.post(
-        "https://api.resend.com/emails",
-        json={
-            "from": resend_from,
-            "to": [recipient],
-            "subject": subject,
-            "html": html_body,
-            "text": plain_text,
-        },
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-    )
-    resp.raise_for_status()
-    return "RESEND_API"
-
-
-def _send_admin_smtp_sync(recipient: str, subject: str, html_body: str, plain_text: str) -> Optional[str]:
-    smtp_user = _first_env("MAIL_USERNAME", "SMTP_USER", "SMTP_USERNAME", "GMAIL_USER", "GMAIL_USERNAME")
-    smtp_pass = _first_env("MAIL_PASSWORD", "SMTP_PASSWORD", "SMTP_PASS", "GMAIL_PASSWORD", "GMAIL_APP_PASSWORD")
-    smtp_host = _first_env(
-        "MAIL_SERVER",
-        "SMTP_HOST",
-        "SMTP_SERVER",
-        default="smtp.gmail.com" if (smtp_user and smtp_pass) else "",
-    )
-    if not smtp_host or not smtp_user or not smtp_pass:
-        return None
-
-    raw_from = _first_env("MAIL_FROM", "SMTP_FROM_EMAIL", "OFFICIAL_FROM_EMAIL")
-    smtp_from = smtp_user if (not raw_from or raw_from.lower().endswith("@resend.dev")) else raw_from
-    preferred_port = int(_first_env("MAIL_PORT", "SMTP_PORT", default="465"))
-    ports_to_try = [preferred_port, 587 if preferred_port == 465 else 465]
-
-    last_err = None
-    for port in ports_to_try:
-        try:
-            msg = EmailMessage()
-            msg["From"] = smtp_from
-            msg["To"] = recipient
-            msg["Subject"] = subject
-            msg.set_content(plain_text)
-            msg.add_alternative(html_body, subtype="html")
-
-            if port == 465:
-                with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as server:
-                    server.login(smtp_user, smtp_pass)
-                    server.send_message(msg)
-            else:
-                with smtplib.SMTP(smtp_host, port, timeout=15) as server:
-                    server.ehlo()
-                    server.starttls()
-                    server.login(smtp_user, smtp_pass)
-                    server.send_message(msg)
-            return f"GMAIL_SMTP:{port}" if "gmail.com" in smtp_host.lower() else f"SMTP:{port}"
-        except Exception as exc:
-            last_err = exc
-    if last_err:
-        raise last_err
-    return None
-
-
-from services.hybrid_mailer import build_smtp_config, send_email_async
-
-conf = build_smtp_config()
 
 async def send_email_notification(email_to: List[str], subject: str, html_body: str):
     await send_email_async(email_to, subject, html_body)
@@ -154,6 +64,7 @@ async def notify_admins_of_signup(user_data, db: Session):
     </div>
     """
     await send_email_notification(admin_emails, subject, html_body)
+
 
 async def notify_user_approval_status(user_email, user_name, is_approved: bool, reason: str = ""):
     if not user_email or '@' not in user_email:
@@ -916,17 +827,74 @@ def update_user_access(
                 detail="Security Violation: Only Super Admins, KMP High Command, RPCs, or Commander ERU 999 can grant 999 ERU clearance."
             )
 
+        # 🟢 INTER-AGENCY INTEROPERABILITY (CRMS / CID / ODPP / ECCMIS / UPS) GUARD
+        INTEROP_BOOL_KEYS = (
+            "acc_interop",
+            "interop_access",
+            "interop_dispatch",
+            "interop_execute_disposal",
+            "interop_portfolio_all",
+            "interop_revoked",
+        )
+        VALID_INTEROP_SCOPES = ("", "STATION", "DIVISION", "REGION", "KMP_ALL")
+
+        # 1. Hard OPSEC Floor: Charge Office terminals can NEVER receive Interop permissions
+        if is_charge_office_account(target_user):
+            attempted_co_interop = (
+                any(new_perms.get(k) is True for k in INTEROP_BOOL_KEYS if k != "interop_revoked")
+                or bool(str(new_perms.get("interop_scope") or "").strip())
+            )
+            if attempted_co_interop:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Security Violation: Charge Office desk accounts are strictly prohibited from Inter-Agency Interoperability clearance.",
+                )
+            for k in INTEROP_BOOL_KEYS:
+                new_perms.pop(k, None)
+            new_perms.pop("interop_scope", None)
+        else:
+            # Normalize interop_scope if supplied
+            raw_new_scope = str(new_perms.get("interop_scope") or "").strip().upper()
+            raw_old_scope = str(current_perms.get("interop_scope") or "").strip().upper()
+            if raw_new_scope not in VALID_INTEROP_SCOPES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid interop_scope. Allowed values: STATION, DIVISION, REGION, KMP_ALL.",
+                )
+            if raw_new_scope:
+                new_perms["interop_scope"] = raw_new_scope
+            else:
+                new_perms.pop("interop_scope", None)
+
+            interop_changed = (
+                any(bool(new_perms.get(k)) != bool(current_perms.get(k)) for k in INTEROP_BOOL_KEYS)
+                or raw_new_scope != raw_old_scope
+            )
+
+            if interop_changed:
+                actor_pos_u = (current_user.position or "").strip().upper()
+                can_manage_interop_perms = (
+                    check_master_clearance(current_user)
+                    or "KMP ADMIN" in actor_pos_u
+                    or ("KMP" in actor_pos_u and "COMMANDER" in actor_pos_u and "CID" in actor_pos_u)
+                )
+                if not can_manage_interop_perms:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Security Violation: Only Super Admins, Assistant Super Admins, KMP High Command, KMP Admin, or KMP Commander CID can grant or modify Interoperability clearances.",
+                    )
+
+                # Explicit audit trail for scope changes (boolean toggles are already audited above)
+                if raw_new_scope != raw_old_scope:
+                    append_user_audit_event(
+                        target_user,
+                        "INTEROP_SCOPE_UPDATED",
+                        actor_fnum,
+                        f"Interoperability territorial scope changed from {raw_old_scope or 'DEFAULT'} to {raw_new_scope or 'DEFAULT'}.",
+                    )
+
         target_user.permissions = new_perms
         flag_modified(target_user, "permissions")
-
-    db.commit()
-
-    record_neon_activity(
-        logs_db=logs_db, fnum=current_user.fnum, action_type="UPDATE", module="USER_ACCESS",
-        target_id=clean_fnum, changes_summary=f"{current_user.fnum} updated access matrix and granular clearances for {clean_fnum}."
-    )
-
-    return {"status": "success", "message": f"User {clean_fnum} access updated successfully."}
 
 
 # 5. MANUAL DELEGATION TOGGLE ENDPOINT FOR COMMANDERS

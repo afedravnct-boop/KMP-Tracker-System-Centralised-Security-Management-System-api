@@ -253,6 +253,8 @@ def apply_opsec_scope(current_user, query, ModelClass):
         stn_variants = {v for v in (clean_stn, base_stn, f"{base_stn} HEADQUARTERS", f"{base_stn} HQ") if v}
         return query.filter(func.upper(ModelClass.station).in_(list(stn_variants)))
 
+    return query.filter(text("1=0"))
+
 # ==========================================
 # UNIVERSAL EXPORT HELPERS
 # ==========================================
@@ -486,19 +488,63 @@ try:
                 ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
         """))
         conn.execute(text("""
-            ALTER TABLE charge_office_handovers
-                ADD COLUMN IF NOT EXISTS desk_label VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS officer_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS officer_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
-        """))
-        conn.execute(text("""
             ALTER TABLE IF EXISTS eru_999_incidents
                 ADD COLUMN IF NOT EXISTS category VARCHAR(100) DEFAULT 'CRIMINAL ACTIVITY',
                 ADD COLUMN IF NOT EXISTS entered_by VARCHAR(255),
                 ADD COLUMN IF NOT EXISTS last_updated_by VARCHAR(255),
                 ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP;
         """))
+        conn.execute(text("""
+            ALTER TABLE IF EXISTS interop_case_links
+                ADD COLUMN IF NOT EXISTS crime_report_id INTEGER,
+                ADD COLUMN IF NOT EXISTS division VARCHAR(80),
+                ADD COLUMN IF NOT EXISTS origin_ref VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS current_ref VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS ref_type VARCHAR(20) NOT NULL DEFAULT 'SD',
+                ADD COLUMN IF NOT EXISTS ref_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+                ADD COLUMN IF NOT EXISTS cid_status VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS assigned_io_ref VARCHAR(120),
+                ADD COLUMN IF NOT EXISTS cid_last_action_at TIMESTAMP,
+                ADD COLUMN IF NOT EXISTS odpp_decision VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS odpp_sanctioned_at TIMESTAMP,
+                ADD COLUMN IF NOT EXISTS prison_facility VARCHAR(120),
+                ADD COLUMN IF NOT EXISTS prison_remand_no VARCHAR(80),
+                ADD COLUMN IF NOT EXISTS prison_custody_status VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS remand_expiry_date TIMESTAMP,
+                ADD COLUMN IF NOT EXISTS next_production_date TIMESTAMP,
+                ADD COLUMN IF NOT EXISTS disposal_order_type VARCHAR(48),
+                ADD COLUMN IF NOT EXISTS disposal_order_ref VARCHAR(100),
+                ADD COLUMN IF NOT EXISTS disposal_order_date TIMESTAMP,
+                ADD COLUMN IF NOT EXISTS exhibit_disposal_status VARCHAR(32) NOT NULL DEFAULT 'NONE',
+                ADD COLUMN IF NOT EXISTS disposal_proof_ref VARCHAR(160),
+                ADD COLUMN IF NOT EXISTS disposal_executed_by VARCHAR(120),
+                ADD COLUMN IF NOT EXISTS disposal_executed_at TIMESTAMP;
+        """))
+        conn.execute(text("""
+            UPDATE interop_case_links
+            SET origin_ref = COALESCE(origin_ref, kmp_sd_ref),
+                current_ref = COALESCE(current_ref, kmp_sd_ref)
+            WHERE origin_ref IS NULL OR current_ref IS NULL;
+        """))
+        conn.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_interop_crime_report_id "
+            "ON interop_case_links (crime_report_id) WHERE crime_report_id IS NOT NULL;"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_interop_current_ref ON interop_case_links (current_ref);"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_interop_origin_ref ON interop_case_links (origin_ref);"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_interop_ref_type ON interop_case_links (ref_type);"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_interop_disposal_status ON interop_case_links (exhibit_disposal_status);"
+        ))
+        conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_interop_prison_status ON interop_case_links (prison_custody_status);"
+        ))
 
 except Exception as e:
     print(f"Startup metadata notice: {e}")
@@ -625,6 +671,14 @@ def get_audit_logs(
             "CHARGE_OFFICE_HANDOVER"
         ]
 
+        try:
+            from services.interop_access import resolve_interop_access
+            resolve_interop_access(current_user)
+            admin_auth_modules.append("INTEROP_GATEWAY")
+        except HTTPException:
+            pass
+
+
         logs = logs_db.query(ActivityModel).filter(
             ActivityModel.module.in_(admin_auth_modules)
         ).order_by(ActivityModel.id.desc()).limit(100).all()
@@ -729,16 +783,25 @@ def export_audit_logs_excel(
 
         zip_stream = io.BytesIO()
         eat_time = datetime.now(pytz.timezone("Africa/Nairobi")).replace(tzinfo=None)
-        fnum_clean = str(current_user.fnum).replace('/', '_').upper()
+        stamp = eat_time.strftime("%Y%m%d_%H%M")
+        inner_audit_xlsx = f"KMP_Command_Audit_Logs_{stamp}.xlsx"
+        zip_audit_name = f"KMP_Command_Audit_Logs_{stamp}.zip"
 
-        with pyzipper.AESZipFile(zip_stream, 'w', compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES) as zf:
+        with pyzipper.AESZipFile(
+            zip_stream, 'w', compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES
+        ) as zf:
             zf.setpassword(str(current_user.fnum).strip().encode('utf-8'))
-            zf.writestr(f"{fnum_clean}_Audit_Logs_{eat_time.strftime('%Y%m%d')}.xlsx", excel_stream.getvalue())
+            zf.setencryption(pyzipper.WZ_AES, nbits=256)
+            zf.writestr(inner_audit_xlsx, excel_stream.getvalue())
 
         zip_stream.seek(0)
         return StreamingResponse(
-            zip_stream, media_type="application/zip",
-            headers={'Content-Disposition': f'attachment; filename="SECURE_AUDIT_LOGS_{eat_time.strftime("%y%m%d")}.zip"', 'Access-Control-Expose-Headers': 'Content-Disposition'}
+            zip_stream,
+            media_type="application/zip",
+            headers={
+                'Content-Disposition': f'attachment; filename="{zip_audit_name}"',
+                'Access-Control-Expose-Headers': 'Content-Disposition'
+            }
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to export audit logs: {str(e)}")
@@ -1034,9 +1097,30 @@ def export_master_database(
             "exported_by_region": str(getattr(current_user, "region", "") or "").strip().upper(),
             "encryption": "AES-256 ZIP (Password: Exporting Officer Force Number)",
         }
-        wb.properties.creator = f"{export_user_meta['exported_by_fnum']} {export_user_meta['exported_by_rank']} {export_user_meta['exported_by_name']}".strip()
+        officer_sig = (
+            f"{export_user_meta['exported_by_fnum']} "
+            f"{export_user_meta['exported_by_rank']} "
+            f"{export_user_meta['exported_by_name']}"
+        ).strip()
+
+        wb.properties.creator = officer_sig
+        wb.properties.lastModifiedBy = (
+            f"KMP-CSDMS [{export_user_meta['exported_by_station']} | {export_user_meta['exported_by_region']}]"
+        )
         wb.properties.title = "KMP Master Security Database Export"
-        wb.properties.description = json.dumps(export_user_meta)
+        wb.properties.subject = (
+            f"Exported by {officer_sig} ({export_user_meta['exported_by_role']} - "
+            f"{export_user_meta['exported_by_position']}) | "
+            f"{export_user_meta['exported_by_station']}, {export_user_meta['exported_by_region']} | "
+            f"{export_user_meta['exported_at_eat']} EAT"
+        )
+        wb.properties.category = "RESTRICTED LAW ENFORCEMENT RECORD"
+        wb.properties.keywords = (
+            f"KMP-CSDMS, UPF, {export_user_meta['exported_by_fnum']}, "
+            f"{export_user_meta['exported_by_station']}, {export_user_meta['exported_by_region']}"
+        )
+        wb.properties.identifier = f"{export_user_meta['exported_by_fnum']}|{export_user_meta['exported_at_eat']}"
+        wb.properties.description = json.dumps(export_user_meta, ensure_ascii=False)
 
         header_fill = PatternFill(start_color="002060", end_color="002060", fill_type="solid")
         header_font = Font(color="FFFFFF", bold=True)
@@ -1365,12 +1449,71 @@ def export_master_database(
 
             gc.collect()
 
+        # Inter-Agency Interop sheet (ONLY for cleared Interop tiers, locked to REGION/DIVISION/STATION/KMP_ALL)
+        InteropModel = get_model_safe("InteropCaseLink")
+        if InteropModel:
+            try:
+                from services.interop_access import resolve_interop_access, apply_interop_scope
+                interop_access = resolve_interop_access(current_user)
+                ws_interop = wb.create_sheet(title="Inter-Agency Interop")
+                interop_cols = [
+                    "SN", "ORIGIN REF", "CURRENT REF", "REF TYPE", "REGION", "DIVISION", "STATION",
+                    "OFFENCE CATEGORY", "STAGE", "CID CRB NO", "CID STATUS", "ASSIGNED IO",
+                    "PROCAMIS ID", "ODPP DECISION", "ECCMIS NO", "COURT NAME", "NEXT HEARING",
+                    "CUSTODY OUTCOME", "PRISON FACILITY", "PRISON STATUS", "NEXT PRODUCTION",
+                    "DISPOSAL ORDER TYPE", "DISPOSAL ORDER REF", "DISPOSAL STATUS",
+                    "DISPOSAL PROOF REF", "DISPOSAL EXECUTED BY", "DISPOSAL EXECUTED AT",
+                ]
+                ws_interop.append(make_header_cells(ws_interop, interop_cols))
 
-        # Embedded User Metadata Sheet inside Master Workbook
-        ws_meta = wb.create_sheet(title="Export Metadata")
-        ws_meta.append(make_header_cells(ws_meta, ["FIELD", "VALUE"]))
-        for k, v in export_user_meta.items():
-            ws_meta.append([str(k).upper(), str(v)])
+                iq = apply_interop_scope(db, current_user, interop_access, db.query(InteropModel), InteropModel)
+                iq = iq.order_by(InteropModel.updated_at.desc())
+                i_seq = 0
+                for link in iq.yield_per(500):
+                    i_seq += 1
+                    ws_interop.append([
+                        i_seq,
+                        format_cell_val(getattr(link, "origin_ref", None) or getattr(link, "kmp_sd_ref", "")),
+                        format_cell_val(getattr(link, "current_ref", None) or getattr(link, "kmp_sd_ref", "")),
+                        format_cell_val(getattr(link, "ref_type", "SD")),
+                        format_cell_val(getattr(link, "region", "")),
+                        format_cell_val(getattr(link, "division", "")),
+                        format_cell_val(getattr(link, "station_name", "")),
+                        format_cell_val(getattr(link, "offence_category", "")),
+                        format_cell_val(getattr(link, "current_stage", "")),
+                        format_cell_val(getattr(link, "cid_crb_no", "")),
+                        format_cell_val(getattr(link, "cid_status", "")),
+                        format_cell_val(getattr(link, "assigned_io_ref", "")),
+                        format_cell_val(getattr(link, "procamis_case_id", "")),
+                        format_cell_val(getattr(link, "odpp_decision", "")),
+                        format_cell_val(getattr(link, "eccmis_file_no", "")),
+                        format_cell_val(getattr(link, "court_name", "")),
+                        format_cell_val(getattr(link, "next_hearing_date", "")),
+                        format_cell_val(getattr(link, "custody_outcome", "")),
+                        format_cell_val(getattr(link, "prison_facility", "")),
+                        format_cell_val(getattr(link, "prison_custody_status", "")),
+                        format_cell_val(getattr(link, "next_production_date", "")),
+                        format_cell_val(getattr(link, "disposal_order_type", "")),
+                        format_cell_val(getattr(link, "disposal_order_ref", "")),
+                        format_cell_val(getattr(link, "exhibit_disposal_status", "NONE")),
+                        format_cell_val(getattr(link, "disposal_proof_ref", "")),
+                        format_cell_val(getattr(link, "disposal_executed_by", "")),
+                        format_cell_val(getattr(link, "disposal_executed_at", "")),
+                    ])
+                if i_seq == 0:
+                    ws_interop.append(["No Inter-Agency Interop Records Found in Your Authorized Jurisdiction."])
+                gc.collect()
+            except HTTPException:
+                pass
+
+
+        from services.export_forensics import seal_and_lock_xlsx, _get_write_lock_password
+
+        export_name = "KMP_Master_Database_Export"
+
+        # Lock workbook structure so sheets cannot be added, hidden, or deleted in Excel
+        wb.security.workbookPassword = _get_write_lock_password()
+        wb.security.lockStructure = True
 
         # Stream workbook to temp disk file instead of RAM
         with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp_xlsx:
@@ -1379,9 +1522,30 @@ def export_master_database(
         del wb
         gc.collect()
 
-        fnum_clean = str(current_user.fnum).replace('/', '_').upper()
-        inner_xlsx_name = f"{fnum_clean}_Master_Database_{eat_time.strftime('%Y%m%d')}.xlsx"
-        zip_filename = f"SECURE_MASTER_DATABASE_{eat_time.strftime('%y%m%d')}.zip"
+        # Stamp tamper-evident File Info metadata + Excel Read-Only Write-Reservation Lock
+        export_id, content_sha256, seal_hmac = seal_and_lock_xlsx(
+            xlsx_path=xlsx_path,
+            export_name=export_name,
+            export_user_meta=export_user_meta,
+        )
+
+        # Log cryptographic seal in NeonDB Activity Logs for verification
+        log_independent_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action="EXPORT_SEALED",
+            module="EXCEL_EXPORTS",
+            details=(
+                f"Export={export_name} | ExportID={export_id} | "
+                f"Downloader={export_user_meta['exported_by_fnum']} {export_user_meta['exported_by_rank']} "
+                f"{export_user_meta['exported_by_name']} ({export_user_meta['exported_by_station']}) | "
+                f"ContentSHA256={content_sha256[:16]} | SealHMAC={seal_hmac[:16]}"
+            ),
+        )
+
+        stamp = eat_time.strftime("%Y%m%d_%H%M")
+        inner_xlsx_name = f"{export_name}_{stamp}.xlsx"
+        zip_filename = f"{export_name}_{stamp}.zip"
 
         with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp_zip:
             zip_path = tmp_zip.name
@@ -1391,9 +1555,7 @@ def export_master_database(
         ) as zf:
             zf.setpassword(str(current_user.fnum).strip().encode('utf-8'))
             zf.setencryption(pyzipper.WZ_AES, nbits=256)
-            zf.comment = json.dumps(export_user_meta, ensure_ascii=False).encode("utf-8")
             zf.write(xlsx_path, arcname=inner_xlsx_name)
-            zf.writestr("EXPORT_METADATA.json", json.dumps(export_user_meta, indent=2).encode("utf-8"))
 
             # Bundle standalone formatted Charge Office Station Diary (.xlsx) via shared service helper
             try:
@@ -1426,6 +1588,32 @@ def export_master_database(
         cleanup_file(zip_path)
         raise HTTPException(status_code=500, detail=f"Failed to generate master export: {str(e)}")
 
+@app.post("/api/v1/exports/verify-integrity")
+async def verify_exported_workbook_integrity(
+    file: UploadFile = File(...),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(require_admin_or_observer),
+):
+    if not file or not file.filename or not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .xlsx file.")
+
+    from services.export_forensics import verify_xlsx_integrity
+
+    raw_bytes = await file.read()
+    report = verify_xlsx_integrity(raw_bytes)
+
+    log_independent_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action="VERIFY_EXPORT_INTEGRITY",
+        module="SECURITY_VAULT",
+        details=(
+            f"Verified '{file.filename}' -> Verdict={report.get('verdict')} | "
+            f"ExportID={report.get('export_id') or 'NONE'} | "
+            f"MetadataEdited={report.get('metadata_edited')}"
+        ),
+    )
+    return report
 
 # ====================================================================
 # 7. EXTERNAL CRON TRIGGERS (TO BYPASS RENDER SLEEP)

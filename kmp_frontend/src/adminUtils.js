@@ -16,6 +16,56 @@ export const REGIONAL_HIERARCHY = {
 
 export const TOP_TIER_ROLES = ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'SYSTEM_ADMIN'];
 
+export const INTEROP_PERMISSION_KEYS = [
+  'acc_interop',
+  'interop_access',
+  'interop_dispatch',
+  'interop_execute_disposal',
+  'interop_portfolio_all',
+  'interop_revoked',
+];
+
+export const canManageInteropAccess = (user) => {
+  if (!user) return false;
+  const role = String(user.role || '').trim().toUpperCase();
+  const pos = String(user.position || '').trim().toUpperCase();
+
+  if (['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role)) return true;
+  if (pos.includes('KMP COMMANDER') || pos.includes('DEPUTY KMP COMMANDER')) return true;
+  if (pos.includes('KMP') && pos.includes('CID') && pos.includes('COMMANDER')) return true;
+
+  return false;
+};
+
+export const isChargeOfficeAccount = (user) => {
+  if (!user) return false;
+  const role = String(user.role || '').trim().toUpperCase();
+  const pos = String(user.position || '').trim().toUpperCase();
+  const fnum = String(user.fnum || '').trim().toUpperCase();
+  return (
+    ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(role) ||
+    pos.includes('CHARGE OFFICE') ||
+    fnum.startsWith('CO-')
+  );
+};
+
+export const buildRevokedInteropPermissions = (currentPerms = {}) => {
+  const next = {
+    ...(currentPerms || {}),
+    super_admin_locks: { ...((currentPerms && currentPerms.super_admin_locks) || {}) },
+  };
+
+  INTEROP_PERMISSION_KEYS.forEach((key) => {
+    next[key] = key === 'interop_revoked';
+    if (key !== 'interop_revoked') {
+      next.super_admin_locks[key] = true;
+    }
+  });
+  next.interop_scope = '';
+
+  return next;
+};
+
 export const getRoleWeight = (role) => {
   if (role === 'SUPER_ADMIN') return 100;
   if (role === 'ASSISTANT_SUPER_ADMIN') return 90;
@@ -78,6 +128,10 @@ export const grantExpressAccess = (role, currentPerms) => {
           newPerms[key] = true;
       });
   }
+
+  if (currentPerms?.interop_revoked === true) {
+    newPerms = buildRevokedInteropPermissions(newPerms);
+  }
    
   return newPerms;
 };
@@ -107,7 +161,9 @@ export const CLEARANCE_MATRIX_COLS = [
   { key: 'export_logs', label: 'Export Logs', color: 'red', bg: 'bg-red-50/50' },
   { key: 'acc_documents_download', label: 'Documents Download', color: 'indigo', bg: 'bg-indigo-50/50' },
   { key: 'acc_exhibits', label: 'Impounded Fleet & Exhibits', color: 'emerald', bg: 'bg-emerald-50/50' },
-{ key: 'acc_eru_999', label: '999 ERU' }
+  { key: 'acc_eru_999', label: '999 ERU' },
+  { key: 'acc_interop', label: 'Interop Gateway', color: 'red', bg: 'bg-red-50/50', interopOnly: true },
+  { key: 'interop_revoked', label: 'Interop Revoked', color: 'red', bg: 'bg-red-100/60', interopOnly: true }
 ];
 
 // 🟢 Enforces Force/File Number first, followed by Rank and Name
