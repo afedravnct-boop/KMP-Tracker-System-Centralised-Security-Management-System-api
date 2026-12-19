@@ -838,7 +838,6 @@ def update_user_access(
         )
         VALID_INTEROP_SCOPES = ("", "STATION", "DIVISION", "REGION", "KMP_ALL")
 
-        # 1. Hard OPSEC Floor: Charge Office terminals can NEVER receive Interop permissions
         if is_charge_office_account(target_user):
             attempted_co_interop = (
                 any(new_perms.get(k) is True for k in INTEROP_BOOL_KEYS if k != "interop_revoked")
@@ -853,7 +852,6 @@ def update_user_access(
                 new_perms.pop(k, None)
             new_perms.pop("interop_scope", None)
         else:
-            # Normalize interop_scope if supplied
             raw_new_scope = str(new_perms.get("interop_scope") or "").strip().upper()
             raw_old_scope = str(current_perms.get("interop_scope") or "").strip().upper()
             if raw_new_scope not in VALID_INTEROP_SCOPES:
@@ -870,7 +868,6 @@ def update_user_access(
                 any(bool(new_perms.get(k)) != bool(current_perms.get(k)) for k in INTEROP_BOOL_KEYS)
                 or raw_new_scope != raw_old_scope
             )
-
             if interop_changed:
                 actor_pos_u = (current_user.position or "").strip().upper()
                 can_manage_interop_perms = (
@@ -883,8 +880,6 @@ def update_user_access(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail="Security Violation: Only Super Admins, Assistant Super Admins, KMP High Command, KMP Admin, or KMP Commander CID can grant or modify Interoperability clearances.",
                     )
-
-                # Explicit audit trail for scope changes (boolean toggles are already audited above)
                 if raw_new_scope != raw_old_scope:
                     append_user_audit_event(
                         target_user,
@@ -896,6 +891,128 @@ def update_user_access(
         target_user.permissions = new_perms
         flag_modified(target_user, "permissions")
 
+    db.commit()
+    db.refresh(target_user)
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="UPDATE",
+        module="USER_ACCOUNTS",
+        target_id=clean_fnum,
+        changes_summary=f"{current_user.fnum} updated access/clearances for {clean_fnum}.",
+    )
+
+    return {
+        "status": "success",
+        "fnum": target_user.fnum,
+        "role": target_user.role,
+        "permissions": target_user.permissions,
+        "message": f"Access clearances updated for {clean_fnum}.",
+    }
+
+
+# 4B. BULK COLUMN CLEARANCE TOGGLE (SINGLE TRANSACTION)
+@router.put("/users/bulk-access")
+def bulk_update_user_access(
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    enforce_mutation_clearance(current_user)
+    delegation = verify_admin_delegation(current_user, db)
+    if not delegation["is_admin"]:
+        raise HTTPException(status_code=403, detail="Clearance Denied: Unauthorized for bulk clearance updates.")
+
+    perm_key = str(payload.get("perm_key") or "").strip()
+    new_val = bool(payload.get("value", False))
+    target_fnums = [str(f).strip().upper() for f in (payload.get("fnums") or []) if str(f).strip()]
+
+    if not perm_key or perm_key.startswith("_") or not target_fnums:
+        raise HTTPException(status_code=400, detail="Valid perm_key and non-empty fnums list are required.")
+
+    # High-privilege permission guards
+    if perm_key in {"global_open", "bypass_jurisdiction", "ai_hr_access", "ai_hr_confidential"} and new_val:
+        if not check_master_clearance(current_user):
+            raise HTTPException(status_code=403, detail=f"Security Violation: Master clearance required to grant '{perm_key}'.")
+
+    INTEROP_KEYS = {"acc_interop", "interop_access", "interop_dispatch", "interop_execute_disposal", "interop_portfolio_all", "interop_revoked"}
+    if perm_key in INTEROP_KEYS:
+        actor_pos_u = (current_user.position or "").strip().upper()
+        if not (check_master_clearance(current_user) or "KMP ADMIN" in actor_pos_u or ("KMP" in actor_pos_u and "COMMANDER" in actor_pos_u and "CID" in actor_pos_u)):
+            raise HTTPException(status_code=403, detail="Security Violation: Insufficient authority to bulk-modify Interoperability clearances.")
+
+    targets = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)).in_(target_fnums)).all()
+    actor_fnum = (current_user.fnum or "").strip().upper()
+    actor_tier = get_command_tier(current_user)
+    is_principal = "A/2408" in actor_fnum or actor_tier >= 5
+    now_iso = datetime.now(pytz.timezone("Africa/Nairobi")).isoformat()
+
+    updated, skipped = [], []
+    for target_user in targets:
+        try:
+            _enforce_target_jurisdiction(current_user, target_user, delegation)
+        except HTTPException:
+            skipped.append({"fnum": target_user.fnum, "reason": "outside_jurisdiction"})
+            continue
+
+        # Charge Office accounts can never receive Interop permissions
+        if is_charge_office_account(target_user) and perm_key in INTEROP_KEYS and perm_key != "interop_revoked" and new_val:
+            skipped.append({"fnum": target_user.fnum, "reason": "charge_office_interop_blocked"})
+            continue
+
+        perms = _parse_perms_dict(target_user)
+        locks = perms.get("_clearance_locks") if isinstance(perms.get("_clearance_locks"), dict) else {}
+        old_val = bool(perms.get(perm_key, False))
+
+        if old_val == new_val:
+            continue
+
+        if new_val:
+            lock_info = locks.get(perm_key)
+            if lock_info:
+                if ("A/2408" in str(lock_info.get("revoked_by_fnum", "")) and not is_principal) or (
+                    actor_tier < int(lock_info.get("tier", 0)) and not is_principal
+                ):
+                    skipped.append({"fnum": target_user.fnum, "reason": "superior_clearance_lock"})
+                    continue
+                locks.pop(perm_key, None)
+            append_user_audit_event(target_user, "PERMISSION_REINSTATED", actor_fnum, f"Bulk clearance '{perm_key}' enabled.")
+        else:
+            locks[perm_key] = {
+                "revoked_by_fnum": actor_fnum,
+                "revoked_by_name": current_user.name,
+                "tier": actor_tier,
+                "timestamp": now_iso,
+            }
+            append_user_audit_event(target_user, "PERMISSION_REVOKED", actor_fnum, f"Bulk clearance '{perm_key}' revoked.")
+
+        perms[perm_key] = new_val
+        perms["_clearance_locks"] = locks
+        target_user.permissions = perms
+        flag_modified(target_user, "permissions")
+        updated.append(target_user.fnum)
+
+    db.commit()
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="UPDATE",
+        module="USER_ACCOUNTS",
+        target_id=f"BULK_{perm_key}",
+        changes_summary=f"{actor_fnum} bulk-set '{perm_key}'={new_val} for {len(updated)} accounts (skipped: {len(skipped)}).",
+    )
+
+    return {
+        "status": "success",
+        "perm_key": perm_key,
+        "value": new_val,
+        "updated_count": len(updated),
+        "skipped_count": len(skipped),
+        "skipped": skipped,
+    }
 
 # 5. MANUAL DELEGATION TOGGLE ENDPOINT FOR COMMANDERS
 @router.post("/toggle-my-delegation")
