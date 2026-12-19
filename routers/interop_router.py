@@ -73,6 +73,21 @@ PROHIBITED_METADATA_KEYS = {
 
 PROSECUTABLE_ODPP_REF_TYPES = {"CRB", "TAR"}
 
+_INTEROP_UNIVERSAL_KILL_ACTIVE = False
+
+
+def _can_toggle_interop_kill(user) -> bool:
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    if role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"} or "A/2408" in fnum:
+        return True
+    if "KMP COMMANDER" in pos or "DEPUTY KMP COMMANDER" in pos:
+        return True
+    if "KMP" in pos and "CID" in pos:
+        return True
+    return False
+
 
 # ====================================================================
 # 1. ENVIRONMENT CONFIGURATION (NO HARDCODED SECRETS)
@@ -920,6 +935,11 @@ async def _dispatch_to_gateway(
 
 
 def _enforce_dispatch_access(db: Session, current_user, payload: CaseHandoffPayload) -> InteropAccess:
+    if _INTEROP_UNIVERSAL_KILL_ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="INTEROP UNIVERSAL KILL ACTIVE: All inter-agency dispatches are temporarily suspended by High Command.",
+        )
     access = resolve_interop_access(current_user)
     if not access.can_dispatch:
         raise HTTPException(
@@ -959,6 +979,8 @@ async def interop_health():
         },
         "mtls_required_for_callbacks": cfg["mtls_required"],
         "checked_at_eat": datetime.now(EAT_TZ).isoformat(timespec="seconds"),
+        "interop_enabled": cfg["interop_enabled"] and not _INTEROP_UNIVERSAL_KILL_ACTIVE,
+        "universal_kill_active": _INTEROP_UNIVERSAL_KILL_ACTIVE,
     }
 
 
@@ -977,6 +999,49 @@ def get_my_interop_access(current_user=Depends(get_current_user)):
         "region": getattr(current_user, "region", None),
         "division": getattr(current_user, "division", None),
         "station": getattr(current_user, "station", None),
+    }
+
+@router.get("/kill-switch/status")
+def get_interop_kill_status(current_user=Depends(get_current_user)):
+    if not _can_toggle_interop_kill(current_user):
+        raise HTTPException(status_code=403, detail="Insufficient clearance to view Interop Kill Switch.")
+    return {
+        "interop_kill_active": _INTEROP_UNIVERSAL_KILL_ACTIVE,
+        "checked_at_eat": datetime.now(EAT_TZ).isoformat(timespec="seconds"),
+    }
+
+
+@router.post("/kill-switch/toggle")
+def toggle_interop_kill_switch(
+    logs_db: Session = Depends(get_logs_db),
+    current_user=Depends(get_current_user),
+):
+    global _INTEROP_UNIVERSAL_KILL_ACTIVE
+    if not _can_toggle_interop_kill(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="SECURITY RESTRICTION: Only Super Admin, KMP Commander, or KMP CID can toggle the Universal Interop Kill Switch.",
+        )
+
+    _INTEROP_UNIVERSAL_KILL_ACTIVE = not _INTEROP_UNIVERSAL_KILL_ACTIVE
+    state_label = "KILLED" if _INTEROP_UNIVERSAL_KILL_ACTIVE else "RESTORED"
+
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=getattr(current_user, "fnum", "UNKNOWN"),
+        action_type="INTEROP_KILL_SWITCH",
+        module="INTEROP_GATEWAY",
+        target_id="UNIVERSAL",
+        changes_summary=f"Universal Interop Kill Switch set to {state_label} by {_officer_signature(current_user)}",
+    )
+
+    return {
+        "interop_kill_active": _INTEROP_UNIVERSAL_KILL_ACTIVE,
+        "message": (
+            "🛑 Interoperability KILLED globally across all external gateways."
+            if _INTEROP_UNIVERSAL_KILL_ACTIVE
+            else "✅ Interoperability global kill lifted."
+        ),
     }
 
 

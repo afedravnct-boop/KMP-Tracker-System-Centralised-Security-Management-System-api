@@ -880,6 +880,39 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     }
   }, [isHighCommandAiController]);
 
+const [interopKillActive, setInteropKillActive] = useState(false);
+const [loadingInteropKill, setLoadingInteropKill] = useState(false);
+
+const fetchInteropKillStatus = useCallback(async () => {
+  if (!hasValidSession() || !canManageInterop) return;
+  try {
+    const res = await authFetch('/api/v1/interop/kill-switch/status');
+    if (res && res.ok) {
+      const data = await res.json();
+      setInteropKillActive(Boolean(data.interop_kill_active));
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}, [canManageInterop]);
+
+const handleInteropUniversalKill = async () => {
+  if (!canManageInterop) return alert("SECURITY RESTRICTION: Only Super Admin, KMP Commander, or KMP CID can toggle the Interop Kill Switch.");
+  setLoadingInteropKill(true);
+  try {
+    const res = await authFetch('/api/v1/interop/kill-switch/toggle', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || 'Failed to toggle Interop Kill Switch.');
+    setInteropKillActive(Boolean(data.interop_kill_active));
+    alert(data.message || (data.interop_kill_active ? '🛑 Interoperability KILLED globally.' : '✅ Interoperability restored.'));
+  } catch (err) {
+    alert(`❌ ${err.message}`);
+  } finally {
+    setLoadingInteropKill(false);
+  }
+};
+
+
   const handleKillSwitchToggle = async (scope = 'GLOBAL') => {
     if (isReadOnlyObserver) return alert("SECURITY RESTRICTION: Read-only clearance does not permit toggling the AI database kill switch.");
     if (scope === 'UNIVERSAL' && !isPrincipalSuperAdmin) {
@@ -1681,6 +1714,24 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
             </button>
           )}
 
+{canManageInterop && (
+  <button
+    type="button"
+    onClick={handleInteropUniversalKill}
+    disabled={loadingInteropKill}
+    title="Super Admin / KMP Commander / KMP CID: Kill or Restore Interoperability across all external systems"
+    className={`h-7 font-extrabold px-2.5 py-1 rounded-md text-[11px] flex items-center transition cursor-pointer border whitespace-nowrap ${
+      interopKillActive
+        ? 'bg-amber-950 border-amber-500 text-amber-200 animate-pulse'
+        : 'bg-red-950/60 border-red-500 text-red-200 hover:bg-red-900'
+    }`}
+  >
+    <Power size={12} className="mr-1.5" />
+    {interopKillActive ? 'Lift Interop Kill' : 'Universal Interop Kill'}
+  </button>
+)}
+
+
           {isPrincipalSuperAdmin && !isReadOnlyObserver && (
             <button
               type="button"
@@ -1855,7 +1906,7 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                     <tr>
                       <th className="p-2.5 text-left md:sticky md:left-0 z-20 bg-slate-100 dark:bg-slate-950 text-blue-900 dark:text-blue-100 w-[240px] min-w-[240px]">Officer Details</th>
                       <th className="p-2.5 text-center md:sticky md:left-[240px] z-20 bg-slate-100 dark:bg-slate-950 text-blue-900 dark:text-blue-100 w-[120px] min-w-[120px]">Administrative Tier</th>
-                      <th className="p-2.5 text-center md:sticky md:left-[360px] z-20 bg-slate-100 dark:bg-slate-950 text-blue-900 dark:text-blue-100 w-[100px] min-w-[100px]">Quick Actions</th>
+                      <th className="p-2.5 text-center md:sticky md:left-[360px] z-20 bg-slate-100 dark:bg-slate-950 text-blue-900 dark:text-blue-100 w-[130px] min-w-[130px]">Quick Actions</th>
                       {visibleMatrixCols.map((col, idx) => {
                         const allChecked = filteredSystemUsers.length > 0 && filteredSystemUsers.every(u => {
                           const r = (u.role || '').toUpperCase();
@@ -1865,7 +1916,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                           if (col.key === 'interop_revoked') return Boolean(p[col.key]);
                           return p[col.key] !== false && (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key]));
                         });
-
 
                         return (
                           <th key={idx} className="p-2 border-l border-slate-300 dark:border-slate-800 bg-slate-100 dark:bg-slate-950 w-20 min-w-[80px] align-middle">
@@ -1887,7 +1937,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                         );
                       })}
                     </tr>
-
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-medium text-slate-700 dark:text-slate-300">
                     {filteredSystemUsers.map(u => {
@@ -1911,7 +1960,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                           <td className="p-2.5 text-center md:sticky md:left-[240px] z-10 bg-white dark:bg-slate-900 w-[120px] min-w-[120px]">
                             <select value={u.role || 'USER'} onChange={(e) => handleRoleTierChange(u.fnum, e.target.value)} disabled={isSelf || !canModifyThisUser || isReadOnlyObserver} className="border border-slate-300 dark:border-slate-700 rounded-md px-1.5 py-1 font-bold outline-none uppercase text-[10px] w-full truncate bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200 disabled:opacity-50">
                               <option value="USER">USER</option>
-                               
                               <option value="CHARGE_OFFICE">CHARGE OFFICE</option>
                               <option value="STATION_USER">STATION USER</option>
                               <option value="STATION_ADMIN">STN ADMIN</option>
@@ -1927,22 +1975,20 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                               <option value="SUPER_ADMIN">SUPER ADMIN</option>
                             </select>
                           </td>
-                          <td className="p-2.5 text-center md:sticky md:left-[360px] z-10 bg-white dark:bg-slate-900 w-[100px] min-w-[100px]">
+                          <td className="p-2.5 text-center md:sticky md:left-[360px] z-10 bg-white dark:bg-slate-900 w-[130px] min-w-[130px]">
                             <div className="flex items-center justify-center space-x-1">
                               {canModifyThisUser && !isReadOnlyObserver && (
                                 <>
-                                  <button onClick={() => handleBulkMatrixAction(u.fnum, true)} title="Check All" className="p-1 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-pointer"><CheckSquare size={12} /></button>
-                                  <button onClick={() => handleBulkMatrixAction(u.fnum, false)} title="Uncheck All" className="p-1 rounded bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 cursor-pointer"><Square size={12} /></button>
+                                  <button type="button" onClick={() => handleBulkMatrixAction(u.fnum, true)} title="Check All" className="p-1 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 cursor-pointer"><CheckSquare size={12} /></button>
+                                  <button type="button" onClick={() => handleBulkMatrixAction(u.fnum, false)} title="Uncheck All" className="p-1 rounded bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 cursor-pointer"><Square size={12} /></button>
                                   {u.fnum !== 'A/2408' && (
-                                    <button onClick={() => handleRevokeAccessCompletely(u.fnum, u.name)} title="Revoke Access (Move to Vault)" className="p-1 rounded bg-rose-50 text-rose-700 border border-rose-300 cursor-pointer"><XCircle size={12} /></button>
+                                    <button type="button" onClick={() => handleRevokeAccessCompletely(u.fnum, u.name)} title="Revoke Access (Move to Vault)" className="p-1 rounded bg-rose-50 text-rose-700 border border-rose-300 cursor-pointer"><XCircle size={12} /></button>
                                   )}
                                 </>
                               )}
                               {isSuperAdmin && !isReadOnlyObserver && (
-                                <button onClick={() => handleForcePassword(u.fnum, u.name)} title="Force Password" className="p-1 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 cursor-pointer"><KeyRound size={12} /></button>
+                                <button type="button" onClick={() => handleForcePassword(u.fnum, u.name)} title="Force Password" className="p-1 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 cursor-pointer"><KeyRound size={12} /></button>
                               )}
-                            </div>
-                          </td>
                               {canManageInterop && !isChargeOfficeAccount(u) && !isSelf && (
                                 <button
                                   type="button"
@@ -1957,7 +2003,8 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                                   <Power size={12} />
                                 </button>
                               )}
-
+                            </div>
+                          </td>
                           {visibleMatrixCols.map((col, idx) => {
                             const isObserverCol = col.key === 'global_observer';
                             const isOpenCol = col.key === 'global_open';
@@ -1982,7 +2029,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                               : col.key === 'interop_revoked'
                                 ? Boolean(p[col.key])
                                 : (p[col.key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key])) : false);
-
 
                             return (
                               <td key={idx} className="p-2 text-center border-l border-slate-100 dark:border-slate-800 w-20 min-w-[80px]">
@@ -2037,13 +2083,13 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                         </button>
                         
                         {!isReadOnlyObserver && (
-                          <button onClick={() => handleRegrantAccess(u.fnum, u.name)} className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-bold text-[10px] shadow-sm flex items-center inline-flex transition cursor-pointer">
+                          <button type="button" onClick={() => handleRegrantAccess(u.fnum, u.name)} className="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-bold text-[10px] shadow-sm flex items-center inline-flex transition cursor-pointer">
                             <Unlock size={12} className="mr-1.5"/> Restore
                           </button>
                         )}
                         
                         {isSuperAdmin && !isReadOnlyObserver ? (
-                          <button onClick={() => handlePermanentDelete(u.fnum, u.name)} className="bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-lg font-bold text-[10px] shadow-sm flex items-center inline-flex transition cursor-pointer">
+                          <button type="button" onClick={() => handlePermanentDelete(u.fnum, u.name)} className="bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-lg font-bold text-[10px] shadow-sm flex items-center inline-flex transition cursor-pointer">
                             <Trash2 size={12} className="mr-1.5"/> Purge
                           </button>
                         ) : (
@@ -2063,6 +2109,7 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
           )}
         </div>
       )}
+
 
       {activeTab === 'roster' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-xs border border-slate-200 dark:border-slate-800 overflow-hidden w-full">

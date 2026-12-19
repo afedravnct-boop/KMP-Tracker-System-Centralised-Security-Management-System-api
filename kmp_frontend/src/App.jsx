@@ -39,7 +39,9 @@ import LoginScreen from './Login';
 import ChargeOfficeHandover from './ChargeOfficeHandover';
 import DeskConfirmationGate from './DeskConfirmationGate';
 import Eru999 from './Eru999';
+import InteropGateway from './components/InteropCasePanel';
 import ExportIntegrityVerifier from './components/ExportIntegrityVerifier';
+import InteropHubPage from './components/InteropHubPage';
 
 
 import { isStationEquivalent, checkClearance, isChargeOfficeAccount, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
@@ -306,6 +308,15 @@ const matchesStationOrSubPost = (msgStation, userStation) => {
   return a === b || a.includes(b) || b.includes(a);
 };
 
+const canAccessInterop = (user) => {
+  if (!user || isChargeOfficeAccount(user)) return false;
+  if (user?.permissions?.interop_revoked === true) return false;
+  return checkClearance(
+    user,
+    'acc_interop',
+    ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(String(user?.role || '').toUpperCase())
+  );
+};
 
 const CHARGE_OFFICE_ALLOWED_PAGES = new Set([
   'charge_office_handover',
@@ -539,6 +550,18 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Charge Office Handover</h3>
               <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">SD shift handover &amp; takeover log.</p>
+            </div>
+          </div>
+        )}
+
+        {canAccessInterop(currentUser) && (
+          <div onClick={() => setCurrentPage('interop')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-sky-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-sky-400 dark:hover:border-sky-500 dark:hover:bg-slate-800 group">
+            <div className="w-8 h-8 rounded-full bg-sky-50 dark:bg-sky-500/20 text-sky-600 dark:text-sky-400 flex items-center justify-center mr-2.5 group-hover:bg-sky-600 group-hover:text-white transition-all shrink-0">
+              <Globe size={12} />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Interoperability</h3>
+              <p className="text-[10px] text-slate-500 dark:text-sky-200/70 font-medium mt-0.5 leading-snug truncate">CRMS, CID, ODPP &amp; ECCMIS routing.</p>
             </div>
           </div>
         )}
@@ -1657,6 +1680,11 @@ const DashboardLayout = ({
       name: 'Charge Office Handover',
       id: 'charge_office_handover',
       icon: <Shield size={20} className="text-amber-400" />
+    } : null,
+    !isCOUser && canAccessInterop(currentUser) ? {
+      name: 'Interoperability',
+      id: 'interop',
+      icon: <Globe size={20} className="text-sky-400" />
     } : null
   ].filter(Boolean).filter((item) => !isCOUser || CHARGE_OFFICE_ALLOWED_PAGES.has(item.id));
 
@@ -2433,15 +2461,21 @@ if (forceReload) {
       fetchInFlightRef.current = true;
       try {
         const isCO = isChargeOfficeAccount(currentUser);
+        const needsNominalRoll = !isCO && ['nominal-roll', 'analytics'].includes(currentPage);
+        const needsStories = !isCO && ['success', 'stories', 'analytics'].includes(currentPage);
+        const needsEstablishments = !isCO && currentPage === 'establishments';
+        const needsDocs = !isCO && currentPage === 'reports_hub';
+        const needsStats = ['statistics', 'analytics'].includes(currentPage);
+
         const [resUsers, resStats, resStories, resEst, resNom, resArc, resCommsPing, resDocs] = await Promise.all([
           authFetch('/api/v1/users', { signal: controller.signal }).catch(() => null),
-          authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null),
-          isCO ? Promise.resolve(null) : authFetch('/api/v1/stories', { signal: controller.signal }).catch(() => null),
-          isCO ? Promise.resolve(null) : authFetch('/api/v1/establishments', { signal: controller.signal }).catch(() => null),
-          isCO ? Promise.resolve(null) : authFetch('/api/v1/nominal-roll', { signal: controller.signal }).catch(() => null),
-          isCO ? Promise.resolve(null) : authFetch('/api/v1/nominal-roll-archive', { signal: controller.signal }).catch(() => null),
+          needsStats ? authFetch('/api/v1/stats', { signal: controller.signal }).catch(() => null) : Promise.resolve(null),
+          needsStories ? authFetch('/api/v1/stories', { signal: controller.signal }).catch(() => null) : Promise.resolve(null),
+          needsEstablishments ? authFetch('/api/v1/establishments', { signal: controller.signal }).catch(() => null) : Promise.resolve(null),
+          needsNominalRoll ? authFetch('/api/v1/nominal-roll', { signal: controller.signal }).catch(() => null) : Promise.resolve(null),
+          needsNominalRoll ? authFetch('/api/v1/nominal-roll-archive', { signal: controller.signal }).catch(() => null) : Promise.resolve(null),
           authFetch('/api/v1/communications/ping-unread', { signal: controller.signal }).catch(() => null),
-          isCO ? Promise.resolve(null) : authFetch('/api/v1/general-documents', { signal: controller.signal }).catch(() => null)
+          needsDocs ? authFetch('/api/v1/general-documents', { signal: controller.signal }).catch(() => null) : Promise.resolve(null)
         ]);
 
 
@@ -2559,8 +2593,7 @@ if (forceReload) {
       clearInterval(pollingInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [currentUser?.fnum, currentUser?.is_desk_verified, isInitializing, sessionReloadTick]);
-
+  }, [currentUser?.fnum, currentUser?.is_desk_verified, isInitializing, sessionReloadTick, currentPage]);
 
   const handleSecureLogout = async () => {
     try {
@@ -2700,7 +2733,6 @@ if (forceReload) {
     }
 
     const canViewGlobal = canViewGlobalJurisdiction(currentUser);
-
 
     switch (currentPage) {
       case 'home':  
@@ -2902,7 +2934,6 @@ if (forceReload) {
           <HomeDashboard currentUser={currentUser} setCurrentPage={handlePageChange} />
         );
 
-
       case 'ai_console':
         return checkClearance(currentUser, 'acc_ai', false) ? (
           <ErrorBoundary>
@@ -3052,7 +3083,6 @@ if (forceReload) {
           />
         );
 
-
       case 'eru_999':
         return checkClearance(currentUser, 'acc_eru_999', true) ? (
           <ErrorBoundary>
@@ -3073,6 +3103,26 @@ if (forceReload) {
           />
         );
 
+      case 'interop':
+        return canAccessInterop(currentUser) ? (
+          <ErrorBoundary>
+            <InteropHubPage
+              currentUser={currentUser}
+              isReadOnlyObserver={isReadOnlyObserver}
+              setCurrentPage={handlePageChange}
+            />
+          </ErrorBoundary>
+        ) : (
+          <HomeDashboard
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
+            onMasterExport={handleMasterExport}
+            onViewConsolidated={handleViewConsolidated}
+            adminCommsData={adminCommsData}
+            onAcknowledgeComm={handleAcknowledgeComm}
+            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
+          />
+        );
 
       default:  
         return (
