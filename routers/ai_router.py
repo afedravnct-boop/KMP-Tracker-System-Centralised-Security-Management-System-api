@@ -36,12 +36,81 @@ except ImportError:
 
 router = APIRouter(prefix="/api/v1/ai", tags=["Tactical AI Console"])
 
-# Fast, valid Gemini models ordered by speed & reliability
-CANDIDATE_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
-    "gemini-3.8-flash-lite",
-]
+_RETRYABLE_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
+_RETRYABLE_PHRASES = (
+    "NOT_FOUND",
+    "RESOURCE_EXHAUSTED",
+    "UNAVAILABLE",
+    "OVERLOADED",
+    "INTERNAL",
+    "ABORTED",
+    "DEADLINE_EXCEEDED",
+    "TIMED OUT",
+    "TIMEOUT",
+    "TEMPORARILY UNAVAILABLE",
+    "CONNECTION RESET",
+    "CONNECTION ABORTED",
+)
+
+
+def _get_candidate_models() -> List[str]:
+    env_primary = (os.getenv("GEMINI_MODEL") or "").strip()
+    env_fallbacks = [
+        m.strip()
+        for m in (os.getenv("GEMINI_FALLBACK_MODELS") or "").split(",")
+        if m.strip()
+    ]
+    defaults = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    ordered = ([env_primary] if env_primary else []) + env_fallbacks + defaults
+
+    seen = set()
+    result = []
+    for model_name in ordered:
+        clean = model_name.removeprefix("models/").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            result.append(clean)
+    return result
+
+
+def _is_retryable_model_error(err: Exception) -> bool:
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+    if isinstance(code, int) and code in _RETRYABLE_STATUS_CODES:
+        return True
+
+    msg = str(err).upper()
+    if any(k in msg for k in ("401", "403", "PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT")):
+        return False
+
+    if any(phrase in msg for phrase in _RETRYABLE_PHRASES):
+        return True
+
+    return bool(re.search(r"\b(404|408|429|500|502|503|504)\b", msg))
+
+
+def _generate_content_with_fallback(
+    client: genai.Client,
+    contents: Any,
+    system_instruction: str,
+    tools: Optional[list] = None,
+):
+    cfg = _make_gen_config(system_instruction, tools=tools)
+    last_err = None
+    for model_name in _get_candidate_models():
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=cfg,
+            )
+            if resp is not None:
+                return resp, model_name
+        except Exception as err:
+            last_err = err
+            if not _is_retryable_model_error(err):
+                raise
+    raise RuntimeError(f"All configured Gemini models failed: {last_err}")
+
 
 MANUAL_KEYWORDS = (
     "how do i", "how to", "where is", "what is", "guide", "manual", "steps",
@@ -824,22 +893,11 @@ async def verify_client_diagnosis(
             "Return: 1. Assessment (VALID, PLAUSIBLE, or FALSE POSITIVE), 2. Technical reasoning, 3. Recommended fix."
         )
 
-        response, last_exception = None, None
-        for m in CANDIDATE_MODELS:
-            try:
-                response = client.models.generate_content(
-                    model=m,
-                    contents=verification_prompt,
-                    config=_make_gen_config("You are a strict technical auditor for law enforcement IT infrastructure. Be concise and precise."),
-                )
-                if response:
-                    break
-            except Exception as mod_err:
-                last_exception = mod_err
-                continue
-
-        if not response:
-            raise Exception(f"All AI audit models busy: {str(last_exception)}")
+        response, _ = _generate_content_with_fallback(
+            client=client,
+            contents=verification_prompt,
+            system_instruction="You are a strict technical auditor for law enforcement IT infrastructure. Be concise and precise.",
+        )
 
         record_neon_activity(
             logs_db=logs_db,
@@ -907,22 +965,11 @@ async def process_public_tactical_query(
         full_prompt = f"{retrieved_docs}\n\n{payload.prompt}" if retrieved_docs else payload.prompt
         contents = _build_conversation_contents(history, full_prompt)
 
-        response, used_model, last_exception = None, None, None
-        for m in CANDIDATE_MODELS:
-            try:
-                response = client.models.generate_content(
-                    model=m,
-                    contents=contents,
-                    config=_make_gen_config(system_rules),
-                )
-                used_model = m
-                break
-            except Exception as mod_err:
-                last_exception = mod_err
-                continue
-
-        if not response:
-            raise Exception(f"All Google AI servers are temporarily busy: {str(last_exception)}")
+        response, used_model = _generate_content_with_fallback(
+            client=client,
+            contents=contents,
+            system_instruction=system_rules,
+        )
 
         raw_text = response.text if hasattr(response, "text") else str(response)
         clean_reply, followups = _extract_suggested_followups(raw_text)
@@ -1009,22 +1056,12 @@ async def process_tactical_query(
         file_mime = file.content_type if file else None
         contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
 
-        response, used_model, last_exception = None, None, None
-        for m in CANDIDATE_MODELS:
-            try:
-                response = client.models.generate_content(
-                    model=m,
-                    contents=contents,
-                    config=_make_gen_config(system_rules, tools=tools_list),
-                )
-                used_model = m
-                break
-            except Exception as mod_err:
-                last_exception = mod_err
-                continue
-
-        if not response:
-            raise Exception(f"All Google AI servers are temporarily busy: {str(last_exception)}")
+        response, used_model = _generate_content_with_fallback(
+            client=client,
+            contents=contents,
+            system_instruction=system_rules,
+            tools=tools_list,
+        )
 
         raw_text = response.text if hasattr(response, "text") else str(response)
         clean_reply, followups = _extract_suggested_followups(raw_text)
@@ -1145,7 +1182,7 @@ async def stream_tactical_query(
         contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
         gen_config = _make_gen_config(system_rules, tools=tools_list)
 
-        for m in CANDIDATE_MODELS:
+        for m in _get_candidate_models():
             try:
                 stream = client.models.generate_content_stream(
                     model=m,
@@ -1161,7 +1198,7 @@ async def stream_tactical_query(
                 break
             except Exception as err:
                 last_err = err
-                if full_reply:
+                if full_reply or not _is_retryable_model_error(err):
                     break
                 continue
 
@@ -1256,19 +1293,15 @@ def process_and_diagnose_crash_bg(payload: CrashTelemetryPayload, fnum_val: str)
 
         if api_key and (payload.console_logs or payload.network_errors):
             client = _make_genai_client(api_key)
-            for m in CANDIDATE_MODELS:
-                try:
-                    response = client.models.generate_content(
-                        model=m,
-                        contents=prompt,
-                        config=_make_gen_config("You are the KMP System Diagnostic AI. Return only the requested report concisely."),
-                    )
-                    if response:
-                        ai_diagnosis = response.text if hasattr(response, "text") else str(response)
-                        break
-                except Exception as ai_err:
-                    print(f"AI Auto-Diagnosis failed on {m}: {ai_err}")
-                    continue
+            try:
+                response, _ = _generate_content_with_fallback(
+                    client=client,
+                    contents=prompt,
+                    system_instruction="You are the KMP System Diagnostic AI. Return only the requested report concisely.",
+                )
+                ai_diagnosis = response.text if hasattr(response, "text") else str(response)
+            except Exception as ai_err:
+                print(f"AI Auto-Diagnosis failed: {ai_err}")
 
         try:
             LogModel = getattr(models, "AI_Command_Logs", getattr(models, "AICommandLogs", None))
