@@ -10,6 +10,8 @@ import { authFetch, hasValidSession } from './api';
 
 import AuditLogDossierModal from './AuditLogDossierModal';
 import AccountActivityHistoryTab from './AccountActivityHistoryTab';
+import ExportIntegrityVerifier from './components/ExportIntegrityVerifier';
+
 
 import { 
   HRModificationModal, LockdownMatrixModal, RevocationModal, ToggleSwitch 
@@ -1832,6 +1834,19 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
           <Activity className="w-3.5 h-3.5 shrink-0" /> Account History
         </button>
 
+<button
+  type="button"
+  onClick={() => setActiveTab('forensics')}
+  className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+    activeTab === 'forensics'
+      ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-sky-500 text-sky-700 dark:text-sky-400 shadow-inner'
+      : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+  }`}
+>
+  <Shield className="w-3.5 h-3.5 shrink-0" /> Forensic Verifier
+</button>
+
+
         <button
           type="button"
           onClick={() => setActiveTab('resets')}
@@ -2262,6 +2277,12 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
       )}
 
       {activeTab === 'account-activity' && <AccountActivityHistoryTab />}
+
+{activeTab === 'forensics' && (
+  <ExportIntegrityVerifier
+    currentUser={currentUser}
+  />
+)}
 
       {activeTab === 'resets' && (  
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-xs border border-red-200 dark:border-red-900/50 overflow-hidden w-full">

@@ -1790,6 +1790,20 @@ const DashboardLayout = ({
               </div>
             )}
 
+{sidebarOpen && checkClearance(currentUser, 'acc_approvals', ['ADMIN', 'SUPER_ADMIN', 'RPC', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser?.role) || currentUser?.permissions?.system_admin) && (
+  <div className="px-4 space-y-3 min-w-max">
+    <div className={`rounded-lg p-3 transition-colors space-y-2 ${['approvals', 'export_integrity'].includes(currentPage) ? 'bg-slate-700 border border-slate-600' : 'bg-slate-800'}`}>
+      <div className="text-sm font-bold mb-2 flex items-center"><UserPlus size={16} className="mr-2"/> Access & Approvals</div>
+      <button onClick={() => setCurrentPage('approvals')} className={`w-full text-xs py-3 rounded transition font-medium cursor-pointer ${currentPage === 'approvals' ? 'bg-green-600 text-white' : 'bg-slate-300 hover:bg-slate-600 text-slate-900 hover:text-white'}`}>
+        All Access Approvals & Logs
+      </button>
+      <button onClick={() => setCurrentPage('export_integrity')} className={`w-full text-xs py-2.5 rounded transition font-medium cursor-pointer flex items-center justify-center gap-1.5 ${currentPage === 'export_integrity' ? 'bg-sky-600 text-white' : 'bg-slate-900 hover:bg-slate-700 text-sky-300 border border-sky-800'}`}>
+        <Shield size={14} /> Export Forensic Verifier
+      </button>
+    </div>
+  </div>
+)}
+
             {sidebarOpen && checkClearance(currentUser, 'acc_online', true) && (
               <div className="rounded-lg p-4 bg-slate-800 mx-4 mt-3">
                 <button

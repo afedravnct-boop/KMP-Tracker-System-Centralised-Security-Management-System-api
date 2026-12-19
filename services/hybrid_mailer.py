@@ -3,6 +3,8 @@ import asyncio
 import os
 import re
 import smtplib
+import socket
+import ssl
 import threading
 from email.message import EmailMessage
 from typing import List, Optional, Union
@@ -22,6 +24,35 @@ def _first_env(*keys: str, default: str = "") -> str:
 def strip_html(html_str: str) -> str:
     clean = re.sub(r"<.*?>", " ", str(html_str or ""))
     return re.sub(r"\s+", " ", clean).strip()
+
+
+def _create_ipv4_socket(host: str, port: int, timeout: float) -> socket.socket:
+    """Forces IPv4 resolution so Render containers don't fail on unreachable IPv6 routes."""
+    last_err = None
+    for res in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+        af, socktype, proto, _, sa = res
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(timeout)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            if sock:
+                sock.close()
+    raise last_err or OSError(f"Could not resolve IPv4 address for {host}:{port}")
+
+
+class _IPv4SMTP(smtplib.SMTP):
+    def _get_socket(self, host, port, timeout):
+        return _create_ipv4_socket(host, port, timeout)
+
+
+class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+    def _get_socket(self, host, port, timeout):
+        sock = _create_ipv4_socket(host, port, timeout)
+        return self.context.wrap_socket(sock, server_hostname=self._host)
 
 
 def build_smtp_config() -> ConnectionConfig:
@@ -97,6 +128,31 @@ def _send_via_resend_sync(
     return "RESEND_API"
 
 
+def _send_via_gmail_relay_sync(
+    recipient: str,
+    subject: str,
+    text_body: str,
+    html_body: Optional[str] = None,
+) -> Optional[str]:
+    """HTTPS fallback (port 443) via Google Apps Script / Gmail webhook when SMTP ports are blocked."""
+    relay_url = _first_env("GMAIL_RELAY_URL")
+    if not relay_url:
+        return None
+
+    relay_secret = _first_env("GMAIL_RELAY_SECRET")
+    payload = {
+        "secret": relay_secret,
+        "to": recipient,
+        "subject": subject,
+        "text": text_body or strip_html(html_body or ""),
+        "html": html_body or "",
+    }
+    with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+        resp = client.post(relay_url, json=payload)
+        resp.raise_for_status()
+    return "GMAIL_HTTPS_RELAY"
+
+
 def _send_via_smtp_sync(
     recipient: str,
     subject: str,
@@ -113,6 +169,7 @@ def _send_via_smtp_sync(
     smtp_from = smtp_user if (not raw_from or raw_from.lower().endswith("@resend.dev")) else raw_from
     preferred_port = int(_first_env("MAIL_PORT", "SMTP_PORT", default="465"))
     ports_to_try = [preferred_port, 587 if preferred_port == 465 else 465]
+    tls_context = ssl.create_default_context()
 
     last_err = None
     for port in ports_to_try:
@@ -126,13 +183,14 @@ def _send_via_smtp_sync(
                 msg.add_alternative(html_body, subtype="html")
 
             if port == 465:
-                with smtplib.SMTP_SSL(smtp_host, port, timeout=15) as server:
+                with _IPv4SMTP_SSL(smtp_host, port, timeout=15, context=tls_context) as server:
                     server.login(smtp_user, smtp_pass)
                     server.send_message(msg)
             else:
-                with smtplib.SMTP(smtp_host, port, timeout=15) as server:
+                with _IPv4SMTP(smtp_host, port, timeout=15) as server:
                     server.ehlo()
-                    server.starttls()
+                    server.starttls(context=tls_context)
+                    server.ehlo()
                     server.login(smtp_user, smtp_pass)
                     server.send_message(msg)
             return f"GMAIL_SMTP:{port}" if "gmail.com" in smtp_host.lower() else f"SMTP:{port}"
@@ -150,7 +208,7 @@ def send_email_sync(
     text_body: str = "",
     html_body: Optional[str] = None,
 ) -> Optional[str]:
-    """Sends a single email via Resend API first, falling back to Gmail SMTP (465/587)."""
+    """Sends via Resend API first, falling back to Gmail HTTPS Relay and IPv4 Gmail SMTP (465/587)."""
     recipient = (to_email or "").strip()
     if not recipient or "@" not in recipient:
         return None
@@ -167,7 +225,15 @@ def send_email_sync(
         except Exception as exc:
             tried_resend = True
             last_exc = exc
-            print(f"⚠️ Resend failed for {recipient}, falling back to SMTP: {exc}")
+            print(f"⚠️ Resend failed for {recipient}, falling back to Gmail: {exc}")
+
+    try:
+        via = _send_via_gmail_relay_sync(recipient, subject, text_body, html_body)
+        if via:
+            return via
+    except Exception as exc:
+        last_exc = exc
+        print(f"⚠️ Gmail HTTPS relay failed for {recipient}, falling back to SMTP: {exc}")
 
     try:
         via = _send_via_smtp_sync(recipient, subject, text_body, html_body)

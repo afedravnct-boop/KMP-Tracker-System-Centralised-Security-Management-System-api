@@ -1712,6 +1712,29 @@ async def get_case_interop_status(
     exhibits = _find_matching_exhibits(db, link)
     return _serialize_case_link(link, recent_txs=recent_txs, exhibits=exhibits, access=access)
 
+def _normalize_interop_region(val: Optional[str]) -> str:
+    raw = str(val or "").strip().upper()
+    if raw in {"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"}:
+        return "KMP HEADQUARTERS"
+    if raw in {"NAGURU", "POLICE HQ", "UPF HQ"}:
+        return "POLICE HEADQUARTERS"
+    return raw
+
+
+def _normalize_interop_station(val: Optional[str]) -> str:
+    raw = str(val or "").strip().upper()
+    cleaned = re.sub(
+        r"\b(POLICE\s+STATION|POL\s+STN|P/STN|DIVISION|DIV)\b",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned in {"OLD KLA", "OK", "OLD K", "O/K"}:
+        return "OLD KAMPALA"
+    return cleaned or raw
+
+
 def _expand_interop_station_variants(station_val: str) -> List[str]:
     raw = str(station_val or "").strip().upper()
     norm = _normalize_interop_station(raw)
@@ -1719,21 +1742,11 @@ def _expand_interop_station_variants(station_val: str) -> List[str]:
 
     aliases = {
         "OLD KAMPALA": {
-            "OLD KAMPALA",
-            "OLD KLA",
-            "OK",
-            "OLD K",
-            "O/K",
-            "OLD KAMPALA DIVISION",
-            "OLD KAMPALA POLICE STATION",
+            "OLD KAMPALA", "OLD KLA", "OK", "OLD K", "O/K",
+            "OLD KAMPALA DIVISION", "OLD KAMPALA POLICE STATION",
         },
-        "KAWEMPE": {
-            "KAWEMPE",
-            "KAWEMPE POLICE STATION",
-            "KAWEMPE DIVISION",
-        },
+        "KAWEMPE": {"KAWEMPE", "KAWEMPE POLICE STATION", "KAWEMPE DIVISION"},
     }
-
     for canonical, group in aliases.items():
         if raw in group or norm == canonical:
             variants.update(group)
@@ -1753,8 +1766,84 @@ def _expand_interop_station_variants(station_val: str) -> List[str]:
                 expanded.add(v[: -len(suffix)].strip())
             else:
                 expanded.add(f"{v}{suffix}")
-
     return [v for v in expanded if v]
+
+
+@router.get("/hierarchy")
+def get_interop_hierarchy(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Returns server-scoped Region -> Division -> Station/Post hierarchy for the Interop Gateway."""
+    access = resolve_interop_access(current_user)
+    is_global = access.scope in {"GLOBAL", "ALL", "KMP_ALL"}
+    user_reg = _normalize_interop_region(getattr(current_user, "region", ""))
+    user_div = str(getattr(current_user, "division", "") or "").strip().upper()
+    user_stn = _normalize_interop_station(getattr(current_user, "station", ""))
+
+    # region -> division -> set(stations)
+    tree: Dict[str, Dict[str, set]] = {}
+
+    def _add(reg_val: Optional[str], div_val: Optional[str], stn_val: Optional[str]):
+        r = _normalize_interop_region(reg_val)
+        s = _normalize_interop_station(stn_val)
+        d = str(div_val or "").strip().upper() or s
+        if not r or not s or s in {"ALL", "ALL STATIONS", "N/A", "NONE", "NIL"}:
+            return
+        if not is_global:
+            if user_reg and r != user_reg:
+                return
+            if access.scope == "DIVISION" and user_div and d != user_div and s != user_div:
+                return
+            if access.scope == "STATION" and user_stn and s != user_stn:
+                return
+        tree.setdefault(r, {}).setdefault(d, set()).add(s)
+
+    # 1. Primary source: Establishments
+    EstModel = getattr(models, "Establishments", None)
+    if EstModel:
+        for row in db.query(EstModel).all():
+            r = getattr(row, "region", None)
+            d = getattr(row, "division", None)
+            for field in ("station", "sub_station", "post"):
+                val = getattr(row, field, None)
+                if val:
+                    _add(r, d, val)
+
+    # 2. Merge active Crime_Reports stations so every logged case is reachable
+    Report = getattr(models, "Crime_Reports", None)
+    if Report:
+        rep_rows = (
+            db.query(Report.region, Report.station)
+            .filter(Report.region.isnot(None), Report.station.isnot(None))
+            .distinct()
+            .all()
+        )
+        for r, s in rep_rows:
+            _add(r, None, s)
+
+    # 3. Ensure caller's own station is always present
+    if user_reg and user_stn:
+        _add(user_reg, user_div or user_stn, user_stn)
+
+    regions = sorted(tree.keys())
+    hierarchy = {
+        r: {d: sorted(stns) for d, stns in sorted(divs.items())}
+        for r, divs in sorted(tree.items())
+    }
+    divisions_by_region = {r: sorted(divs.keys()) for r, divs in hierarchy.items()}
+    stations_by_region = {
+        r: sorted({s for stns in divs.values() for s in stns})
+        for r, divs in hierarchy.items()
+    }
+
+    return {
+        "scope": access.scope,
+        "regions": regions,
+        "hierarchy": hierarchy,
+        "divisions_by_region": divisions_by_region,
+        "stations_by_region": stations_by_region,
+    }
 
 
 @router.get("/station-cases")
@@ -1788,7 +1877,7 @@ def get_interop_station_cases(
             reg_variants.update({"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"})
         q = q.filter(func.upper(func.trim(Report.region)).in_(list(reg_variants)))
 
-    if access.scope not in {"GLOBAL", "ALL"} and getattr(current_user, "region", None):
+    if access.scope not in {"GLOBAL", "ALL", "KMP_ALL"} and getattr(current_user, "region", None):
         user_reg = _normalize_interop_region(current_user.region)
         q = q.filter(func.upper(func.trim(Report.region)) == user_reg)
 
@@ -1806,51 +1895,3 @@ def get_interop_station_cases(
     ]
 
     return {"count": len(cases), "cases": cases}
-
-
-@router.get("/station-cases")
-def get_interop_station_cases(
-    station: str = Query(..., min_length=1),
-    region: Optional[str] = Query(default=None),
-    limit: int = Query(default=100, ge=1, le=300),
-    db: Session = Depends(get_db),
-    current_user=Depends(get_current_user),
-):
-    """Returns lightweight SD-reference rows for a single station (no full report blobs)."""
-    access = resolve_interop_access(current_user)
-    Report = models.Crime_Reports
-
-    stn_variants = list(_expand_unit_variants({station.strip().upper()}))
-    q = db.query(
-        Report.id,
-        Report.region,
-        Report.station,
-        Report.sd_ref,
-        Report.offence_category,
-    ).filter(
-        Report.sd_ref.isnot(None),
-        func.upper(func.trim(Report.station)).in_(stn_variants),
-    )
-
-    if region and region.strip().upper() not in {"", "ALL", "ALL REGIONS"}:
-        q = q.filter(func.upper(func.trim(Report.region)) == region.strip().upper())
-
-    if access.scope not in {"GLOBAL", "ALL"} and getattr(current_user, "region", None):
-        user_reg = str(current_user.region).strip().upper()
-        q = q.filter(func.upper(func.trim(Report.region)) == user_reg)
-
-    rows = q.order_by(Report.id.desc()).limit(limit).all()
-    cases = [
-        {
-            "id": r.id,
-            "region": (r.region or "").strip().upper(),
-            "station": (r.station or "").strip().upper(),
-            "sd_ref": (r.sd_ref or "").strip().upper(),
-            "offence_category": (r.offence_category or "GENERAL CRIME").strip().upper(),
-            "station_code": build_station_code(r.region or region or "KMP", r.station or station),
-        }
-        for r in rows
-    ]
-
-    return {"count": len(cases), "cases": cases}
-
