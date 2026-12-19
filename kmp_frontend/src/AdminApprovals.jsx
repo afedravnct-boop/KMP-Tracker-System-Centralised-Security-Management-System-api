@@ -883,6 +883,12 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
 const [interopKillActive, setInteropKillActive] = useState(false);
 const [loadingInteropKill, setLoadingInteropKill] = useState(false);
 
+const canManageInterop = canManageInteropAccess(currentUser) && !isReadOnlyObserver;
+const visibleMatrixCols = useMemo(
+  () => CLEARANCE_MATRIX_COLS.filter(col => !col.interopOnly || canManageInterop),
+  [canManageInterop]
+);
+
 const fetchInteropKillStatus = useCallback(async () => {
   if (!hasValidSession() || !canManageInterop) return;
   try {
@@ -1045,12 +1051,6 @@ const handleInteropUniversalKill = async () => {
     } catch (err) { alert(`Rejection Error: ${err.message}`); } 
     finally { setIsProcessingAction(false); }
   };
-
-const canManageInterop = canManageInteropAccess(currentUser) && !isReadOnlyObserver;
-const visibleMatrixCols = useMemo(
-  () => CLEARANCE_MATRIX_COLS.filter(col => !col.interopOnly || canManageInterop),
-  [canManageInterop]
-);
 
 const handleRevokeInterop = useCallback(async (targetUser) => {
   if (!targetUser) return;
@@ -1256,29 +1256,32 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
       return alert("SECURITY RESTRICTION: Only Super Admin, KMP Commander, or KMP CID can manage Interoperability.");
     }
 
-    const updatedUsers = allSystemUsers.map(u => {
-      const uRole = (u.role || '').toUpperCase();
-      if (uRole === 'SUPER_ADMIN' || uRole === 'ASSISTANT_SUPER_ADMIN') return u;
-      if (isInteropKey && isChargeOfficeAccount(u)) return u;
-      const p = { ...(u.permissions || {}) };
-      p[permissionKey] = shouldEnable;
-      return { ...u, permissions: p };
-    });
-    setAllSystemUsers(updatedUsers);
+    const eligibleFnums = allSystemUsers
+      .filter((u) => {
+        const uRole = (u.role || '').toUpperCase();
+        if (uRole === 'SUPER_ADMIN' || uRole === 'ASSISTANT_SUPER_ADMIN') return false;
+        if (isInteropKey && isChargeOfficeAccount(u)) return false;
+        return true;
+      })
+      .map((u) => u.fnum);
+
+    if (eligibleFnums.length === 0) return;
 
     try {
-      await Promise.all(updatedUsers.map(u => {
-        const uRole = (u.role || '').toUpperCase();
-        if (uRole === 'SUPER_ADMIN' || uRole === 'ASSISTANT_SUPER_ADMIN') return Promise.resolve();
-        if (isInteropKey && isChargeOfficeAccount(u)) return Promise.resolve();
-        return authFetch(`/api/v1/admin/users/${encodeURIComponent(u.fnum.trim())}/access`, {
-          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: u.role, permissions: u.permissions })
-        });
-      }));
-      alert(`✅ Successfully ${shouldEnable ? 'ENABLED' : 'DISABLED'} column [${permissionKey}] for all eligible officers.`);
-    } catch (err) { alert(`Column bulk toggle error: ${err.message}`); fetchAllSystemUsers(); }
+      const res = await authFetch('/api/v1/admin/users/bulk-access', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ perm_key: permissionKey, value: shouldEnable, fnums: eligibleFnums }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Bulk toggle failed.');
+      await fetchAllSystemUsers();
+      alert(`✅ Updated [${permissionKey}] for ${data.updated_count} officers (skipped: ${data.skipped_count}).`);
+    } catch (err) {
+      alert(`Column bulk toggle error: ${err.message}`);
+      fetchAllSystemUsers();
+    }
   };
-
 
   const handleGranularPermissionChange = async (fnum, permissionKey, value) => {
     if (isReadOnlyObserver) return;
@@ -1448,8 +1451,12 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
     else if (activeTab === 'resets') fetchResets();
     fetchLockdownStatus();
     fetchDbQueryStatus();
-  }, [activeTab, fetchPendingUsers, fetchAllSystemUsers, fetchModRequests, fetchAuditLogs, fetchResets, fetchLockdownStatus, fetchDbQueryStatus]);
-
+    fetchInteropKillStatus();
+  }, [
+    activeTab, fetchPendingUsers, fetchAllSystemUsers, fetchModRequests,
+    fetchAuditLogs, fetchResets, fetchLockdownStatus, fetchDbQueryStatus,
+    fetchInteropKillStatus,
+  ]);
 
   // 🟢 NEW GRAMMATICAL TAB VIEW TRACKER
   const prevTabRef = useRef(null);
