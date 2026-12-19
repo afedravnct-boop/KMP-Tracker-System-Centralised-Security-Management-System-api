@@ -20,3 +20,4 @@ build/
 # OS generated files (Optional but good practice)
 .DS_Store
 Thumbs.db
+test_interop.py

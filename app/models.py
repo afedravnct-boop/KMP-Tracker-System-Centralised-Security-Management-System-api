@@ -1,6 +1,10 @@
 # app/models.py
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import Column, Integer, String, Text, Date, DateTime, Boolean, ForeignKey, UniqueConstraint, JSON
+from sqlalchemy import (
+    Column, Integer, String, Text, Date, DateTime,
+    Boolean, ForeignKey, UniqueConstraint, JSON, Index
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 from app.database import Base
@@ -860,3 +864,116 @@ class PrisonerPropertyAPP(Base):
 
     entered_by = Column(String, nullable=True)
     created_at = Column(String, nullable=True)        # EAT Date & Time (YYYY-MM-DD HH:MM:SS EAT)
+
+# ==========================================
+# 19. INTER-AGENCY INTEROPERABILITY (CRMS / CID / ODPP / ECCMIS)
+# ==========================================
+class InteropCaseLink(Base):
+    """
+    Immutable cross-agency correlation mapping linking one KMP Station Diary
+    reference (kmp_sd_ref) across CRMS, CID, ODPP/PROCAMIS, and Judiciary/ECCMIS.
+    """
+
+    __tablename__ = "interop_case_links"
+    __table_args__ = (
+        UniqueConstraint("kmp_sd_ref", "station_code", name="uq_interop_sd_station"),
+        Index("ix_interop_cid_crb", "cid_crb_no"),
+        Index("ix_interop_procamis_id", "procamis_case_id"),
+        Index("ix_interop_eccmis_no", "eccmis_file_no"),
+        Index("ix_interop_stage", "current_stage"),
+        {"extend_existing": True},
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    # Cross-agency correlation keys
+    kmp_sd_ref = Column(String(64), nullable=False, index=True)
+    station_code = Column(String(40), nullable=False, index=True)
+    region = Column(String(40), nullable=True)
+    station_name = Column(String(80), nullable=True)
+
+    crms_ref = Column(String(64), nullable=True)
+    cid_crb_no = Column(String(64), nullable=True)
+    procamis_case_id = Column(String(80), nullable=True)
+    eccmis_file_no = Column(String(80), nullable=True)
+
+    # Minimal workflow metadata
+    offence_category = Column(String(120), nullable=False)
+    current_stage = Column(String(64), nullable=False, default="STATION_REGISTERED")
+    # Stages: STATION_REGISTERED, SYNCED_TO_CRMS, HANDED_TO_CID,
+    #         SUBMITTED_TO_ODPP_FOR_SANCTION, RETURNED_BY_ODPP,
+    #         FILED_IN_ECCMIS, COURT_HEARING_SCHEDULED, DISPOSED,
+    #         FALLBACK_ENCRYPTED_EXPORT
+
+    delivery_channel = Column(String(40), nullable=False, default="PENDING")
+    # Channels: INTERNAL_API, UGHUB_VPN, FALLBACK_AES256_DOSSIER, MANUAL_REF
+
+    # 48-hour constitutional detention monitoring snapshot
+    suspects_in_custody = Column(Integer, nullable=False, default=0)
+    hours_since_arrest = Column(Integer, nullable=True)
+    overstay_warning = Column(Boolean, nullable=False, default=False)
+    exhibit_count = Column(Integer, nullable=False, default=0)
+    cctv_clip_ref = Column(String(80), nullable=True)
+    eru_999_ref = Column(String(64), nullable=True)
+
+    # Read-only Judiciary / ODPP status feedback mirrored to station
+    court_name = Column(String(120), nullable=True)
+    next_hearing_date = Column(DateTime, nullable=True)
+    custody_outcome = Column(String(64), nullable=True)  # e.g., REMANDED, BAILED, DISCHARGED
+    exhibit_disposal_order = Column(String(160), nullable=True)
+    odpp_feedback_note = Column(String(500), nullable=True)
+
+    # Integrity & audit timestamps
+    last_payload_sha256 = Column(String(64), nullable=True)
+    created_by_fnum = Column(String(40), nullable=False)
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+    updated_at = Column(DateTime, default=get_eat_time, onupdate=get_eat_time, nullable=False)
+
+    transactions = relationship(
+        "InteropTransactionLog",
+        back_populates="case_link",
+        cascade="all, delete-orphan",
+    )
+
+
+class InteropTransactionLog(Base):
+    """
+    Append-only audit log of every outbound dispatch and inbound callback.
+    Enforces idempotency via unique idempotency_key to prevent duplicate filings.
+    """
+
+    __tablename__ = "interop_transaction_logs"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_interop_idempotency_key"),
+        Index("ix_interop_tx_target_status", "target_system", "status"),
+        Index("ix_interop_tx_created", "created_at"),
+        {"extend_existing": True},
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    case_link_id = Column(
+        Integer,
+        ForeignKey("interop_case_links.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    direction = Column(String(16), nullable=False)  # OUTBOUND | INBOUND
+    source_system = Column(String(40), nullable=False, default="KMP-CSDMS")
+    target_system = Column(String(40), nullable=False)  # CRMS | CID | ODPP_PROCAMIS | JUDICIARY_ECCMIS | CCTV_999
+    endpoint_path = Column(String(160), nullable=False)
+    idempotency_key = Column(String(120), nullable=False)
+
+    payload_sha256 = Column(String(64), nullable=False)
+    payload_metadata = Column(JSONB, nullable=True)  # Minimized metadata only (no sensitive PII dumps)
+
+    status = Column(String(32), nullable=False, default="QUEUED_STUB")
+    # Status: QUEUED_STUB, SENT, ACKNOWLEDGED, FALLBACK_EXPORT, REJECTED, ERROR
+    http_status_code = Column(Integer, nullable=True)
+    external_reference = Column(String(100), nullable=True)
+    error_detail = Column(Text, nullable=True)
+
+    actor_fnum = Column(String(40), nullable=False)
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+
+    case_link = relationship("InteropCaseLink", back_populates="transactions")

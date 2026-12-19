@@ -85,6 +85,7 @@ from routers import (
     charge_office_handover,
     account_activity_history,
     eru_999,
+    interop_router,  
 )
 
 # ==========================================
@@ -111,6 +112,7 @@ app.include_router(admin_users.router)
 app.include_router(charge_office_handover.router)
 app.include_router(account_activity_history.router)
 app.include_router(eru_999.router)
+app.include_router(interop_router.router)
 
 # ==========================================
 # GLOBAL EXCEPTION HANDLER
