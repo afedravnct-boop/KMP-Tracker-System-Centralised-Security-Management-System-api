@@ -1769,6 +1769,32 @@ def _expand_interop_station_variants(station_val: str) -> List[str]:
     return [v for v in expanded if v]
 
 
+TOP_TIER_INTEROP_POSITIONS = (
+    "PRINCIPAL SUPER ADMIN",
+    "SUPER ADMIN",
+    "ASSISTANT SUPER ADMIN",
+    "KMP COMMANDER",
+    "DEPUTY KMP COMMANDER",
+    "COMD KMP",
+    "KMP ADMIN",
+    "KMP ADMIN OFFICER",
+    "ADMIN KMP",
+)
+
+
+def _is_unrestricted_interop_command(user, access: Optional[InteropAccess] = None) -> bool:
+    if access and access.scope in {"GLOBAL", "ALL", "KMP_ALL"}:
+        return True
+    if not user:
+        return False
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    if "A/2408" in fnum or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}:
+        return True
+    return any(kw in pos for kw in TOP_TIER_INTEROP_POSITIONS)
+
+
 @router.get("/hierarchy")
 def get_interop_hierarchy(
     db: Session = Depends(get_db),
@@ -1776,7 +1802,7 @@ def get_interop_hierarchy(
 ):
     """Returns server-scoped Region -> Division -> Station/Post hierarchy for the Interop Gateway."""
     access = resolve_interop_access(current_user)
-    is_global = access.scope in {"GLOBAL", "ALL", "KMP_ALL"}
+    is_global = _is_unrestricted_interop_command(current_user, access)
     user_reg = _normalize_interop_region(getattr(current_user, "region", ""))
     user_div = str(getattr(current_user, "division", "") or "").strip().upper()
     user_stn = _normalize_interop_station(getattr(current_user, "station", ""))
@@ -1838,7 +1864,7 @@ def get_interop_hierarchy(
     }
 
     return {
-        "scope": access.scope,
+        "scope": "GLOBAL" if is_global else access.scope,
         "regions": regions,
         "hierarchy": hierarchy,
         "divisions_by_region": divisions_by_region,
@@ -1856,6 +1882,7 @@ def get_interop_station_cases(
 ):
     """Returns lightweight SD-reference rows for a single station (no full report blobs)."""
     access = resolve_interop_access(current_user)
+    is_global = _is_unrestricted_interop_command(current_user, access)
     Report = models.Crime_Reports
 
     stn_variants = _expand_interop_station_variants(station)
@@ -1877,7 +1904,7 @@ def get_interop_station_cases(
             reg_variants.update({"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"})
         q = q.filter(func.upper(func.trim(Report.region)).in_(list(reg_variants)))
 
-    if access.scope not in {"GLOBAL", "ALL", "KMP_ALL"} and getattr(current_user, "region", None):
+    if not is_global and getattr(current_user, "region", None):
         user_reg = _normalize_interop_region(current_user.region)
         q = q.filter(func.upper(func.trim(Report.region)) == user_reg)
 

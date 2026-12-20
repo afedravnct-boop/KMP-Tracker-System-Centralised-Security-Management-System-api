@@ -318,6 +318,29 @@ const canAccessInterop = (user) => {
   );
 };
 
+const canAccessExportForensics = (user) => {
+  if (!user || isChargeOfficeAccount(user)) return false;
+  const role = String(user.role || '').trim().toUpperCase();
+  const pos = String(user.position || '').trim().toUpperCase();
+  const fnum = String(user.fnum || '').trim().toUpperCase();
+
+  if (fnum === 'A/2408' || ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'IGP', 'DIGP'].includes(role)) return true;
+  if (
+    ['RPC', 'DEPUTY_RPC', 'D_RPC', 'DEPUTY COMMANDER'].includes(role) ||
+    pos.includes('RPC') ||
+    pos.includes('REGIONAL COMMANDER') ||
+    pos.includes('DEPUTY COMMANDER')
+  ) return true;
+  if (
+    pos.includes('KMP COMMANDER') ||
+    pos.includes('DEPUTY KMP COMMANDER') ||
+    pos.includes('KMP ADMIN') ||
+    pos.includes('DIRECTOR')
+  ) return true;
+
+  return false;
+};
+
 const CHARGE_OFFICE_ALLOWED_PAGES = new Set([
   'charge_office_handover',
   'Admin_Communication',
@@ -578,8 +601,11 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
           </div>
         )}
         
-        {canViewApprovals && (
-          <div onClick={() => setCurrentPage('export_integrity')} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
+        {canAccessExportForensics(currentUser) && (
+          <div
+            onClick={() => setCurrentPage('export_integrity')}
+            className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2"
+          >
             <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
               <Shield size={15} />
             </div>
@@ -1788,30 +1814,51 @@ const DashboardLayout = ({
               ))}
             </nav>
 
-            {sidebarOpen && checkClearance(currentUser, 'acc_approvals', ['ADMIN', 'SUPER_ADMIN', 'RPC', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser?.role) || currentUser?.permissions?.system_admin) && (
-              <div className="px-4 space-y-3 min-w-max">
-                <div className={`rounded-lg p-3 transition-colors ${currentPage === 'approvals' ? 'bg-slate-700 border border-slate-600' : 'bg-slate-800'}`}>
-                  <div className="text-sm font-bold mb-2 flex items-center"><UserPlus size={16} className="mr-2"/> Access & Approvals</div>
-                  <button onClick={() => setCurrentPage('approvals')} className={`w-full text-xs py-4 rounded transition font-medium cursor-pointer ${currentPage === 'approvals' ? 'bg-green-600 text-white' : 'bg-slate-300 hover:bg-slate-600 text-slate-900 hover:text-white'}`}>
-                    All Access Approvals & Logs
-                  </button>
-                </div>
-              </div>
-            )}
+{sidebarOpen &&
+  checkClearance(
+    currentUser,
+    'acc_approvals',
+    ['ADMIN', 'SUPER_ADMIN', 'RPC', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser?.role) ||
+      currentUser?.permissions?.system_admin
+  ) && (
+    <div className="px-4 space-y-3 min-w-max">
+      <div
+        className={`rounded-lg p-3 transition-colors space-y-2 ${
+          ['approvals', 'export_integrity'].includes(currentPage)
+            ? 'bg-slate-700 border border-slate-600'
+            : 'bg-slate-800'
+        }`}
+      >
+        <div className="text-sm font-bold mb-2 flex items-center">
+          <UserPlus size={16} className="mr-2" /> Access &amp; Approvals
+        </div>
+        <button
+          onClick={() => setCurrentPage('approvals')}
+          className={`w-full text-xs py-3 rounded transition font-medium cursor-pointer ${
+            currentPage === 'approvals'
+              ? 'bg-green-600 text-white'
+              : 'bg-slate-300 hover:bg-slate-600 text-slate-900 hover:text-white'
+          }`}
+        >
+          All Access Approvals &amp; Logs
+        </button>
 
-{sidebarOpen && checkClearance(currentUser, 'acc_approvals', ['ADMIN', 'SUPER_ADMIN', 'RPC', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser?.role) || currentUser?.permissions?.system_admin) && (
-  <div className="px-4 space-y-3 min-w-max">
-    <div className={`rounded-lg p-3 transition-colors space-y-2 ${['approvals', 'export_integrity'].includes(currentPage) ? 'bg-slate-700 border border-slate-600' : 'bg-slate-800'}`}>
-      <div className="text-sm font-bold mb-2 flex items-center"><UserPlus size={16} className="mr-2"/> Access & Approvals</div>
-      <button onClick={() => setCurrentPage('approvals')} className={`w-full text-xs py-3 rounded transition font-medium cursor-pointer ${currentPage === 'approvals' ? 'bg-green-600 text-white' : 'bg-slate-300 hover:bg-slate-600 text-slate-900 hover:text-white'}`}>
-        All Access Approvals & Logs
-      </button>
-      <button onClick={() => setCurrentPage('export_integrity')} className={`w-full text-xs py-2.5 rounded transition font-medium cursor-pointer flex items-center justify-center gap-1.5 ${currentPage === 'export_integrity' ? 'bg-sky-600 text-white' : 'bg-slate-900 hover:bg-slate-700 text-sky-300 border border-sky-800'}`}>
-        <Shield size={14} /> Export Forensic Verifier
-      </button>
+        {canAccessExportForensics(currentUser) && (
+          <button
+            onClick={() => setCurrentPage('export_integrity')}
+            className={`w-full text-xs py-2.5 rounded transition font-medium cursor-pointer flex items-center justify-center gap-1.5 ${
+              currentPage === 'export_integrity'
+                ? 'bg-sky-600 text-white'
+                : 'bg-slate-900 hover:bg-slate-700 text-sky-300 border border-sky-800'
+            }`}
+          >
+            <Shield size={14} /> Export Forensic Verifier
+          </button>
+        )}
+      </div>
     </div>
-  </div>
-)}
+  )}
+
 
             {sidebarOpen && checkClearance(currentUser, 'acc_online', true) && (
               <div className="rounded-lg p-4 bg-slate-800 mx-4 mt-3">
@@ -2994,29 +3041,26 @@ if (forceReload) {
           />
         ); 
 
-      case 'export_integrity':
-        return checkClearance(
-          currentUser,
-          'acc_approvals',
-          ['ADMIN', 'SUPER_ADMIN', 'RPC', 'Deputy Commander', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser.role)
-        ) ? (
-          <ErrorBoundary>
-            <ExportIntegrityVerifier
-              currentUser={currentUser}
-              setCurrentPage={handlePageChange}
-            />
-          </ErrorBoundary>
-        ) : (
-          <HomeDashboard 
-            currentUser={currentUser} 
-            setCurrentPage={handlePageChange} 
-            onMasterExport={handleMasterExport} 
-            onViewConsolidated={handleViewConsolidated} 
-            adminCommsData={adminCommsData} 
-            onAcknowledgeComm={handleAcknowledgeComm} 
-            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }} 
+    case 'export_integrity':
+      return canAccessExportForensics(currentUser) ? (
+        <ErrorBoundary>
+          <ExportIntegrityVerifier
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
           />
-        );
+        </ErrorBoundary>
+      ) : (
+        <HomeDashboard 
+          currentUser={currentUser} 
+          setCurrentPage={handlePageChange} 
+          onMasterExport={handleMasterExport} 
+          onViewConsolidated={handleViewConsolidated} 
+          adminCommsData={adminCommsData} 
+          onAcknowledgeComm={handleAcknowledgeComm} 
+          onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }} 
+        />
+      );
+
 
       case 'profile':  
         return checkClearance(currentUser, 'acc_profile', true) ? (
@@ -3111,6 +3155,7 @@ if (forceReload) {
           <ErrorBoundary>
             <Eru999
               currentUser={currentUser}
+              canViewGlobal={canViewGlobal}
               isReadOnlyObserver={isReadOnlyObserver}
             />
           </ErrorBoundary>

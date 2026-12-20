@@ -78,6 +78,16 @@ def _format_account_actor(user: models.Users) -> str:
     return " ".join(parts) if parts else "999_ERU"
 
 
+def _parse_user_perms(user: models.Users) -> Dict[str, Any]:
+    perms = getattr(user, "permissions", None) or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
+    return perms if isinstance(perms, dict) else {}
+
+
 def _can_access_eru_999(user: models.Users) -> bool:
     if not user:
         return False
@@ -86,30 +96,30 @@ def _can_access_eru_999(user: models.Users) -> bool:
     pos = str(getattr(user, "position", "") or "").strip().upper()
     stn = str(getattr(user, "station", "") or "").strip().upper()
     fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    perms = _parse_user_perms(user)
 
-    perms = getattr(user, "permissions", None) or {}
-    if isinstance(perms, str):
-        try:
-            perms = json.loads(perms)
-        except Exception:
-            perms = {}
-    if not isinstance(perms, dict):
-        perms = {}
-
-    if perms.get("acc_eru_999") is True:
+    # 1. Principal / Super Admin always has access
+    if "A/2408" in fnum or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}:
         return True
 
-    # 1. Super Admin & Assistant Super Admin
-    if role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}:
+    # 2. Respect explicit Admin Users Clearance Matrix overrides (grant or revoke)
+    if perms.get("acc_eru_999") is False:
+        return False
+    if (
+        perms.get("acc_eru_999") is True
+        or perms.get("eru_999_global") is True
+        or perms.get("global_open") is True
+        or perms.get("global_observer") is True
+    ):
         return True
 
-    # 2. RPCs & Deputy RPCs
+    # 3. RPCs & Deputy RPCs
     if role in {"RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER"}:
         return True
     if any(kw in pos for kw in ("RPC", "D/RPC", "DEP RPC", "DEPUTY RPC", "REGIONAL COMMANDER", "DEPUTY COMMANDER")):
         return True
 
-    # 3. Commander KMP, Deputy Commander KMP, Admin KMP, Operations KMP
+    # 4. Commander KMP, Deputy Commander KMP, Admin KMP, Operations KMP
     if any(
         kw in pos
         for kw in (
@@ -128,11 +138,105 @@ def _can_access_eru_999(user: models.Users) -> bool:
     ):
         return True
 
-    # 4. Commander ERU 999 & ERU Regional Personnel
+    # 5. Commander ERU 999 & ERU Regional Personnel
     if any("999" in field or "ERU" in field for field in (role, pos, stn, fnum)):
         return True
 
     return False
+
+
+def _is_global_eru_999_user(user: models.Users) -> bool:
+    """
+    Determines whether the user can view/filter across ALL regions in 999 ERU.
+    Recognizes both command tier (Super Admin / KMP HQ Command / Central 999)
+    and explicit global clearances granted through Admin Users.
+    """
+    if not user:
+        return False
+
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    reg = str(getattr(user, "region", "") or "").strip().upper()
+    stn = str(getattr(user, "station", "") or "").strip().upper()
+    perms = _parse_user_perms(user)
+
+    # 1. Principal / Super Admins / IGP / DIGP
+    if "A/2408" in fnum or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "IGP", "DIGP"}:
+        return True
+
+    # 2. Explicit global clearance granted via Admin Users / Clearance Matrix
+    if (
+        perms.get("eru_999_global") is True
+        or perms.get("global_open") is True
+        or perms.get("bypass_jurisdiction") is True
+        or perms.get("view_global_roster") is True
+        or perms.get("global_observer") is True
+    ):
+        return True
+
+    # 3. Regional Command (RPC / Deputy RPC / Regional Admin) stays scoped to own region
+    if role in {"RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER", "REGIONAL_ADMIN"}:
+        return False
+    if any(kw in pos for kw in ("RPC", "D/RPC", "DEP RPC", "DEPUTY RPC", "REGIONAL COMMANDER")):
+        return False
+
+    # 4. KMP HQ Command & Central 999 ERU Command
+    if any(
+        kw in pos
+        for kw in (
+            "KMP COMMANDER",
+            "DEPUTY KMP COMMANDER",
+            "COMD KMP",
+            "DEPUTY COMD KMP",
+            "KMP ADMIN",
+            "ADMIN KMP",
+            "KMP OPERATIONS",
+            "OPERATIONS KMP",
+            "KMP OPS",
+            "DIRECTOR OPS",
+            "DIRECTOR OPERATIONS",
+            "KMP 999",
+            "999 ERU COMMANDER",
+            "COMMANDER ERU 999",
+        )
+    ):
+        return True
+
+    # 5. Central 999/ERU personnel stationed at KMP HQ or Police HQ
+    if reg in {"KMP HEADQUARTERS", "POLICE HEADQUARTERS"} and any(
+        "999" in f or "ERU" in f for f in (pos, stn, fnum)
+    ):
+        return True
+
+    return False
+
+
+def _enforce_eru_mutation_clearance(user: models.Users) -> None:
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    perms = _parse_user_perms(user)
+
+    if "A/2408" in fnum or role == "SUPER_ADMIN" or perms.get("global_open") is True:
+        return
+
+    if perms.get("global_observer") is True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Read-Only Observer Restriction: Your account is cleared for global viewing only and cannot create or modify 999 ERU entries.",
+        )
+
+
+def _resolve_eru_region(user: models.Users, requested_region: Optional[str]) -> Optional[str]:
+    if _is_global_eru_999_user(user):
+        return requested_region
+    user_reg = str(getattr(user, "region", "") or "").strip().upper()
+    if not user_reg:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Jurisdiction Error: Your account has no assigned region for 999 ERU access.",
+        )
+    return user_reg
 
 
 def _require_eru_999_access(user: models.Users) -> None:
@@ -141,7 +245,7 @@ def _require_eru_999_access(user: models.Users) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
                 "Clearance Denied: 999 ERU is restricted to ERU Regional Personnel, Commander ERU 999, "
-                "KMP Command/Admin/Operations, RPCs/Deputy RPCs, and Super Admins."
+                "KMP Command/Admin/Operations, RPCs/Deputy RPCs, Super Admins, or officers explicitly cleared via Admin Approvals."
             ),
         )
 
@@ -377,9 +481,20 @@ def _serialize_eru_row(row: models.Eru999Incident, sn_index: int) -> Dict[str, A
 @router.get("/units")
 def get_999_regional_units(current_user: models.Users = Depends(_current_user_dep)):
     _require_eru_999_access(current_user)
+    is_global = _is_global_eru_999_user(current_user)
+
+    if is_global:
+        units_map = REGIONAL_UNITS
+        scoped_region = None
+    else:
+        scoped_region = _resolve_eru_region(current_user, None)
+        units_map = {scoped_region: REGIONAL_UNITS.get(scoped_region, [scoped_region])}
+
     return {
-        "regions": list(REGIONAL_UNITS.keys()),
-        "units_by_region": REGIONAL_UNITS,
+        "is_global": is_global,
+        "scoped_region": scoped_region,
+        "regions": list(units_map.keys()),
+        "units_by_region": units_map,
         "categories": ERU_REPORT_CATEGORIES,
     }
 
@@ -393,9 +508,10 @@ def get_next_eru_reference(
     current_user: models.Users = Depends(_current_user_dep),
 ):
     _require_eru_999_access(current_user)
+    scoped_reg = _resolve_eru_region(current_user, region) or "KMP HEADQUARTERS"
     clean_date = (date or _eat_now_naive().strftime("%d/%m/%Y")).strip()
     return {
-        "eru_ref": _derive_next_eru_ref(db, region or "KMP HEADQUARTERS", unit or "999", clean_date),
+        "eru_ref": _derive_next_eru_ref(db, scoped_reg, unit or "999", clean_date),
         "date": clean_date,
     }
 
@@ -413,9 +529,10 @@ def get_999_eru_metrics(
     current_user: models.Users = Depends(_current_user_dep),
 ):
     _require_eru_999_access(current_user)
+    scoped_region = _resolve_eru_region(current_user, region)
     rows = _filter_eru_rows(
         db,
-        region=region,
+        region=scoped_region,
         unit=unit,
         category=category,
         period=period,
@@ -467,9 +584,10 @@ def list_999_eru_incidents(
     current_user: models.Users = Depends(_current_user_dep),
 ):
     _require_eru_999_access(current_user)
+    scoped_region = _resolve_eru_region(current_user, region)
     rows = _filter_eru_rows(
         db,
-        region=region,
+        region=scoped_region,
         unit=unit,
         category=category,
         period=period,
@@ -488,6 +606,8 @@ def create_999_eru_incident(
     current_user: models.Users = Depends(_current_user_dep),
 ):
     _require_eru_999_access(current_user)
+    _enforce_eru_mutation_clearance(current_user)
+
     clean_date = str(payload.date or _eat_now_naive().strftime("%d/%m/%Y")).strip()
     rep_actual = normalize_actual_time(payload.time_of_reporting)
     arr_actual = normalize_actual_time(payload.response_time)
@@ -504,7 +624,19 @@ def create_999_eru_incident(
     if not str(payload.action_taken or "").strip() or not str(payload.responsible_officer or "").strip():
         raise HTTPException(status_code=400, detail="Action Taken and Responsible Officer are required.")
 
-    reg_val = str(payload.region or current_user.region or "KMP HEADQUARTERS").strip().upper()
+    is_global = _is_global_eru_999_user(current_user)
+    if is_global:
+        reg_val = str(payload.region or current_user.region or "KMP HEADQUARTERS").strip().upper()
+    else:
+        user_reg = _resolve_eru_region(current_user, None)
+        requested_reg = str(payload.region or "").strip().upper()
+        if requested_reg and requested_reg not in {"ALL", "ALL REGIONS", user_reg}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Jurisdiction Denied: You can only log 999 ERU incidents within {user_reg}.",
+            )
+        reg_val = user_reg
+
     unit_val = str(payload.unit or current_user.station or "999 CENTRAL").strip().upper()
     cat_val = _normalize_category(payload.category)
     ref_val = str(payload.eru_ref or "").strip().upper() or _derive_next_eru_ref(db, reg_val, unit_val, clean_date)
@@ -563,10 +695,24 @@ def update_999_eru_incident(
     current_user: models.Users = Depends(_current_user_dep),
 ):
     _require_eru_999_access(current_user)
+    _enforce_eru_mutation_clearance(current_user)
 
     entry = db.query(models.Eru999Incident).filter(models.Eru999Incident.id == incident_id).first()
     if not entry:
         raise HTTPException(status_code=404, detail="999 ERU incident record not found.")
+
+    if not _is_global_eru_999_user(current_user):
+        user_reg = _resolve_eru_region(current_user, None)
+        if str(entry.region or "").strip().upper() != user_reg:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Jurisdiction Denied: You can only modify 999 ERU incidents belonging to {user_reg}.",
+            )
+        if payload.region is not None and str(payload.region).strip().upper() != user_reg:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Jurisdiction Denied: Cannot reassign incident outside {user_reg}.",
+            )
 
     old_category = getattr(entry, "category", "CRIMINAL ACTIVITY")
 
@@ -637,9 +783,10 @@ def export_999_eru_xlsx(
     current_user: models.Users = Depends(_current_user_dep),
 ):
     _require_eru_999_access(current_user)
+    scoped_region = _resolve_eru_region(current_user, region)
     rows = _filter_eru_rows(
         db,
-        region=region,
+        region=scoped_region,
         unit=unit,
         category=category,
         period=period,
