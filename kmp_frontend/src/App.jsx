@@ -3176,6 +3176,7 @@ if (forceReload) {
           <ErrorBoundary>
             <InteropHubPage
               currentUser={currentUser}
+              canViewGlobal={canViewGlobal}
               isReadOnlyObserver={isReadOnlyObserver}
               setCurrentPage={handlePageChange}
             />

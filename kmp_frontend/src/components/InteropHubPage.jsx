@@ -29,10 +29,16 @@ export default function InteropHubPage({ currentUser, setCurrentPage, isReadOnly
       if (res && res.ok) {
         const data = await res.json();
         const tree = data.hierarchy || {};
+        const scopeVal = cleanUpper(data.scope);
+        const globalAccess =
+          Boolean(data.is_global) || ["GLOBAL", "ALL", "KMP_ALL"].includes(scopeVal);
+
         setHierarchy(tree);
-        setIsGlobal(Boolean(data.is_global));
-        if (!data.is_global && data.user_region) {
-          setSelectedRegion(cleanUpper(data.user_region));
+        setIsGlobal(globalAccess);
+
+        if (!globalAccess) {
+          const lockedRegion = cleanUpper(data.user_region || data.regions?.[0] || userRegion);
+          setSelectedRegion(lockedRegion);
         } else if (data.regions?.length && !tree[selectedRegion]) {
           setSelectedRegion("ALL REGIONS");
         }

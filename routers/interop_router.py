@@ -117,6 +117,74 @@ REGIONAL_TIER_POSITIONS = (
 )
 
 
+def _normalize_interop_region(val: Optional[str]) -> str:
+    raw = str(val or "").strip().upper()
+    if raw in {"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"}:
+        return "KMP HEADQUARTERS"
+    if raw in {"NAGURU", "POLICE HQ", "UPF HQ"}:
+        return "POLICE HEADQUARTERS"
+    return raw
+
+
+def _region_query_variants(region_val: Optional[str]) -> List[str]:
+    raw = str(region_val or "").strip().upper()
+    norm = _normalize_interop_region(raw)
+    variants = {v for v in (raw, norm) if v}
+    if norm == "KMP HEADQUARTERS":
+        variants.update({"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"})
+    elif norm == "POLICE HEADQUARTERS":
+        variants.update({"NAGURU", "POLICE HQ", "UPF HQ"})
+    return list(variants)
+
+
+def _normalize_interop_station(val: Optional[str]) -> str:
+    raw = str(val or "").strip().upper()
+    cleaned = re.sub(
+        r"\b(POLICE\s+STATION|POL\s+STN|P/STN|DIVISION|DIV)\b",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if cleaned in {"OLD KLA", "OK", "OLD K", "O/K"}:
+        return "OLD KAMPALA"
+    return cleaned or raw
+
+
+def _expand_interop_station_variants(station_val: str) -> List[str]:
+    raw = str(station_val or "").strip().upper()
+    norm = _normalize_interop_station(raw)
+    variants = {raw, norm}
+
+    aliases = {
+        "OLD KAMPALA": {
+            "OLD KAMPALA", "OLD KLA", "OK", "OLD K", "O/K",
+            "OLD KAMPALA DIVISION", "OLD KAMPALA POLICE STATION",
+        },
+        "KAWEMPE": {"KAWEMPE", "KAWEMPE POLICE STATION", "KAWEMPE DIVISION"},
+    }
+    for canonical, group in aliases.items():
+        if raw in group or norm == canonical:
+            variants.update(group)
+
+    try:
+        variants.update(str(v).strip().upper() for v in _expand_unit_variants({raw, norm}) if v)
+    except Exception:
+        pass
+
+    expanded = set()
+    for v in list(variants):
+        if not v:
+            continue
+        expanded.add(v)
+        for suffix in (" POLICE STATION", " POL STN", " P/STN", " DIVISION", " DIV"):
+            if v.endswith(suffix):
+                expanded.add(v[: -len(suffix)].strip())
+            else:
+                expanded.add(f"{v}{suffix}")
+    return [v for v in expanded if v]
+
+
 def _resolve_effective_interop_scope(user, access: Optional[InteropAccess] = None) -> str:
     """
     Returns 'GLOBAL', 'REGIONAL', 'DIVISION', or 'STATION':
@@ -150,6 +218,50 @@ def _resolve_effective_interop_scope(user, access: Optional[InteropAccess] = Non
     if access and access.scope in {"GLOBAL", "ALL", "KMP_ALL"}:
         return "GLOBAL"
     return access.scope if access else "STATION"
+
+
+def _apply_effective_interop_scope(db: Session, current_user, access: InteropAccess, query, model):
+    """Applies unified effective scope so Super Admin/Top-Tier bypass stale REGIONAL rules."""
+    effective_scope = _resolve_effective_interop_scope(current_user, access)
+    if effective_scope == "GLOBAL":
+        return query, effective_scope
+    if effective_scope == "REGIONAL":
+        user_reg = _normalize_interop_region(getattr(current_user, "region", ""))
+        if not user_reg:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Jurisdiction Error: Your account has no assigned region for Interop access.",
+            )
+        return (
+            query.filter(func.upper(func.trim(model.region)).in_(_region_query_variants(user_reg))),
+            effective_scope,
+        )
+    return apply_interop_scope(db, current_user, access, query, model), effective_scope
+
+
+def _assert_effective_case_scope(
+    db: Session,
+    current_user,
+    access: InteropAccess,
+    case_region: Optional[str],
+    case_division: Optional[str],
+    case_station: Optional[str],
+) -> str:
+    """Validates single-case access against unified effective scope."""
+    effective_scope = _resolve_effective_interop_scope(current_user, access)
+    if effective_scope == "GLOBAL":
+        return effective_scope
+    if effective_scope == "REGIONAL":
+        user_reg = _normalize_interop_region(getattr(current_user, "region", ""))
+        target_reg = _normalize_interop_region(case_region)
+        if not user_reg or (target_reg and target_reg != user_reg):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Jurisdiction Denied: Your regional clearance is restricted to {user_reg or 'your assigned region'}.",
+            )
+        return effective_scope
+    assert_case_in_interop_scope(db, current_user, access, case_region, case_division, case_station)
+    return effective_scope
 
 
 def _can_toggle_interop_kill(user) -> bool:
@@ -606,6 +718,7 @@ def _serialize_case_link(
     recent_txs: Optional[List[InteropTransactionLog]] = None,
     exhibits: Optional[List[models.Impounded_Exhibits]] = None,
     access: Optional[InteropAccess] = None,
+    effective_scope: Optional[str] = None,
 ) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "case_link_id": link.id,
@@ -710,7 +823,7 @@ def _serialize_case_link(
     if access is not None:
         out["caller_access"] = {
             "tier": access.tier,
-            "scope": access.scope,
+            "scope": effective_scope or access.scope,
             "can_dispatch": access.can_dispatch,
             "can_execute_disposal": access.can_execute_disposal,
             "portfolio_filter": access.portfolio_filter,
@@ -1023,7 +1136,7 @@ def _enforce_dispatch_access(db: Session, current_user, payload: CaseHandoffPayl
             detail=f"Clearance Denied: Your {access.tier} tier has read-only Interoperability oversight and cannot dispatch cases.",
         )
     _hydrate_payload_hierarchy(db, payload)
-    assert_case_in_interop_scope(
+    _assert_effective_case_scope(
         db,
         current_user,
         access,
@@ -1064,10 +1177,14 @@ def get_my_interop_access(current_user=Depends(get_current_user)):
     """Returns the authenticated officer's resolved Interop clearance (or HTTP 403 if unauthorized)."""
     access = resolve_interop_access(current_user)
     effective_scope = _resolve_effective_interop_scope(current_user, access)
+    is_global = effective_scope == "GLOBAL"
+    user_reg = _normalize_interop_region(getattr(current_user, "region", ""))
     return {
         "allowed": True,
         "tier": access.tier,
         "scope": effective_scope,
+        "is_global": is_global,
+        "user_region": user_reg or None,
         "can_dispatch": access.can_dispatch,
         "can_execute_disposal": access.can_execute_disposal,
         "portfolio_filter": access.portfolio_filter,
@@ -1546,7 +1663,7 @@ def confirm_exhibit_disposal_execution(
     if not link:
         raise HTTPException(status_code=404, detail="Interoperability case link not found.")
 
-    assert_case_in_interop_scope(db, current_user, access, link.region, link.division, link.station_name)
+    _assert_effective_case_scope(db, current_user, access, link.region, link.division, link.station_name)
 
     if link.exhibit_disposal_status == "NONE" and not link.exhibit_disposal_order and not link.disposal_order_ref:
         raise HTTPException(
@@ -1656,8 +1773,9 @@ def list_scoped_interop_cases(
 ):
     """Returns territorially scoped Interop cases for authorized Command, CID, CI, CFPU, and Traffic tiers."""
     access = resolve_interop_access(current_user)
-    effective_scope = _resolve_effective_interop_scope(current_user, access)
-    query = apply_interop_scope(db, current_user, access, db.query(InteropCaseLink), InteropCaseLink)
+    query, effective_scope = _apply_effective_interop_scope(
+        db, current_user, access, db.query(InteropCaseLink), InteropCaseLink
+    )
 
     # Specialist portfolio filters (unless Admin elevated with interop_portfolio_all)
     if access.portfolio_filter == "TRAFFIC":
@@ -1681,7 +1799,9 @@ def list_scoped_interop_cases(
         )
 
     if region and region.strip().upper() not in {"ALL", "ALL REGIONS"}:
-        query = query.filter(func.upper(InteropCaseLink.region) == region.strip().upper())
+        query = query.filter(
+            func.upper(func.trim(InteropCaseLink.region)).in_(_region_query_variants(region))
+        )
     if division and division.strip().upper() not in {"ALL", "ALL DIVISIONS"}:
         query = query.filter(func.upper(InteropCaseLink.division) == division.strip().upper())
     if station and station.strip().upper() not in {"ALL", "ALL STATIONS"}:
@@ -1717,6 +1837,7 @@ def list_scoped_interop_cases(
         "caller_access": {
             "tier": access.tier,
             "scope": effective_scope,
+            "is_global": effective_scope == "GLOBAL",
             "can_dispatch": access.can_dispatch,
             "can_execute_disposal": access.can_execute_disposal,
             "portfolio_filter": access.portfolio_filter,
@@ -1737,7 +1858,9 @@ def get_case_interop_by_report_id(
     if not link:
         raise HTTPException(status_code=404, detail="No interoperability correlation link found for this crime report.")
 
-    assert_case_in_interop_scope(db, current_user, access, link.region, link.division, link.station_name)
+    effective_scope = _assert_effective_case_scope(
+        db, current_user, access, link.region, link.division, link.station_name
+    )
 
     recent_txs = (
         db.query(InteropTransactionLog)
@@ -1747,7 +1870,13 @@ def get_case_interop_by_report_id(
         .all()
     )
     exhibits = _find_matching_exhibits(db, link)
-    return _serialize_case_link(link, recent_txs=recent_txs, exhibits=exhibits, access=access)
+    return _serialize_case_link(
+        link,
+        recent_txs=recent_txs,
+        exhibits=exhibits,
+        access=access,
+        effective_scope=effective_scope,
+    )
 
 
 @router.get("/cases/{station_code}/{kmp_sd_ref:path}/status")
@@ -1778,7 +1907,9 @@ async def get_case_interop_status(
     if not link:
         raise HTTPException(status_code=404, detail="No interoperability correlation link found for this reference.")
 
-    assert_case_in_interop_scope(db, current_user, access, link.region, link.division, link.station_name)
+    effective_scope = _assert_effective_case_scope(
+        db, current_user, access, link.region, link.division, link.station_name
+    )
 
     recent_txs = (
         db.query(InteropTransactionLog)
@@ -1788,64 +1919,13 @@ async def get_case_interop_status(
         .all()
     )
     exhibits = _find_matching_exhibits(db, link)
-    return _serialize_case_link(link, recent_txs=recent_txs, exhibits=exhibits, access=access)
-
-
-def _normalize_interop_region(val: Optional[str]) -> str:
-    raw = str(val or "").strip().upper()
-    if raw in {"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"}:
-        return "KMP HEADQUARTERS"
-    if raw in {"NAGURU", "POLICE HQ", "UPF HQ"}:
-        return "POLICE HEADQUARTERS"
-    return raw
-
-
-def _normalize_interop_station(val: Optional[str]) -> str:
-    raw = str(val or "").strip().upper()
-    cleaned = re.sub(
-        r"\b(POLICE\s+STATION|POL\s+STN|P/STN|DIVISION|DIV)\b",
-        "",
-        raw,
-        flags=re.IGNORECASE,
+    return _serialize_case_link(
+        link,
+        recent_txs=recent_txs,
+        exhibits=exhibits,
+        access=access,
+        effective_scope=effective_scope,
     )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if cleaned in {"OLD KLA", "OK", "OLD K", "O/K"}:
-        return "OLD KAMPALA"
-    return cleaned or raw
-
-
-def _expand_interop_station_variants(station_val: str) -> List[str]:
-    raw = str(station_val or "").strip().upper()
-    norm = _normalize_interop_station(raw)
-    variants = {raw, norm}
-
-    aliases = {
-        "OLD KAMPALA": {
-            "OLD KAMPALA", "OLD KLA", "OK", "OLD K", "O/K",
-            "OLD KAMPALA DIVISION", "OLD KAMPALA POLICE STATION",
-        },
-        "KAWEMPE": {"KAWEMPE", "KAWEMPE POLICE STATION", "KAWEMPE DIVISION"},
-    }
-    for canonical, group in aliases.items():
-        if raw in group or norm == canonical:
-            variants.update(group)
-
-    try:
-        variants.update(str(v).strip().upper() for v in _expand_unit_variants({raw, norm}) if v)
-    except Exception:
-        pass
-
-    expanded = set()
-    for v in list(variants):
-        if not v:
-            continue
-        expanded.add(v)
-        for suffix in (" POLICE STATION", " POL STN", " P/STN", " DIVISION", " DIV"):
-            if v.endswith(suffix):
-                expanded.add(v[: -len(suffix)].strip())
-            else:
-                expanded.add(f"{v}{suffix}")
-    return [v for v in expanded if v]
 
 
 @router.get("/hierarchy")
@@ -1871,7 +1951,7 @@ def get_interop_hierarchy(
         if not r or not s or s in {"ALL", "ALL STATIONS", "N/A", "NONE", "NIL"}:
             return
         if not is_global:
-            if user_reg and r != user_reg:
+            if not user_reg or r != user_reg:
                 return
             if effective_scope == "DIVISION" and user_div and d != user_div and s != user_div:
                 return
@@ -1919,6 +1999,8 @@ def get_interop_hierarchy(
 
     return {
         "scope": effective_scope,
+        "is_global": is_global,
+        "user_region": user_reg or None,
         "regions": regions,
         "hierarchy": hierarchy,
         "divisions_by_region": divisions_by_region,
@@ -1953,15 +2035,24 @@ def get_interop_station_cases(
     )
 
     if region and region.strip().upper() not in {"", "ALL", "ALL REGIONS"}:
-        norm_reg = _normalize_interop_region(region)
-        reg_variants = {region.strip().upper(), norm_reg}
-        if norm_reg == "KMP HEADQUARTERS":
-            reg_variants.update({"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"})
-        q = q.filter(func.upper(func.trim(Report.region)).in_(list(reg_variants)))
+        q = q.filter(func.upper(func.trim(Report.region)).in_(_region_query_variants(region)))
 
-    if not is_global and getattr(current_user, "region", None):
-        user_reg = _normalize_interop_region(current_user.region)
-        q = q.filter(func.upper(func.trim(Report.region)) == user_reg)
+    if not is_global:
+        user_reg = _normalize_interop_region(getattr(current_user, "region", ""))
+        if not user_reg:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Jurisdiction Error: Your account has no assigned region for Interop access.",
+            )
+        q = q.filter(func.upper(func.trim(Report.region)).in_(_region_query_variants(user_reg)))
+
+        if effective_scope == "STATION":
+            user_stn = _normalize_interop_station(getattr(current_user, "station", ""))
+            if not user_stn or _normalize_interop_station(station) != user_stn:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Jurisdiction Denied: Your clearance is locked to {user_stn or 'your assigned station'}.",
+                )
 
     rows = q.order_by(Report.id.desc()).limit(limit).all()
     cases = [
