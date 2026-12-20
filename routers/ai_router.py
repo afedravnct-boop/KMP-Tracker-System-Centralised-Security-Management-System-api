@@ -4,13 +4,13 @@ import json
 import re
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy import text, func, or_
 from google import genai
 from google.genai import types
@@ -36,6 +36,8 @@ except ImportError:
 
 router = APIRouter(prefix="/api/v1/ai", tags=["Tactical AI Console"])
 
+EAT_TZ = timezone(timedelta(hours=3))
+
 _RETRYABLE_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
 _RETRYABLE_PHRASES = (
     "NOT_FOUND",
@@ -60,7 +62,7 @@ def _get_candidate_models() -> List[str]:
         for m in (os.getenv("GEMINI_FALLBACK_MODELS") or "").split(",")
         if m.strip()
     ]
-    defaults = ["gemini-3.8-flash"]
+    defaults = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash"]
     ordered = ([env_primary] if env_primary else []) + env_fallbacks + defaults
 
     seen = set()
@@ -72,13 +74,16 @@ def _get_candidate_models() -> List[str]:
             result.append(clean)
     return result
 
+
 def _is_retryable_model_error(err: Exception) -> bool:
     code = getattr(err, "code", None) or getattr(err, "status_code", None)
     if isinstance(code, int) and code in _RETRYABLE_STATUS_CODES:
         return True
 
     msg = str(err).upper()
-    if any(k in msg for k in ("401", "403", "PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT")):
+    if any(k in msg for k in ("PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT")) or re.search(
+        r"\b(401|403)\b", msg
+    ):
         return False
 
     if any(phrase in msg for phrase in _RETRYABLE_PHRASES):
@@ -87,28 +92,86 @@ def _is_retryable_model_error(err: Exception) -> bool:
     return bool(re.search(r"\b(404|408|429|500|502|503|504)\b", msg))
 
 
+def _format_friendly_ai_error(err: Optional[Exception]) -> str:
+    if not err:
+        return "AI service is temporarily unavailable. Please try again shortly."
+    msg = str(err).upper()
+    if any(k in msg for k in ("503", "UNAVAILABLE", "OVERLOADED", "429", "RESOURCE_EXHAUSTED")):
+        return "AI service is temporarily busy due to high demand. Please try again in 20–30 seconds."
+    if any(k in msg for k in ("404", "NOT_FOUND")):
+        return "Configured AI model is unavailable. Command ICT should verify GEMINI_MODEL / GEMINI_FALLBACK_MODELS."
+    if any(k in msg for k in ("TIMEOUT", "DEADLINE_EXCEEDED")):
+        return "AI request timed out. Please retry with a shorter or more specific query."
+    if any(k in msg for k in ("401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED")):
+        return "AI service authentication failed. Command ICT should verify GEMINI_API_KEY."
+    return "AI processing encountered a temporary error. Please try again shortly."
+
+
+def _make_genai_client(api_key: str) -> genai.Client:
+    """Caps SDK timeout and disables hidden SDK retry loops so fallback switching stays fast."""
+    try:
+        http_opts = types.HttpOptions(
+            timeout=20000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+        return genai.Client(api_key=api_key, http_options=http_opts)
+    except Exception:
+        return genai.Client(api_key=api_key, http_options={"timeout": 20000})
+
+
+def _make_gen_config(
+    system_instruction: str,
+    tools: Optional[list] = None,
+    model_name: str = "",
+) -> types.GenerateContentConfig:
+    kwargs: Dict[str, Any] = {"system_instruction": system_instruction}
+    if tools:
+        kwargs["tools"] = tools
+
+    m = (model_name or "").lower()
+    try:
+        if "2.5" in m:
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        elif "3." in m:
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+    except Exception:
+        pass
+    return types.GenerateContentConfig(**kwargs)
+
+
 def _generate_content_with_fallback(
     client: genai.Client,
     contents: Any,
     system_instruction: str,
     tools: Optional[list] = None,
+    max_attempts_per_model: int = 2,
 ):
-    cfg = _make_gen_config(system_instruction, tools=tools)
     last_err = None
-    for model_name in _get_candidate_models():
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=cfg,
-            )
-            if resp is not None:
-                return resp, model_name
-        except Exception as err:
-            last_err = err
-            if not _is_retryable_model_error(err):
-                raise
-    raise RuntimeError(f"All configured Gemini models failed: {last_err}")
+    candidates = _get_candidate_models()
+    for m_idx, model_name in enumerate(candidates):
+        cfg = _make_gen_config(system_instruction, tools=tools, model_name=model_name)
+        for attempt in range(max_attempts_per_model):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=cfg,
+                )
+                if resp is not None:
+                    return resp, model_name
+            except Exception as err:
+                last_err = err
+                print(f"[AI Fallback] model={model_name} attempt={attempt + 1} failed: {err}")
+                if not _is_retryable_model_error(err):
+                    raise
+                msg = str(err).upper()
+                if "404" in msg or "NOT_FOUND" in msg:
+                    break
+                if attempt < max_attempts_per_model - 1:
+                    time.sleep(0.8 * (attempt + 1))
+                elif m_idx < len(candidates) - 1:
+                    time.sleep(0.4)
+    raise RuntimeError(_format_friendly_ai_error(last_err))
 
 
 MANUAL_KEYWORDS = (
@@ -139,22 +202,6 @@ def _needs_manual_rag(prompt: str) -> bool:
 def _needs_live_db(prompt: str) -> bool:
     p = (prompt or "").lower()
     return any(k in p for k in LIVE_DB_KEYWORDS)
-
-
-def _make_genai_client(api_key: str) -> genai.Client:
-    return genai.Client(api_key=api_key, http_options={"timeout": 15000})
-
-
-def _make_gen_config(system_instruction: str, tools: Optional[list] = None) -> types.GenerateContentConfig:
-    kwargs: Dict[str, Any] = {"system_instruction": system_instruction}
-    if tools:
-        kwargs["tools"] = tools
-    # Disable thinking tokens on 2.5-flash for near-instant first-token latency
-    try:
-        kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-    except Exception:
-        pass
-    return types.GenerateContentConfig(**kwargs)
 
 
 class QueryPayload(BaseModel):
@@ -219,6 +266,57 @@ def check_ai_db_query_clearance(user) -> bool:
     return is_super_tier or has_delegated_power
 
 
+def _is_global_eru_999_ai_user(user) -> bool:
+    if not user:
+        return False
+
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    reg = str(getattr(user, "region", "") or "").strip().upper()
+    stn = str(getattr(user, "station", "") or "").strip().upper()
+    perms = _parse_user_perms(user)
+
+    if "A/2408" in fnum or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "IGP", "DIGP"}:
+        return True
+
+    if any(
+        perms.get(k) is True
+        for k in ("eru_999_global", "global_open", "bypass_jurisdiction", "view_global_roster", "global_observer")
+    ):
+        return True
+
+    if role in {"RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER", "REGIONAL_ADMIN"}:
+        return False
+    if any(kw in pos for kw in ("RPC", "D/RPC", "DEP RPC", "DEPUTY RPC", "REGIONAL COMMANDER")):
+        return False
+
+    if any(
+        kw in pos
+        for kw in (
+            "KMP COMMANDER",
+            "DEPUTY KMP COMMANDER",
+            "COMD KMP",
+            "DEPUTY COMD KMP",
+            "KMP ADMIN",
+            "ADMIN KMP",
+            "KMP OPERATIONS",
+            "OPERATIONS KMP",
+            "KMP OPS",
+            "DIRECTOR OPS",
+            "DIRECTOR OPERATIONS",
+            "KMP 999",
+            "999 ERU COMMANDER",
+            "COMMANDER ERU 999",
+        )
+    ):
+        return True
+
+    return reg in {"KMP HEADQUARTERS", "POLICE HEADQUARTERS"} and any(
+        "999" in f or "ERU" in f for f in (pos, stn, fnum)
+    )
+
+
 def check_ai_eru_999_clearance(user) -> bool:
     if not user:
         return False
@@ -226,17 +324,21 @@ def check_ai_eru_999_clearance(user) -> bool:
     pos = (getattr(user, "position", "") or "").strip().upper()
     stn = (getattr(user, "station", "") or "").strip().upper()
     fnum = (getattr(user, "fnum", "") or "").strip().upper()
-
     perms = _parse_user_perms(user)
-    if perms.get("acc_eru_999") is True:
+
+    if "A/2408" in fnum or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}:
+        return True
+    if perms.get("acc_eru_999") is False:
+        return False
+    if any(perms.get(k) is True for k in ("acc_eru_999", "eru_999_global", "global_open", "global_observer")):
         return True
 
-    if role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER"}:
+    if role in {"RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER"}:
         return True
     if any(
         kw in pos
         for kw in (
-            "RPC", "REGIONAL COMMANDER", "DEPUTY COMMANDER",
+            "RPC", "D/RPC", "DEP RPC", "DEPUTY RPC", "REGIONAL COMMANDER", "DEPUTY COMMANDER",
             "KMP COMMANDER", "DEPUTY KMP COMMANDER", "COMD KMP",
             "KMP ADMIN", "ADMIN KMP", "KMP OPERATIONS", "OPERATIONS KMP", "KMP OPS",
             "DIRECTOR OPS", "DIRECTOR OPERATIONS",
@@ -272,10 +374,14 @@ def _parse_history(raw_history: Optional[str]) -> List[Dict[str, str]]:
             role = str(item.get("role", "user")).strip().lower()
             content = str(item.get("content", item.get("text", ""))).strip()
             if content:
-                cleaned.append({
-                    "role": "model" if role in ("assistant", "model", "ai") else "user",
-                    "content": content[:1500],
-                })
+                mapped_role = "model" if role in ("assistant", "model", "ai") else "user"
+                if cleaned and cleaned[-1]["role"] == mapped_role:
+                    cleaned[-1]["content"] = (cleaned[-1]["content"] + "\n" + content)[:1500]
+                else:
+                    cleaned.append({"role": mapped_role, "content": content[:1500]})
+        # Avoid leading model turn without a preceding user turn
+        while cleaned and cleaned[0]["role"] == "model":
+            cleaned.pop(0)
         return cleaned
     except Exception:
         return []
@@ -375,15 +481,19 @@ def _build_user_scoped_tools(
 ):
     user_station_val = str(current_user.station).strip().upper() if current_user.station else "HQ"
     user_reg_val = str(getattr(current_user, "region", "") or "").strip().upper()
+    is_global_eru = is_top_admin or _is_global_eru_999_ai_user(current_user)
 
     def query_eru_999_dispatches(
         region: str = "",
         unit: str = "",
         category: str = "",
+        date_str: str = "",
         search: str = "",
         limit: int = 25,
     ) -> str:
-        """Query live 999 ERU emergency dispatches, response times, and category breakdowns."""
+        """Query live 999 ERU emergency dispatches, response times, and category breakdowns.
+        date_str accepts 'TODAY', 'DD/MM/YYYY', or empty for recent entries.
+        """
         tracker["tools_used"].append("999 ERU Ledger")
         if not check_ai_eru_999_clearance(current_user):
             return "ACCESS_DENIED: User does not have 999 ERU clearance."
@@ -393,7 +503,9 @@ def _build_user_scoped_tools(
                 return "999 ERU table is not configured."
 
             q = db.query(EruModel)
-            if not is_top_admin and user_reg_val and user_reg_val not in ("KMP HEADQUARTERS", "POLICE HEADQUARTERS"):
+            if not is_global_eru:
+                if not user_reg_val:
+                    return "ACCESS_DENIED: Your account has no assigned region for 999 ERU."
                 if hasattr(EruModel, "region"):
                     q = q.filter(func.upper(EruModel.region) == user_reg_val)
             elif region and region.strip().upper() not in ("ALL", "ALL REGIONS"):
@@ -404,6 +516,12 @@ def _build_user_scoped_tools(
             if category and category.strip().upper() not in ("ALL", "ALL CATEGORIES"):
                 q = q.filter(func.upper(EruModel.category).ilike(f"%{category.strip().upper()}%"))
 
+            d_filter = (date_str or "").strip().upper()
+            if d_filter == "TODAY":
+                d_filter = datetime.now(EAT_TZ).strftime("%d/%m/%Y")
+            if d_filter and hasattr(EruModel, "date"):
+                q = q.filter(EruModel.date == d_filter)
+
             recs = q.order_by(EruModel.id.desc()).limit(min(max(limit, 1), 50)).all()
             if search and search.strip():
                 s = search.strip().upper()
@@ -413,7 +531,8 @@ def _build_user_scoped_tools(
                 ]
 
             if not recs:
-                return "No matching 999 ERU dispatches found."
+                scope_lbl = f" for {d_filter}" if d_filter else ""
+                return f"No matching 999 ERU dispatches found{scope_lbl}."
 
             tracker["records_scanned"] += len(recs)
             cat_counts: Dict[str, int] = {}
@@ -539,9 +658,17 @@ def _build_user_scoped_tools(
                 CrimeModel = getattr(models, "Crime_Reports", getattr(models, "CrimeReports", None))
                 if CrimeModel:
                     q = _scope(db.query(CrimeModel), CrimeModel)
-                    if keyword and hasattr(CrimeModel, "offence") and hasattr(CrimeModel, "narrative"):
+                    offence_col = getattr(CrimeModel, "offence_category", None) or getattr(CrimeModel, "offence", None)
+                    narrative_col = getattr(CrimeModel, "narrative", None)
+                    if keyword:
                         kw = f"%{keyword.strip()}%"
-                        q = q.filter(or_(CrimeModel.offence.ilike(kw), CrimeModel.narrative.ilike(kw)))
+                        conds = []
+                        if offence_col is not None:
+                            conds.append(offence_col.ilike(kw))
+                        if narrative_col is not None:
+                            conds.append(narrative_col.ilike(kw))
+                        if conds:
+                            q = q.filter(or_(*conds))
                     recs = q.order_by(CrimeModel.id.desc()).limit(20).all()
                     tracker["records_scanned"] += len(recs)
                     if recs:
@@ -549,7 +676,7 @@ def _build_user_scoped_tools(
                             "Crime Registry:\n"
                             + "\n".join(
                                 f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'sd_ref', '')} | "
-                                f"{getattr(r, 'offence', 'N/A')}: {str(getattr(r, 'narrative', ''))[:120]}"
+                                f"{getattr(r, 'offence_category', None) or getattr(r, 'offence', 'N/A')}: {str(getattr(r, 'narrative', ''))[:120]}"
                                 for r in recs
                             )
                         )
@@ -570,7 +697,11 @@ def _build_user_scoped_tools(
                         )
 
             if dom in ("ALL", "EXHIBITS"):
-                ExModel = getattr(models, "Exhibits", getattr(models, "ImpoundedExhibits", None))
+                ExModel = getattr(
+                    models,
+                    "Impounded_Exhibits",
+                    getattr(models, "Exhibits", getattr(models, "ImpoundedExhibits", None)),
+                )
                 if ExModel:
                     recs = _scope(db.query(ExModel), ExModel).order_by(ExModel.id.desc()).limit(15).all()
                     tracker["records_scanned"] += len(recs)
@@ -664,13 +795,22 @@ def _build_user_scoped_tools(
                         lines.append(line)
                     return f"Matched Officers ({len(lines)}):\n" + "\n".join(lines)
 
-            all_recs = [r for r in base_q.all() if not is_invalid_roster_entry(r)]
-            tracker["records_scanned"] += len(all_recs)
-            if not all_recs:
-                return "No active Nominal Roll records found in your jurisdiction."
+            # Low-memory summary scan using only required columns + yield_per
+            summary_cols = [
+                getattr(HrModel, c)
+                for c in ("id", "f_num", "fnum", "rank", "name", "sex", "status", "station", "region", "do_post", "dopost")
+                if hasattr(HrModel, c)
+            ]
+            scan_q = base_q.options(load_only(*summary_cols)) if summary_cols else base_q
 
             rank_dist, sex_dist, status_dist, station_dist = {}, {}, {}, {}
-            for r in all_recs:
+            overdue_matches = []
+            total_active = 0
+
+            for r in scan_q.yield_per(500):
+                if is_invalid_roster_entry(r):
+                    continue
+                total_active += 1
                 rk = str(getattr(r, "rank", "") or "UNKNOWN").strip().upper()
                 sx = "FEMALE" if "F" in str(getattr(r, "sex", "M") or "M").upper() else "MALE"
                 st = normalize_personnel_status(getattr(r, "status", "ACTIVE"))
@@ -680,26 +820,28 @@ def _build_user_scoped_tools(
                 status_dist[st] = status_dist.get(st, 0) + 1
                 station_dist[stn] = station_dist.get(stn, 0) + 1
 
+                if overdue_rotation_only and len(overdue_matches) < 20:
+                    do_post_val = getattr(r, "do_post", getattr(r, "dopost", None))
+                    if calculate_deployment_length_bracket(do_post_val) == "5+ YEARS (OVERDUE ROTATION)":
+                        overdue_matches.append(
+                            f"- {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {getattr(r, 'rank', '')} {getattr(r, 'name', '')} | "
+                            f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | At Station: {calculate_exact_years(do_post_val)}y"
+                        )
+
+            tracker["records_scanned"] += total_active
+            if total_active == 0:
+                return "No active Nominal Roll records found in your jurisdiction."
+
             summary = (
-                f"Nominal Roll Summary (Total Active: {len(all_recs)}):\n"
+                f"Nominal Roll Summary (Total Active: {total_active}):\n"
                 f"- Gender: {json.dumps(sex_dist)}\n"
                 f"- Status: {json.dumps(status_dist)}\n"
                 f"- Top Ranks: {json.dumps(dict(sorted(rank_dist.items(), key=lambda x: x[1], reverse=True)[:15]))}\n"
                 f"- Top Stations: {json.dumps(dict(sorted(station_dist.items(), key=lambda x: x[1], reverse=True)[:15]))}\n"
             )
 
-            if overdue_rotation_only:
-                matches = [
-                    r for r in all_recs
-                    if calculate_deployment_length_bracket(getattr(r, "do_post", getattr(r, "dopost", None))) == "5+ YEARS (OVERDUE ROTATION)"
-                ][:20]
-                if matches:
-                    lines = [
-                        f"- {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {getattr(r, 'rank', '')} {getattr(r, 'name', '')} | "
-                        f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | At Station: {calculate_exact_years(getattr(r, 'do_post', getattr(r, 'dopost', None)))}y"
-                        for r in matches
-                    ]
-                    summary += "\nOverdue for Rotation (5+ yrs):\n" + "\n".join(lines)
+            if overdue_rotation_only and overdue_matches:
+                summary += "\nOverdue for Rotation (5+ yrs):\n" + "\n".join(overdue_matches)
 
             return summary
         except Exception as e:
@@ -737,6 +879,28 @@ def _build_user_scoped_tools(
     ]
 
 
+def _try_direct_db_fallback(prompt: str, tools_list: Optional[list]) -> Optional[str]:
+    """Provides a direct scoped SQL readout when Gemini servers return 503/429 on live operational queries."""
+    if not tools_list:
+        return None
+    tool_map = {fn.__name__: fn for fn in tools_list}
+    p = (prompt or "").lower()
+
+    try:
+        if any(k in p for k in ("999", "eru", "dispatch", "response time")) and "query_eru_999_dispatches" in tool_map:
+            res = tool_map["query_eru_999_dispatches"](date_str="TODAY" if "today" in p else "")
+            return f"AI model servers are temporarily busy; displaying live 999 ERU database readout:\n\n{res}\n\n[OPEN:eru_999]"
+        if any(k in p for k in ("charge office", "active desk", "handover", "duty officer")) and "query_charge_office_status" in tool_map:
+            res = tool_map["query_charge_office_status"](include_desks=True)
+            return f"AI model servers are temporarily busy; displaying live Charge Office readout:\n\n{res}\n\n[OPEN:charge_office_handover]"
+        if any(k in p for k in ("lockup", "lock-up", "overstay", "detainee", "cell census")) and "query_lockup_matrix" in tool_map:
+            res = tool_map["query_lockup_matrix"]()
+            return f"AI model servers are temporarily busy; displaying live Lock-up Matrix readout:\n\n{res}\n\n[OPEN:lockup-matrix]"
+    except Exception as fb_err:
+        print(f"[AI Direct DB Fallback] failed: {fb_err}")
+    return None
+
+
 def _build_system_rules(
     current_user: models.Users,
     can_view_confidential_hr: bool,
@@ -771,7 +935,7 @@ def _build_system_rules(
 # 3. STATUS, KILL-SWITCH & DIAGNOSTICS ENDPOINTS
 # ====================================================================
 @router.get("/db-query-status")
-async def get_ai_db_query_status(
+def get_ai_db_query_status(
     db: Session = Depends(get_db),
     current_user: models.Users = Depends(get_current_user),
 ):
@@ -787,7 +951,7 @@ async def get_ai_db_query_status(
 
 
 @router.post("/admin/toggle-db-query")
-async def toggle_ai_database_queries(
+def toggle_ai_database_queries(
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user),
@@ -839,7 +1003,7 @@ async def toggle_ai_database_queries(
 
 
 @router.get("/crashes")
-async def get_recent_crashes(
+def get_recent_crashes(
     db: Session = Depends(get_db),
     current_user: models.Users = Depends(get_current_user),
 ):
@@ -865,7 +1029,7 @@ async def get_recent_crashes(
 
 
 @router.post("/verify-diagnosis")
-async def verify_client_diagnosis(
+def verify_client_diagnosis(
     payload: DiagnosisVerificationPayload,
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
@@ -909,14 +1073,15 @@ async def verify_client_diagnosis(
 
         return {"status": "success", "verification_report": response.text if hasattr(response, "text") else str(response)}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"AI Diagnosis Verification Failed: {str(e)}")
+        print(f"[AI Diagnosis Error]: {e}")
+        raise HTTPException(status_code=503, detail=_format_friendly_ai_error(e))
 
 
 # ====================================================================
 # 4. PUBLIC ASSISTANT (CONVERSATIONAL + DOCS ONLY)
 # ====================================================================
 @router.post("/public-query")
-async def process_public_tactical_query(
+def process_public_tactical_query(
     payload: PublicQueryPayload,
     db: Session = Depends(get_db),
 ):
@@ -982,14 +1147,15 @@ async def process_public_tactical_query(
             },
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Public Assistant Error: {str(e)}")
+        print(f"[Public AI Error]: {e}")
+        raise HTTPException(status_code=503, detail=_format_friendly_ai_error(e))
 
 
 # ====================================================================
 # 5. AUTHENTICATED TACTICAL AI (MULTI-TURN + FAST PRE-ROUTING)
 # ====================================================================
 @router.post("/query")
-async def process_tactical_query(
+def process_tactical_query(
     prompt: str = Form(...),
     target_region: str = Form("ALL REGIONS"),
     target_station: str = Form("ALL STATIONS"),
@@ -1051,19 +1217,26 @@ async def process_tactical_query(
             else None
         )
 
-        file_bytes = await file.read() if file else None
+        file_bytes = file.file.read() if file else None
         file_mime = file.content_type if file else None
         contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
 
-        response, used_model = _generate_content_with_fallback(
-            client=client,
-            contents=contents,
-            system_instruction=system_rules,
-            tools=tools_list,
-        )
-
-        raw_text = response.text if hasattr(response, "text") else str(response)
-        clean_reply, followups = _extract_suggested_followups(raw_text)
+        try:
+            response, used_model = _generate_content_with_fallback(
+                client=client,
+                contents=contents,
+                system_instruction=system_rules,
+                tools=tools_list,
+            )
+            raw_text = response.text if hasattr(response, "text") else str(response)
+            clean_reply, followups = _extract_suggested_followups(raw_text)
+        except Exception as ai_err:
+            direct_reply = _try_direct_db_fallback(prompt, tools_list)
+            if not direct_reply:
+                raise ai_err
+            clean_reply = direct_reply
+            followups = []
+            used_model = "direct-sql-fallback"
 
         try:
             LogModel = getattr(models, "AI_Command_Logs", getattr(models, "AICommandLogs", None))
@@ -1105,14 +1278,14 @@ async def process_tactical_query(
         }
     except Exception as e:
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Google API Connectivity Issue: {str(e)}")
+        raise HTTPException(status_code=503, detail=_format_friendly_ai_error(e))
 
 
 # ====================================================================
 # 6. STREAMING SSE ENDPOINT (FAST WORD-BY-WORD LIVE RESPONSE)
 # ====================================================================
 @router.post("/query/stream")
-async def stream_tactical_query(
+def stream_tactical_query(
     prompt: str = Form(...),
     target_region: str = Form("ALL REGIONS"),
     target_station: str = Form("ALL STATIONS"),
@@ -1127,7 +1300,7 @@ async def stream_tactical_query(
     if not api_key:
         raise HTTPException(status_code=401, detail="GEMINI_API_KEY is missing from the server environment.")
 
-    file_bytes = await file.read() if file else None
+    file_bytes = file.file.read() if file else None
     file_mime = file.content_type if file else None
     parsed_history = _parse_history(history)
 
@@ -1179,31 +1352,48 @@ async def stream_tactical_query(
 
         enriched_prompt = f"{manual_context}\n\nUSER QUESTION: {prompt}" if manual_context else prompt
         contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
-        gen_config = _make_gen_config(system_rules, tools=tools_list)
 
-        for m in _get_candidate_models():
-            try:
-                stream = client.models.generate_content_stream(
-                    model=m,
-                    contents=contents,
-                    config=gen_config,
-                )
-                used_model = m
-                for chunk in stream:
-                    chunk_text = getattr(chunk, "text", None)
-                    if chunk_text:
-                        full_reply.append(chunk_text)
-                        yield f"data: {json.dumps({'type': 'token', 'text': chunk_text})}\n\n"
-                break
-            except Exception as err:
-                last_err = err
-                if full_reply or not _is_retryable_model_error(err):
+        candidates = _get_candidate_models()
+        for m_idx, m in enumerate(candidates):
+            gen_config = _make_gen_config(system_rules, tools=tools_list, model_name=m)
+            for attempt in range(2):
+                try:
+                    stream = client.models.generate_content_stream(
+                        model=m,
+                        contents=contents,
+                        config=gen_config,
+                    )
+                    used_model = m
+                    for chunk in stream:
+                        chunk_text = getattr(chunk, "text", None)
+                        if chunk_text:
+                            full_reply.append(chunk_text)
+                            yield f"data: {json.dumps({'type': 'token', 'text': chunk_text})}\n\n"
                     break
-                continue
+                except Exception as err:
+                    last_err = err
+                    print(f"[AI Stream Fallback] model={m} attempt={attempt + 1} failed: {err}")
+                    if full_reply or not _is_retryable_model_error(err):
+                        break
+                    msg = str(err).upper()
+                    if "404" in msg or "NOT_FOUND" in msg:
+                        break
+                    if attempt == 0:
+                        time.sleep(0.8)
+                    elif m_idx < len(candidates) - 1:
+                        time.sleep(0.4)
+            if full_reply:
+                break
 
         if not full_reply and last_err:
-            yield f"data: {json.dumps({'type': 'error', 'text': f'AI server busy: {str(last_err)}'})}\n\n"
-            return
+            direct_reply = _try_direct_db_fallback(prompt, tools_list)
+            if direct_reply:
+                full_reply.append(direct_reply)
+                used_model = "direct-sql-fallback"
+                yield f"data: {json.dumps({'type': 'token', 'text': direct_reply})}\n\n"
+            else:
+                yield f"data: {json.dumps({'type': 'error', 'text': _format_friendly_ai_error(last_err)})}\n\n"
+                return
 
         clean_reply, followups = _extract_suggested_followups("".join(full_reply))
 
@@ -1237,7 +1427,7 @@ async def stream_tactical_query(
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache, no-transform"},
     )
 
 
