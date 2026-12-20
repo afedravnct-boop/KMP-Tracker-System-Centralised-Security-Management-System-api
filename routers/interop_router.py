@@ -75,6 +75,82 @@ PROSECUTABLE_ODPP_REF_TYPES = {"CRB", "TAR"}
 
 _INTEROP_UNIVERSAL_KILL_ACTIVE = False
 
+TOP_TIER_INTEROP_POSITIONS = (
+    "PRINCIPAL SUPER ADMIN",
+    "SUPER ADMIN",
+    "ASSISTANT SUPER ADMIN",
+    "KMP COMMANDER",
+    "DEPUTY KMP COMMANDER",
+    "COMD KMP",
+    "KMP ADMIN",
+    "KMP ADMIN OFFICER",
+    "ADMIN KMP",
+    "DIRECTOR OPS",
+    "DIRECTOR OPERATIONS",
+    "DIRECTOR CID",
+    "DIRECTOR CI",
+    "DIRECTOR CT",
+)
+
+REGIONAL_TIER_ROLES = {
+    "RPC",
+    "DEPUTY_RPC",
+    "D_RPC",
+    "DEPUTY COMMANDER",
+    "REGIONAL_ADMIN",
+    "SYSTEM_MANAGER",
+    "ASSISTANT_SYSTEM_MANAGER",
+}
+
+REGIONAL_TIER_POSITIONS = (
+    "RPC",
+    "D/RPC",
+    "DEP RPC",
+    "DEPUTY RPC",
+    "REGIONAL COMMANDER",
+    "DEPUTY COMMANDER",
+    "REGIONAL HR",
+    "HR OFFICER",
+    "HUMAN RESOURCE",
+    "REGIONAL ADMIN",
+    "REGIONAL DATA",
+)
+
+
+def _resolve_effective_interop_scope(user, access: Optional[InteropAccess] = None) -> str:
+    """
+    Returns 'GLOBAL', 'REGIONAL', 'DIVISION', or 'STATION':
+      - GLOBAL: Super Admin, Assistant Super Admin, A/2408, IGP/DIGP, Top-Tier KMP Command
+      - REGIONAL: RPCs, Deputy RPCs, Regional HR / HR Officers, Regional Admins
+      - DIVISION / STATION: Falls back to access.scope
+    """
+    if not user:
+        return access.scope if access else "STATION"
+
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+
+    # 1. Super Admin & Top-Tier Command -> ALL REGIONS
+    if (
+        "A/2408" in fnum
+        or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "IGP", "DIGP"}
+        or any(kw in pos for kw in TOP_TIER_INTEROP_POSITIONS)
+    ):
+        return "GLOBAL"
+
+    # 2. RPCs, Regional HR & Regional Admins -> OWN REGION
+    if (
+        role in REGIONAL_TIER_ROLES
+        or any(kw in pos for kw in REGIONAL_TIER_POSITIONS)
+    ):
+        return "REGIONAL"
+
+    # 3. Respect existing GLOBAL/REGIONAL/DIVISION/STATION from resolve_interop_access
+    if access and access.scope in {"GLOBAL", "ALL", "KMP_ALL"}:
+        return "GLOBAL"
+    return access.scope if access else "STATION"
+
 
 def _can_toggle_interop_kill(user) -> bool:
     role = str(getattr(user, "role", "") or "").strip().upper()
@@ -968,7 +1044,8 @@ async def interop_health():
     return {
         "service": "kmp_csdms_interop_gateway",
         "schema_version": "2.0",
-        "interop_enabled": cfg["interop_enabled"],
+        "interop_enabled": cfg["interop_enabled"] and not _INTEROP_UNIVERSAL_KILL_ACTIVE,
+        "universal_kill_active": _INTEROP_UNIVERSAL_KILL_ACTIVE,
         "gateways": {
             "upf_crms": {"enabled": cfg["crms_enabled"], "configured": bool(cfg["crms_base_url"])},
             "cid_queue": {"enabled": cfg["cid_enabled"], "mode": "INTERNAL_UPF"},
@@ -979,8 +1056,6 @@ async def interop_health():
         },
         "mtls_required_for_callbacks": cfg["mtls_required"],
         "checked_at_eat": datetime.now(EAT_TZ).isoformat(timespec="seconds"),
-        "interop_enabled": cfg["interop_enabled"] and not _INTEROP_UNIVERSAL_KILL_ACTIVE,
-        "universal_kill_active": _INTEROP_UNIVERSAL_KILL_ACTIVE,
     }
 
 
@@ -988,10 +1063,11 @@ async def interop_health():
 def get_my_interop_access(current_user=Depends(get_current_user)):
     """Returns the authenticated officer's resolved Interop clearance (or HTTP 403 if unauthorized)."""
     access = resolve_interop_access(current_user)
+    effective_scope = _resolve_effective_interop_scope(current_user, access)
     return {
         "allowed": True,
         "tier": access.tier,
-        "scope": access.scope,
+        "scope": effective_scope,
         "can_dispatch": access.can_dispatch,
         "can_execute_disposal": access.can_execute_disposal,
         "portfolio_filter": access.portfolio_filter,
@@ -1000,6 +1076,7 @@ def get_my_interop_access(current_user=Depends(get_current_user)):
         "division": getattr(current_user, "division", None),
         "station": getattr(current_user, "station", None),
     }
+
 
 @router.get("/kill-switch/status")
 def get_interop_kill_status(current_user=Depends(get_current_user)):
@@ -1579,6 +1656,7 @@ def list_scoped_interop_cases(
 ):
     """Returns territorially scoped Interop cases for authorized Command, CID, CI, CFPU, and Traffic tiers."""
     access = resolve_interop_access(current_user)
+    effective_scope = _resolve_effective_interop_scope(current_user, access)
     query = apply_interop_scope(db, current_user, access, db.query(InteropCaseLink), InteropCaseLink)
 
     # Specialist portfolio filters (unless Admin elevated with interop_portfolio_all)
@@ -1638,7 +1716,7 @@ def list_scoped_interop_cases(
         "count": len(rows),
         "caller_access": {
             "tier": access.tier,
-            "scope": access.scope,
+            "scope": effective_scope,
             "can_dispatch": access.can_dispatch,
             "can_execute_disposal": access.can_execute_disposal,
             "portfolio_filter": access.portfolio_filter,
@@ -1712,6 +1790,7 @@ async def get_case_interop_status(
     exhibits = _find_matching_exhibits(db, link)
     return _serialize_case_link(link, recent_txs=recent_txs, exhibits=exhibits, access=access)
 
+
 def _normalize_interop_region(val: Optional[str]) -> str:
     raw = str(val or "").strip().upper()
     if raw in {"KMP", "KMP HQ", "KMP HQS", "KMP HEADQUATERS"}:
@@ -1769,32 +1848,6 @@ def _expand_interop_station_variants(station_val: str) -> List[str]:
     return [v for v in expanded if v]
 
 
-TOP_TIER_INTEROP_POSITIONS = (
-    "PRINCIPAL SUPER ADMIN",
-    "SUPER ADMIN",
-    "ASSISTANT SUPER ADMIN",
-    "KMP COMMANDER",
-    "DEPUTY KMP COMMANDER",
-    "COMD KMP",
-    "KMP ADMIN",
-    "KMP ADMIN OFFICER",
-    "ADMIN KMP",
-)
-
-
-def _is_unrestricted_interop_command(user, access: Optional[InteropAccess] = None) -> bool:
-    if access and access.scope in {"GLOBAL", "ALL", "KMP_ALL"}:
-        return True
-    if not user:
-        return False
-    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
-    role = str(getattr(user, "role", "") or "").strip().upper()
-    pos = str(getattr(user, "position", "") or "").strip().upper()
-    if "A/2408" in fnum or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}:
-        return True
-    return any(kw in pos for kw in TOP_TIER_INTEROP_POSITIONS)
-
-
 @router.get("/hierarchy")
 def get_interop_hierarchy(
     db: Session = Depends(get_db),
@@ -1802,7 +1855,8 @@ def get_interop_hierarchy(
 ):
     """Returns server-scoped Region -> Division -> Station/Post hierarchy for the Interop Gateway."""
     access = resolve_interop_access(current_user)
-    is_global = _is_unrestricted_interop_command(current_user, access)
+    effective_scope = _resolve_effective_interop_scope(current_user, access)
+    is_global = effective_scope == "GLOBAL"
     user_reg = _normalize_interop_region(getattr(current_user, "region", ""))
     user_div = str(getattr(current_user, "division", "") or "").strip().upper()
     user_stn = _normalize_interop_station(getattr(current_user, "station", ""))
@@ -1819,9 +1873,9 @@ def get_interop_hierarchy(
         if not is_global:
             if user_reg and r != user_reg:
                 return
-            if access.scope == "DIVISION" and user_div and d != user_div and s != user_div:
+            if effective_scope == "DIVISION" and user_div and d != user_div and s != user_div:
                 return
-            if access.scope == "STATION" and user_stn and s != user_stn:
+            if effective_scope == "STATION" and user_stn and s != user_stn:
                 return
         tree.setdefault(r, {}).setdefault(d, set()).add(s)
 
@@ -1864,7 +1918,7 @@ def get_interop_hierarchy(
     }
 
     return {
-        "scope": "GLOBAL" if is_global else access.scope,
+        "scope": effective_scope,
         "regions": regions,
         "hierarchy": hierarchy,
         "divisions_by_region": divisions_by_region,
@@ -1882,7 +1936,8 @@ def get_interop_station_cases(
 ):
     """Returns lightweight SD-reference rows for a single station (no full report blobs)."""
     access = resolve_interop_access(current_user)
-    is_global = _is_unrestricted_interop_command(current_user, access)
+    effective_scope = _resolve_effective_interop_scope(current_user, access)
+    is_global = effective_scope == "GLOBAL"
     Report = models.Crime_Reports
 
     stn_variants = _expand_interop_station_variants(station)
