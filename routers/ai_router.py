@@ -7,10 +7,10 @@ import traceback
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any
 
-from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Request, BackgroundTasks
+from fastapi import APIRouter, Body, HTTPException, Depends, UploadFile, File, Form, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session
 from sqlalchemy import text, func, or_
 from google import genai
 from google.genai import types
@@ -38,6 +38,9 @@ router = APIRouter(prefix="/api/v1/ai", tags=["Tactical AI Console"])
 
 EAT_TZ = timezone(timedelta(hours=3))
 
+# ====================================================================
+# 0. MODEL FALLBACK CHAIN, RETRY POLICY & PRIVACY GATE
+# ====================================================================
 _RETRYABLE_STATUS_CODES = {404, 408, 429, 500, 502, 503, 504}
 _RETRYABLE_PHRASES = (
     "NOT_FOUND",
@@ -54,6 +57,13 @@ _RETRYABLE_PHRASES = (
     "CONNECTION ABORTED",
 )
 
+_RETIRED_MODEL_PREFIXES = ("gemini-2.0", "gemini-2.5", "gemini-4-argon")
+
+# Default False: hard-redacts NIN, TIN, Phone/Contact, Bank Account, DOB in Python before LLM egress.
+# Only set AI_ALLOW_PII_TO_LLM=true on Paid Gemini API / Vertex AI / Private Self-Hosted models.
+def _allow_pii_to_llm() -> bool:
+    return os.getenv("AI_ALLOW_PII_TO_LLM", "false").strip().lower() in ("1", "true", "yes", "on")
+
 
 def _get_candidate_models() -> List[str]:
     env_primary = (os.getenv("GEMINI_MODEL") or "").strip()
@@ -64,6 +74,7 @@ def _get_candidate_models() -> List[str]:
     ]
     defaults = [
         "gemini-helium",
+        "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
@@ -77,30 +88,28 @@ def _get_candidate_models() -> List[str]:
         if (
             clean
             and clean not in seen
-            and not clean.startswith("gemini-2.0")
-            and not clean.startswith("gemini-2.5")
+            and not any(clean.startswith(pref) for pref in _RETIRED_MODEL_PREFIXES)
         ):
             seen.add(clean)
             result.append(clean)
     return result
 
 
-def _make_gen_config(
-    system_instruction: str,
-    tools: Optional[list] = None,
-    model_name: str = "",
-) -> types.GenerateContentConfig:
-    kwargs: Dict[str, Any] = {"system_instruction": system_instruction}
-    if tools:
-        kwargs["tools"] = tools
+def _is_retryable_model_error(err: Exception) -> bool:
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+    if isinstance(code, int) and code in _RETRYABLE_STATUS_CODES:
+        return True
 
-    m = (model_name or "").lower()
-    try:
-        if any(tag in m for tag in ("gemini-helium", "gemini-4", "gemini-3.")):
-            kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
-    except Exception:
-        pass
-    return types.GenerateContentConfig(**kwargs)
+    msg = str(err).upper()
+    if any(k in msg for k in ("PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT")) or re.search(
+        r"\b(401|403)\b", msg
+    ):
+        return False
+
+    if any(phrase in msg for phrase in _RETRYABLE_PHRASES):
+        return True
+
+    return bool(re.search(r"\b(404|408|429|500|502|503|504)\b", msg))
 
 
 def _format_friendly_ai_error(err: Optional[Exception]) -> str:
@@ -130,20 +139,11 @@ def _make_genai_client(api_key: str) -> genai.Client:
         return genai.Client(api_key=api_key, http_options={"timeout": 20000})
 
 
-def _make_gen_config(
-    system_instruction: str,
-    tools: Optional[list] = None,
-    model_name: str = "",
-) -> types.GenerateContentConfig:
+def _make_gen_config(system_instruction: str, model_name: str = "") -> types.GenerateContentConfig:
     kwargs: Dict[str, Any] = {"system_instruction": system_instruction}
-    if tools:
-        kwargs["tools"] = tools
-
     m = (model_name or "").lower()
     try:
-        if "2.5" in m:
-            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-        elif "3." in m:
+        if any(tag in m for tag in ("gemini-helium", "gemini-4", "gemini-3.")):
             kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
     except Exception:
         pass
@@ -154,13 +154,12 @@ def _generate_content_with_fallback(
     client: genai.Client,
     contents: Any,
     system_instruction: str,
-    tools: Optional[list] = None,
     max_attempts_per_model: int = 2,
 ):
     last_err = None
     candidates = _get_candidate_models()
     for m_idx, model_name in enumerate(candidates):
-        cfg = _make_gen_config(system_instruction, tools=tools, model_name=model_name)
+        cfg = _make_gen_config(system_instruction, model_name=model_name)
         for attempt in range(max_attempts_per_model):
             try:
                 resp = client.models.generate_content(
@@ -185,36 +184,9 @@ def _generate_content_with_fallback(
     raise RuntimeError(_format_friendly_ai_error(last_err))
 
 
-MANUAL_KEYWORDS = (
-    "how do i", "how to", "where is", "what is", "guide", "manual", "steps",
-    "help", "error", "glitch", "crash", "cannot", "can't", "failed", "why",
-    "lockout", "otp", "desk verification", "dns", "zip password", "decrypt",
-    "failover", "gmail", "email not", "read-only", "observer", "update button",
-    "statement", "sign up", "signup", "password reset", "forgot", "policy",
-)
-
-LIVE_DB_KEYWORDS = (
-    "today", "yesterday", "this week", "last week", "recent", "latest", "count",
-    "how many", "total", "summary", "summarize", "list", "show", "active",
-    "999", "eru", "dispatch", "response time", "handover", "desk", "lockup",
-    "lock-up", "suspect", "overstay", "crime", "case", "sd ref", "crb",
-    "exhibit", "impounded", "accident", "agric", "arrest", "remand", "convict",
-    "nominal roll", "census", "rank", "manpower", "officer", "overdue", "rotation",
-    "station", "region", "mukono", "kawempe", "seeta", "katwe", "jinja road",
-    "document", "uploaded", "report", "stats", "statistics",
-)
-
-
-def _needs_manual_rag(prompt: str) -> bool:
-    p = (prompt or "").lower()
-    return any(k in p for k in MANUAL_KEYWORDS)
-
-
-def _needs_live_db(prompt: str) -> bool:
-    p = (prompt or "").lower()
-    return any(k in p for k in LIVE_DB_KEYWORDS)
-
-
+# ====================================================================
+# 1. PYDANTIC PAYLOADS
+# ====================================================================
 class QueryPayload(BaseModel):
     prompt: str
     target_region: str = "ALL REGIONS"
@@ -226,6 +198,10 @@ class PublicQueryPayload(BaseModel):
     history: Optional[List[Dict[str, str]]] = None
 
 
+class ToggleDbQueryPayload(BaseModel):
+    scope: Optional[str] = "GLOBAL"
+
+
 class DiagnosisVerificationPayload(BaseModel):
     glitch_category: str
     page_name: str
@@ -235,9 +211,70 @@ class DiagnosisVerificationPayload(BaseModel):
     network_errors: list[str] = []
 
 
+class CrashTelemetryPayload(BaseModel):
+    glitch_category: str
+    page_name: str
+    element_point: str
+    description: str
+    console_logs: list[str] = []
+    network_errors: list[str] = []
+
+
 # ====================================================================
-# 1. CLEARANCE & GOVERNANCE HELPERS
+# 2. CLEARANCE, RBAC SCOPING & PYTHON PII SANITIZATION
 # ====================================================================
+KMP_GLOBAL_COMMAND_POSITIONS = (
+    "PRINCIPAL SUPER ADMIN",
+    "SUPER ADMIN",
+    "ASSISTANT SUPER ADMIN",
+    "KMP COMMANDER",
+    "DEPUTY KMP COMMANDER",
+    "COMD KMP",
+    "DEPUTY COMD KMP",
+    "KMP ADMIN",
+    "KMP ADMIN OFFICER",
+    "ADMIN KMP",
+    "KMP OPERATIONS",
+    "OPERATIONS KMP",
+    "KMP OPS",
+    "KMP CID",
+    "KMP CI",
+    "KMP TRAFFIC",
+    "DIRECTOR HRM",
+    "DIRECTOR OPS",
+    "DIRECTOR OPERATIONS",
+    "DIRECTOR CID",
+    "DIRECTOR CI",
+    "DIRECTOR CT",
+    "IGP",
+    "DIGP",
+)
+
+REGIONAL_COMMAND_ROLES = {
+    "RPC",
+    "DEPUTY_RPC",
+    "D_RPC",
+    "DEPUTY COMMANDER",
+    "REGIONAL_ADMIN",
+    "SYSTEM_MANAGER",
+    "ASSISTANT_SYSTEM_MANAGER",
+}
+
+REGIONAL_COMMAND_POSITIONS = (
+    "RPC",
+    "D/RPC",
+    "DEP RPC",
+    "DEPUTY RPC",
+    "REGIONAL COMMANDER",
+    "DEPUTY COMMANDER",
+    "REGIONAL HR",
+    "HR OFFICER",
+    "HUMAN RESOURCE",
+    "REGIONAL ADMIN",
+    "REGIONAL DATA",
+)
+
+
 def _parse_user_perms(user) -> dict:
     perms = getattr(user, "permissions", None) or {}
     if isinstance(perms, str):
@@ -248,33 +285,63 @@ def _parse_user_perms(user) -> dict:
     return perms if isinstance(perms, dict) else {}
 
 
-def is_db_query_globally_enabled(user, db: Session) -> bool:
-    role = (user.role or "").upper()
-    if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
-        return True
-
-    ConfigModel = getattr(models, "SystemConfig", None)
-    if not ConfigModel:
-        return True
-    config = db.query(ConfigModel).filter(ConfigModel.config_key == "ai_database_query_enabled").first()
-    if config and str(config.config_value).lower() == "false":
+def _is_high_command_admin(user) -> bool:
+    if not user:
         return False
-    return True
-
-
-def check_ai_db_query_clearance(user) -> bool:
-    role = (user.role or "").upper()
-    if role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
-        return True
-
-    perms = _parse_user_perms(user)
-    is_super_tier = role == "ADMIN"
-    has_delegated_power = (
-        perms.get("can_approve") is True
-        or perms.get("system_admin") is True
-        or perms.get("ai_hr_access") is True
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    return (
+        "A/2408" in fnum
+        or role in {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "IGP", "DIGP"}
+        or any(kw in pos for kw in KMP_GLOBAL_COMMAND_POSITIONS)
     )
-    return is_super_tier or has_delegated_power
+
+
+def _get_ai_hr_scope(user) -> Optional[str]:
+    """
+    Deterministic 3-tier Nominal Roll scope for Tactical AI:
+      - GLOBAL: Super Admin, A/2408, Assistant Super Admin, KMP Top Tiers, or global HR flags
+      - REGIONAL: RPCs, Deputy RPCs, Regional HR Officers, Regional Admins
+      - STATION: Station ADMIN or officers explicitly granted ai_hr_access / can_approve
+      - None: No Nominal Roll access
+    """
+    if not user:
+        return None
+
+    role = str(getattr(user, "role", "") or "").strip().upper()
+    pos = str(getattr(user, "position", "") or "").strip().upper()
+    perms = _parse_user_perms(user)
+
+    if (
+        _is_high_command_admin(user)
+        or perms.get("ai_hr_global") is True
+        or perms.get("view_global_roster") is True
+        or perms.get("global_open") is True
+        or perms.get("global_observer") is True
+    ):
+        return "GLOBAL"
+
+    if role in REGIONAL_COMMAND_ROLES or any(kw in pos for kw in REGIONAL_COMMAND_POSITIONS):
+        return "REGIONAL"
+
+    if (
+        role == "ADMIN"
+        or perms.get("ai_hr_access") is True
+        or perms.get("can_approve") is True
+        or perms.get("system_admin") is True
+    ):
+        return "STATION"
+
+    return None
+
+
+def _get_ai_ops_scope(user) -> str:
+    """Returns 'GLOBAL', 'REGIONAL', or 'STATION' for operational modules (Crime, Lock-up, Charge Office, Exhibits)."""
+    hr_scope = _get_ai_hr_scope(user)
+    if hr_scope in {"GLOBAL", "REGIONAL"}:
+        return hr_scope
+    return "STATION"
 
 
 def _is_global_eru_999_ai_user(user) -> bool:
@@ -305,20 +372,9 @@ def _is_global_eru_999_ai_user(user) -> bool:
     if any(
         kw in pos
         for kw in (
-            "KMP COMMANDER",
-            "DEPUTY KMP COMMANDER",
-            "COMD KMP",
-            "DEPUTY COMD KMP",
-            "KMP ADMIN",
-            "ADMIN KMP",
-            "KMP OPERATIONS",
-            "OPERATIONS KMP",
-            "KMP OPS",
-            "DIRECTOR OPS",
-            "DIRECTOR OPERATIONS",
-            "KMP 999",
-            "999 ERU COMMANDER",
-            "COMMANDER ERU 999",
+            "KMP COMMANDER", "DEPUTY KMP COMMANDER", "COMD KMP", "DEPUTY COMD KMP",
+            "KMP ADMIN", "ADMIN KMP", "KMP OPERATIONS", "OPERATIONS KMP", "KMP OPS",
+            "DIRECTOR OPS", "DIRECTOR OPERATIONS", "KMP 999", "999 ERU COMMANDER", "COMMANDER ERU 999",
         )
     ):
         return True
@@ -343,7 +399,6 @@ def check_ai_eru_999_clearance(user) -> bool:
         return False
     if any(perms.get(k) is True for k in ("acc_eru_999", "eru_999_global", "global_open", "global_observer")):
         return True
-
     if role in {"RPC", "DEPUTY_RPC", "D_RPC", "DEPUTY COMMANDER"}:
         return True
     if any(
@@ -356,19 +411,146 @@ def check_ai_eru_999_clearance(user) -> bool:
         )
     ):
         return True
-    if any("999" in f or "ERU" in f for f in (role, pos, stn, fnum)):
+    return any("999" in f or "ERU" in f for f in (role, pos, stn, fnum))
+
+
+def is_db_query_globally_enabled(user, db: Session) -> bool:
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    role = (getattr(user, "role", "") or "").upper()
+    if "A/2408" in fnum or role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
         return True
-    return False
+
+    ConfigModel = getattr(models, "SystemConfig", None)
+    if not ConfigModel:
+        return True
+    config = db.query(ConfigModel).filter(ConfigModel.config_key == "ai_database_query_enabled").first()
+    if config and str(config.config_value).lower() == "false":
+        return False
+    return True
+
+
+def check_ai_db_query_clearance(user) -> bool:
+    if _get_ai_hr_scope(user) in {"GLOBAL", "REGIONAL", "STATION"}:
+        return True
+    if check_ai_eru_999_clearance(user):
+        return True
+    role = (getattr(user, "role", "") or "").upper()
+    perms = _parse_user_perms(user)
+    return role == "ADMIN" or perms.get("can_approve") is True or perms.get("system_admin") is True
 
 
 def check_diagnostic_clearance(user) -> bool:
-    role = (user.role or "").strip().upper()
-    pos = (user.position or "").strip().upper()
+    fnum = str(getattr(user, "fnum", "") or "").strip().upper()
+    role = (getattr(user, "role", "") or "").strip().upper()
+    pos = (getattr(user, "position", "") or "").strip().upper()
     return (
-        role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
+        "A/2408" in fnum
+        or role in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
         or "KMP COMMANDER" in pos
         or "DEPUTY KMP COMMANDER" in pos
     )
+
+
+def _sanitize_context_for_llm(text_blob: str, allow_pii: bool = False) -> str:
+    """Hard Python-side PII scrubber run before any database readout is sent to Gemini."""
+    if not text_blob or allow_pii:
+        return text_blob
+    # Mask Ugandan National IDs (14-char CM/CF format)
+    redacted = re.sub(r"\b(?:CM|CF)[A-Z0-9]{12}\b", "[NIN-REDACTED]", text_blob, flags=re.IGNORECASE)
+    # Mask explicit labeled PII fields
+    redacted = re.sub(
+        r"\b(NIN|TIN|BANK\s*ACCOUNT|ACCOUNT\s*NO|DOB|CONTACT|PHONE)\s*[:=]\s*[^\s,|;]+",
+        r"\1:[REDACTED]",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+    # Mask Ugandan +256 / 07x mobile numbers
+    redacted = re.sub(r"(?<!\d)(?:\+?256|0)7\d{8}(?!\d)", "[PHONE-REDACTED]", redacted)
+    return redacted
+
+
+# ====================================================================
+# 3. CONVERSATION & INTENT ROUTING HELPERS
+# ====================================================================
+MANUAL_KEYWORDS = (
+    "how do i", "how to", "where is", "what is", "guide", "manual", "steps",
+    "help", "error", "glitch", "crash", "cannot", "can't", "failed", "why",
+    "lockout", "otp", "desk verification", "dns", "zip password", "decrypt",
+    "failover", "gmail", "email not", "read-only", "observer", "update button",
+    "sign up", "signup", "password reset", "forgot", "policy", "without duplicating",
+)
+
+LIVE_INTENT_SIGNALS = (
+    "today", "yesterday", "this week", "last week", "recent", "latest", "count",
+    "how many", "total", "summary", "summarize", "list", "show", "active", "find",
+    "lookup", "look up", "search", "breakdown", "census", "stats", "statistics",
+    "which officers", "who is", "overdue", "rotation", "status of",
+)
+
+KNOWN_REGIONS = (
+    "KMP NORTH",
+    "KMP SOUTH",
+    "KMP EAST",
+    "KMP HEADQUARTERS",
+    "POLICE HEADQUARTERS",
+)
+
+KNOWN_STATIONS = (
+    "OLD KAMPALA", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "WAKISO", "WANDEGEYA",
+    "JINJA ROAD", "KIRA ROAD", "KIRA DIV", "KIRA", "MUKONO", "NAGGALAMA", "SEETA",
+    "CPS KAMPALA", "NATEETE", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI",
+    "KATWE", "KYENGERA", "NSANGI", "NAGURU",
+)
+
+
+def _needs_manual_rag(prompt: str) -> bool:
+    p = (prompt or "").lower()
+    return any(k in p for k in MANUAL_KEYWORDS)
+
+
+def _is_pure_manual_question(prompt: str) -> bool:
+    p = (prompt or "").lower()
+    if not _needs_manual_rag(p):
+        return False
+    # If the user asks "how do I..." without asking for live counts/lists/records, keep it pure Manual RAG
+    return not any(sig in p for sig in LIVE_INTENT_SIGNALS)
+
+
+def _extract_region_hint(prompt: str) -> str:
+    upper = (prompt or "").upper()
+    for reg in KNOWN_REGIONS:
+        if reg in upper:
+            return reg
+    return ""
+
+
+def _extract_station_hint(prompt: str) -> str:
+    upper = (prompt or "").upper()
+    for stn in KNOWN_STATIONS:
+        if stn in upper:
+            return stn
+    return ""
+
+
+def _extract_officer_search_term(prompt: str) -> str:
+    """Extracts a Force Number, IPPS number, or explicit officer name lookup from the prompt."""
+    txt = (prompt or "").strip()
+    # Match Force Number like A/2408 or 5-6 digit Force/IPPS number
+    fnum_match = re.search(r"\b([A-Z]{1,2}/\d{3,6}|\d{5,10})\b", txt, flags=re.IGNORECASE)
+    if fnum_match:
+        return fnum_match.group(1).strip().upper()
+
+    # Match "who is <name>", "find officer <name>", "lookup <name>", "details for <name>"
+    name_match = re.search(
+        r"(?:who\s+is|find\s+(?:officer|personnel)|look\s*up|search\s+(?:officer|for)|details\s+(?:of|for))\s+([A-Za-z][A-Za-z\s.'-]{2,40})",
+        txt,
+        flags=re.IGNORECASE,
+    )
+    if name_match:
+        candidate = re.sub(r"\b(in|at|from|on|the|nominal|roll|kmp|station|region)\b.*$", "", name_match.group(1), flags=re.IGNORECASE).strip(" ?.,")
+        if len(candidate) >= 3:
+            return candidate
+    return ""
 
 
 def _parse_history(raw_history: Optional[str]) -> List[Dict[str, str]]:
@@ -379,7 +561,7 @@ def _parse_history(raw_history: Optional[str]) -> List[Dict[str, str]]:
         if not isinstance(parsed, list):
             return []
         cleaned = []
-        for item in parsed[-8:]:  # Keep last 8 turns for fast context
+        for item in parsed[-8:]:
             if not isinstance(item, dict):
                 continue
             role = str(item.get("role", "user")).strip().lower()
@@ -390,7 +572,6 @@ def _parse_history(raw_history: Optional[str]) -> List[Dict[str, str]]:
                     cleaned[-1]["content"] = (cleaned[-1]["content"] + "\n" + content)[:1500]
                 else:
                     cleaned.append({"role": mapped_role, "content": content[:1500]})
-        # Avoid leading model turn without a preceding user turn
         while cleaned and cleaned[0]["role"] == "model":
             cleaned.pop(0)
         return cleaned
@@ -433,7 +614,7 @@ def _extract_suggested_followups(reply_text: str) -> tuple[str, List[str]]:
 
 
 # ====================================================================
-# 2. FAST SINGLE-PASS MANUAL RAG & ON-DEMAND DATABASE TOOLS
+# 4. SERVER-SIDE PRE-FETCH ENGINE (MANUAL RAG + SCOPED SQL BRIEFINGS)
 # ====================================================================
 def _fetch_manual_context(
     db: Session,
@@ -442,7 +623,7 @@ def _fetch_manual_context(
     tracker: Dict[str, Any],
     limit: int = 3,
 ) -> str:
-    """Single-pass pgvector retrieval from manual_chunks (avoids extra Gemini tool round-trip)."""
+    """Single-pass pgvector retrieval from manual_chunks."""
     try:
         active_mod = (current_page or "").strip()
         search_input = f"{active_mod} {query_text}".strip()
@@ -482,316 +663,364 @@ def _fetch_manual_context(
         return ""
 
 
-def _build_user_scoped_tools(
+def _prefetch_eru_999(
     db: Session,
     current_user: models.Users,
-    is_top_admin: bool,
-    has_ai_hr_access: bool,
-    can_view_confidential_hr: bool,
+    prompt: str,
+    region_hint: str,
+    station_hint: str,
     tracker: Dict[str, Any],
-):
-    user_station_val = str(current_user.station).strip().upper() if current_user.station else "HQ"
+) -> str:
+    tracker["tools_used"].append("999 ERU Ledger")
+    if not check_ai_eru_999_clearance(current_user):
+        return "999 ERU ACCESS DENIED: User does not hold 999 ERU clearance."
+    try:
+        EruModel = getattr(models, "Eru999Incident", None)
+        if not EruModel:
+            return "999 ERU table is not configured."
+
+        user_reg_val = str(getattr(current_user, "region", "") or "").strip().upper()
+        is_global_eru = _is_global_eru_999_ai_user(current_user)
+        p_low = prompt.lower()
+
+        q = db.query(EruModel)
+        if not is_global_eru:
+            if not user_reg_val:
+                return "999 ERU ACCESS DENIED: Your account has no assigned region."
+            if hasattr(EruModel, "region"):
+                q = q.filter(func.upper(func.trim(EruModel.region)) == user_reg_val)
+        elif region_hint and hasattr(EruModel, "region"):
+            q = q.filter(func.upper(func.trim(EruModel.region)) == region_hint)
+
+        if station_hint and hasattr(EruModel, "unit"):
+            q = q.filter(func.upper(EruModel.unit).ilike(f"%{station_hint}%"))
+
+        date_label = "Recent"
+        if "today" in p_low and hasattr(EruModel, "date"):
+            today_str = datetime.now(EAT_TZ).strftime("%d/%m/%Y")
+            q = q.filter(EruModel.date == today_str)
+            date_label = f"Today ({today_str} EAT)"
+        elif "yesterday" in p_low and hasattr(EruModel, "date"):
+            yday_str = (datetime.now(EAT_TZ) - timedelta(days=1)).strftime("%d/%m/%Y")
+            q = q.filter(EruModel.date == yday_str)
+            date_label = f"Yesterday ({yday_str} EAT)"
+
+        recs = q.order_by(EruModel.id.desc()).limit(40).all()
+        scope_label = "GLOBAL" if is_global_eru else user_reg_val
+        if not recs:
+            return f"999 ERU ({date_label} | Scope: {scope_label}): 0 dispatches recorded."
+
+        tracker["records_scanned"] += len(recs)
+        cat_counts: Dict[str, int] = {}
+        resp_mins: List[int] = []
+        lines = []
+        for r in recs:
+            cat = str(getattr(r, "category", "CRIMINAL ACTIVITY") or "CRIMINAL ACTIVITY").strip().upper()
+            cat_counts[cat] = cat_counts.get(cat, 0) + 1
+            if getattr(r, "response_minutes", None) is not None:
+                resp_mins.append(int(r.response_minutes))
+            lines.append(
+                f"- [{r.region}/{r.unit}] {r.eru_ref} | {r.date} | {r.time_of_reporting}->{r.response_time} "
+                f"({r.response_minutes} mins) | {cat} | {r.incident} @ {r.place_location} | "
+                f"Officer: {r.responsible_officer} | Vehicle: {r.patrol_vehicle or 'N/A'}"
+            )
+
+        avg_resp = round(sum(resp_mins) / len(resp_mins), 1) if resp_mins else 0
+        fastest = min(resp_mins) if resp_mins else 0
+        return (
+            f"999 ERU SUMMARY ({date_label} | Scope: {scope_label} | Count: {len(recs)} | "
+            f"Avg Response: {avg_resp} mins | Fastest: {fastest} mins | Categories: {json.dumps(cat_counts)}):\n"
+            + "\n".join(lines[:25])
+        )
+    except Exception as e:
+        db.rollback()
+        tracker["errors"].append(f"999 ERU: {str(e)}")
+        return f"999 ERU query error: {str(e)}"
+
+
+def _prefetch_charge_office(
+    db: Session,
+    current_user: models.Users,
+    ops_scope: str,
+    region_hint: str,
+    station_hint: str,
+    tracker: Dict[str, Any],
+) -> str:
+    tracker["tools_used"].append("Charge Office Diary & Desks")
     user_reg_val = str(getattr(current_user, "region", "") or "").strip().upper()
-    is_global_eru = is_top_admin or _is_global_eru_999_ai_user(current_user)
+    user_stn_val = str(getattr(current_user, "station", "") or "").strip().upper()
+    out_parts = []
 
-    def query_eru_999_dispatches(
-        region: str = "",
-        unit: str = "",
-        category: str = "",
-        date_str: str = "",
-        search: str = "",
-        limit: int = 25,
-    ) -> str:
-        """Query live 999 ERU emergency dispatches, response times, and category breakdowns.
-        date_str accepts 'TODAY', 'DD/MM/YYYY', or empty for recent entries.
-        """
-        tracker["tools_used"].append("999 ERU Ledger")
-        if not check_ai_eru_999_clearance(current_user):
-            return "ACCESS_DENIED: User does not have 999 ERU clearance."
-        try:
-            EruModel = getattr(models, "Eru999Incident", None)
-            if not EruModel:
-                return "999 ERU table is not configured."
+    def _apply_scope(q, Model):
+        if ops_scope == "STATION" and hasattr(Model, "station"):
+            return q.filter(func.upper(func.trim(Model.station)) == user_stn_val)
+        if ops_scope == "REGIONAL" and user_reg_val and hasattr(Model, "region"):
+            q = q.filter(func.upper(func.trim(Model.region)) == user_reg_val)
+        elif ops_scope == "GLOBAL" and region_hint and hasattr(Model, "region"):
+            q = q.filter(func.upper(func.trim(Model.region)) == region_hint)
+        if station_hint and hasattr(Model, "station"):
+            q = q.filter(func.upper(Model.station).ilike(f"%{station_hint}%"))
+        return q
 
-            q = db.query(EruModel)
-            if not is_global_eru:
-                if not user_reg_val:
-                    return "ACCESS_DENIED: Your account has no assigned region for 999 ERU."
-                if hasattr(EruModel, "region"):
-                    q = q.filter(func.upper(EruModel.region) == user_reg_val)
-            elif region and region.strip().upper() not in ("ALL", "ALL REGIONS"):
-                q = q.filter(func.upper(EruModel.region) == region.strip().upper())
-
-            if unit and unit.strip().upper() not in ("ALL", "ALL UNITS"):
-                q = q.filter(func.upper(EruModel.unit).ilike(f"%{unit.strip().upper()}%"))
-            if category and category.strip().upper() not in ("ALL", "ALL CATEGORIES"):
-                q = q.filter(func.upper(EruModel.category).ilike(f"%{category.strip().upper()}%"))
-
-            d_filter = (date_str or "").strip().upper()
-            if d_filter == "TODAY":
-                d_filter = datetime.now(EAT_TZ).strftime("%d/%m/%Y")
-            if d_filter and hasattr(EruModel, "date"):
-                q = q.filter(EruModel.date == d_filter)
-
-            recs = q.order_by(EruModel.id.desc()).limit(min(max(limit, 1), 50)).all()
-            if search and search.strip():
-                s = search.strip().upper()
-                recs = [
-                    r for r in recs
-                    if s in f"{r.eru_ref} {r.category} {r.incident} {r.place_location} {r.responsible_officer} {r.unit}".upper()
-                ]
-
-            if not recs:
-                scope_lbl = f" for {d_filter}" if d_filter else ""
-                return f"No matching 999 ERU dispatches found{scope_lbl}."
-
-            tracker["records_scanned"] += len(recs)
-            cat_counts: Dict[str, int] = {}
-            resp_mins: List[int] = []
-            lines = []
-            for r in recs:
-                cat = str(getattr(r, "category", "CRIMINAL ACTIVITY") or "CRIMINAL ACTIVITY").strip().upper()
-                cat_counts[cat] = cat_counts.get(cat, 0) + 1
-                if getattr(r, "response_minutes", None) is not None:
-                    resp_mins.append(int(r.response_minutes))
-                lines.append(
-                    f"- [{r.region}/{r.unit}] {r.eru_ref} | {r.date} | {r.time_of_reporting}->{r.response_time} "
-                    f"({r.response_minutes} mins) | {cat} | {r.incident} @ {r.place_location} | "
-                    f"Officer: {r.responsible_officer} | Vehicle: {r.patrol_vehicle or 'N/A'}"
-                )
-
-            avg_resp = round(sum(resp_mins) / len(resp_mins), 1) if resp_mins else 0
-            return (
-                f"999 ERU Summary ({len(recs)} records | Avg Response: {avg_resp} mins | Categories: {json.dumps(cat_counts)}):\n"
-                + "\n".join(lines[:25])
-            )
-        except Exception as e:
-            db.rollback()
-            tracker["errors"].append(f"999 ERU: {str(e)}")
-            return f"Error querying 999 ERU: {str(e)}"
-
-    def query_charge_office_status(station: str = "", include_desks: bool = True, limit: int = 20) -> str:
-        """Query Charge Office Station Diary handovers and active locked 12-hour desk sessions."""
-        tracker["tools_used"].append("Charge Office Diary & Desks")
-        out_parts = []
-        try:
-            COHandoverModel = getattr(
-                models, "ChargeOfficeShiftHandover", getattr(models, "ChargeOfficeHandovers", None)
-            )
-            if COHandoverModel:
-                q = db.query(COHandoverModel)
-                if not is_top_admin and hasattr(COHandoverModel, "station"):
-                    q = q.filter(func.upper(COHandoverModel.station) == user_station_val)
-                elif station and station.strip().upper() not in ("ALL", "ALL STATIONS"):
-                    q = q.filter(func.upper(COHandoverModel.station).ilike(f"%{station.strip().upper()}%"))
-                co_recs = q.order_by(COHandoverModel.id.desc()).limit(min(max(limit, 1), 30)).all()
-                tracker["records_scanned"] += len(co_recs)
-                if co_recs:
-                    out_parts.append(
-                        "Charge Office Handovers:\n"
-                        + "\n".join(
-                            f"- [{r.region}/{r.station}] SD {r.sd_ref} | {r.date_recorded} {r.time_recorded} | "
-                            f"{r.shift_label} | By: {r.created_by_account} | {str(r.handover_narrative or '')[:140]}"
-                            for r in co_recs
-                        )
+    try:
+        CODeskModel = getattr(models, "ChargeOfficeDeskSession", None)
+        if CODeskModel:
+            dq = _apply_scope(db.query(CODeskModel).filter(CODeskModel.active == True), CODeskModel)
+            desks = dq.order_by(CODeskModel.id.desc()).limit(30).all()
+            tracker["records_scanned"] += len(desks)
+            if desks:
+                out_parts.append(
+                    f"ACTIVE CHARGE OFFICE DESKS ({len(desks)} | Scope: {ops_scope}):\n"
+                    + "\n".join(
+                        f"- [{d.region}/{d.station}] {d.account_fnum} ({d.desk_label}) | Verified: {d.is_verified} | "
+                        f"Officer: {d.desk_officer_rank} {d.desk_officer_name} ({d.desk_officer_fnum}) | Expires: {d.shift_expires_at}"
+                        for d in desks
                     )
+                )
+            else:
+                out_parts.append(f"ACTIVE CHARGE OFFICE DESKS (Scope: {ops_scope}): None currently active.")
 
-            if include_desks:
-                CODeskModel = getattr(models, "ChargeOfficeDeskSession", None)
-                if CODeskModel:
-                    dq = db.query(CODeskModel).filter(CODeskModel.active == True)
-                    if not is_top_admin and hasattr(CODeskModel, "station"):
-                        dq = dq.filter(func.upper(CODeskModel.station) == user_station_val)
-                    elif station and station.strip().upper() not in ("ALL", "ALL STATIONS"):
-                        dq = dq.filter(func.upper(CODeskModel.station).ilike(f"%{station.strip().upper()}%"))
-                    desks = dq.order_by(CODeskModel.id.desc()).limit(25).all()
-                    tracker["records_scanned"] += len(desks)
-                    if desks:
-                        out_parts.append(
-                            "Active Locked Desks:\n"
-                            + "\n".join(
-                                f"- [{d.region}/{d.station}] {d.account_fnum} ({d.desk_label}) | Verified: {d.is_verified} | "
-                                f"Officer: {d.desk_officer_rank} {d.desk_officer_name} ({d.desk_officer_fnum}) | Expires: {d.shift_expires_at}"
-                                for d in desks
-                            )
-                        )
-            return "\n\n".join(out_parts) if out_parts else "No Charge Office records found for that scope."
-        except Exception as e:
-            db.rollback()
-            tracker["errors"].append(f"Charge Office: {str(e)}")
-            return f"Error querying Charge Office: {str(e)}"
+        COHandoverModel = getattr(
+            models, "ChargeOfficeShiftHandover", getattr(models, "ChargeOfficeHandovers", None)
+        )
+        if COHandoverModel:
+            hq = _apply_scope(db.query(COHandoverModel), COHandoverModel)
+            co_recs = hq.order_by(COHandoverModel.id.desc()).limit(20).all()
+            tracker["records_scanned"] += len(co_recs)
+            if co_recs:
+                out_parts.append(
+                    f"RECENT CHARGE OFFICE HANDOVERS ({len(co_recs)}):\n"
+                    + "\n".join(
+                        f"- [{r.region}/{r.station}] SD {r.sd_ref} | {r.date_recorded} {r.time_recorded} | "
+                        f"{r.shift_label} | By: {r.created_by_account} | {str(r.handover_narrative or '')[:140]}"
+                        for r in co_recs
+                    )
+                )
+        return "\n\n".join(out_parts) if out_parts else "No Charge Office records found."
+    except Exception as e:
+        db.rollback()
+        tracker["errors"].append(f"Charge Office: {str(e)}")
+        return f"Charge Office query error: {str(e)}"
 
-    def query_lockup_matrix(station: str = "", limit: int = 25) -> str:
-        """Query Daily Suspects Lock-up Matrix (suspects, male/female counts, >3 days overstays)."""
-        tracker["tools_used"].append("Daily Lock-up Matrix")
-        try:
-            LockupModel = getattr(models, "Lockup_Matrix", getattr(models, "LockupMatrix", getattr(models, "SuspectLockup", None)))
-            if not LockupModel:
-                return "Lock-up Matrix table not configured."
-            q = db.query(LockupModel)
-            if not is_top_admin and hasattr(LockupModel, "station"):
-                q = q.filter(func.upper(LockupModel.station) == user_station_val)
-            elif station and station.strip().upper() not in ("ALL", "ALL STATIONS"):
-                q = q.filter(func.upper(LockupModel.station).ilike(f"%{station.strip().upper()}%"))
-            recs = q.order_by(LockupModel.id.desc()).limit(min(max(limit, 1), 40)).all()
-            if not recs:
-                return "No lock-up matrix records found."
-            tracker["records_scanned"] += len(recs)
-            return "Lock-up Matrix:\n" + "\n".join(
+
+def _prefetch_lockup_matrix(
+    db: Session,
+    current_user: models.Users,
+    ops_scope: str,
+    region_hint: str,
+    station_hint: str,
+    tracker: Dict[str, Any],
+) -> str:
+    tracker["tools_used"].append("Daily Lock-up Matrix")
+    user_reg_val = str(getattr(current_user, "region", "") or "").strip().upper()
+    user_stn_val = str(getattr(current_user, "station", "") or "").strip().upper()
+    try:
+        LockupModel = getattr(
+            models, "Lockup_Matrix", getattr(models, "LockupMatrix", getattr(models, "SuspectLockup", None))
+        )
+        if not LockupModel:
+            return "Lock-up Matrix table not configured."
+        q = db.query(LockupModel)
+        if ops_scope == "STATION" and hasattr(LockupModel, "station"):
+            q = q.filter(func.upper(func.trim(LockupModel.station)) == user_stn_val)
+        elif ops_scope == "REGIONAL" and user_reg_val and hasattr(LockupModel, "region"):
+            q = q.filter(func.upper(func.trim(LockupModel.region)) == user_reg_val)
+        elif ops_scope == "GLOBAL" and region_hint and hasattr(LockupModel, "region"):
+            q = q.filter(func.upper(func.trim(LockupModel.region)) == region_hint)
+        if station_hint and hasattr(LockupModel, "station"):
+            q = q.filter(func.upper(LockupModel.station).ilike(f"%{station_hint}%"))
+
+        recs = q.order_by(LockupModel.id.desc()).limit(30).all()
+        if not recs:
+            return f"DAILY LOCK-UP MATRIX (Scope: {ops_scope}): No matching records found."
+        tracker["records_scanned"] += len(recs)
+        total_s = sum(int(getattr(r, "suspects", 0) or 0) for r in recs)
+        total_over = sum(int(getattr(r, "detention_3days_over", 0) or 0) for r in recs)
+        return (
+            f"DAILY LOCK-UP MATRIX ({len(recs)} recent entries | Scope: {ops_scope} | "
+            f"Sum Suspects: {total_s} | >3 Days Overstays: {total_over}):\n"
+            + "\n".join(
                 f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Date: {getattr(r, 'date', 'N/A')} | "
                 f"Total: {getattr(r, 'suspects', 0)} (M:{getattr(r, 'male_count', 0)}, F:{getattr(r, 'female_count', 0)}) | "
                 f">3 Days: {getattr(r, 'detention_3days_over', 0)}"
-                for r in recs
+                for r in recs[:25]
             )
-        except Exception as e:
-            db.rollback()
-            tracker["errors"].append(f"Lockup: {str(e)}")
-            return f"Error querying Lock-up Matrix: {str(e)}"
+        )
+    except Exception as e:
+        db.rollback()
+        tracker["errors"].append(f"Lockup: {str(e)}")
+        return f"Lock-up Matrix query error: {str(e)}"
 
-    def query_crime_and_ops_stats(domain: str = "ALL", station: str = "", keyword: str = "") -> str:
-        """Query Crime Reports, Disruptive OPS Statistics, Impounded Exhibits, Traffic Accidents, or Agricultural Crimes.
-        domain can be: CRIME, OPS, EXHIBITS, ACCIDENTS, AGRIC, or ALL.
-        """
-        tracker["tools_used"].append(f"Ops & Crime ({domain.upper()})")
-        dom = (domain or "ALL").strip().upper()
-        stn_filter = station.strip().upper() if station else ""
-        parts = []
 
-        def _scope(q, Model):
-            if not is_top_admin and hasattr(Model, "station"):
-                return q.filter(func.upper(Model.station) == user_station_val)
-            if stn_filter and stn_filter not in ("ALL", "ALL STATIONS") and hasattr(Model, "station"):
-                return q.filter(func.upper(Model.station).ilike(f"%{stn_filter}%"))
-            return q
+def _prefetch_crime_and_ops(
+    db: Session,
+    current_user: models.Users,
+    ops_scope: str,
+    domains: List[str],
+    region_hint: str,
+    station_hint: str,
+    tracker: Dict[str, Any],
+) -> str:
+    tracker["tools_used"].append(f"Ops & Crime ({', '.join(domains)})")
+    user_reg_val = str(getattr(current_user, "region", "") or "").strip().upper()
+    user_stn_val = str(getattr(current_user, "station", "") or "").strip().upper()
+    parts = []
 
-        try:
-            if dom in ("ALL", "CRIME"):
-                CrimeModel = getattr(models, "Crime_Reports", getattr(models, "CrimeReports", None))
-                if CrimeModel:
-                    q = _scope(db.query(CrimeModel), CrimeModel)
-                    offence_col = getattr(CrimeModel, "offence_category", None) or getattr(CrimeModel, "offence", None)
-                    narrative_col = getattr(CrimeModel, "narrative", None)
-                    if keyword:
-                        kw = f"%{keyword.strip()}%"
-                        conds = []
-                        if offence_col is not None:
-                            conds.append(offence_col.ilike(kw))
-                        if narrative_col is not None:
-                            conds.append(narrative_col.ilike(kw))
-                        if conds:
-                            q = q.filter(or_(*conds))
-                    recs = q.order_by(CrimeModel.id.desc()).limit(20).all()
-                    tracker["records_scanned"] += len(recs)
-                    if recs:
-                        parts.append(
-                            "Crime Registry:\n"
-                            + "\n".join(
-                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'sd_ref', '')} | "
-                                f"{getattr(r, 'offence_category', None) or getattr(r, 'offence', 'N/A')}: {str(getattr(r, 'narrative', ''))[:120]}"
-                                for r in recs
-                            )
+    def _scope(q, Model):
+        if ops_scope == "STATION" and hasattr(Model, "station"):
+            return q.filter(func.upper(func.trim(Model.station)) == user_stn_val)
+        if ops_scope == "REGIONAL" and user_reg_val and hasattr(Model, "region"):
+            q = q.filter(func.upper(func.trim(Model.region)) == user_reg_val)
+        elif ops_scope == "GLOBAL" and region_hint and hasattr(Model, "region"):
+            q = q.filter(func.upper(func.trim(Model.region)) == region_hint)
+        if station_hint and hasattr(Model, "station"):
+            q = q.filter(func.upper(Model.station).ilike(f"%{station_hint}%"))
+        return q
+
+    try:
+        if "CRIME" in domains:
+            CrimeModel = getattr(models, "Crime_Reports", getattr(models, "CrimeReports", None))
+            if CrimeModel:
+                recs = _scope(db.query(CrimeModel), CrimeModel).order_by(CrimeModel.id.desc()).limit(20).all()
+                tracker["records_scanned"] += len(recs)
+                if recs:
+                    parts.append(
+                        f"CRIME REGISTRY ({len(recs)} recent | Scope: {ops_scope}):\n"
+                        + "\n".join(
+                            f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'sd_ref', '')} | "
+                            f"{getattr(r, 'offence_category', None) or getattr(r, 'offence', 'N/A')}: {str(getattr(r, 'narrative', ''))[:120]}"
+                            for r in recs
                         )
+                    )
 
-            if dom in ("ALL", "OPS"):
-                StatsModel = getattr(models, "Operational_Statistics", getattr(models, "OperationalStatistics", None))
-                if StatsModel:
-                    recs = _scope(db.query(StatsModel), StatsModel).order_by(StatsModel.id.desc()).limit(15).all()
-                    tracker["records_scanned"] += len(recs)
-                    if recs:
-                        parts.append(
-                            "Disruptive OPS:\n"
-                            + "\n".join(
-                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'date', '')} | "
-                                f"Arr={getattr(r, 'arrested', 0)}, Rem={getattr(r, 'remanded', 0)}, Conv={getattr(r, 'convicted', 0)}"
-                                for r in recs
-                            )
+        if "OPS" in domains:
+            StatsModel = getattr(models, "Operational_Statistics", getattr(models, "OperationalStatistics", None))
+            if StatsModel:
+                recs = _scope(db.query(StatsModel), StatsModel).order_by(StatsModel.id.desc()).limit(15).all()
+                tracker["records_scanned"] += len(recs)
+                if recs:
+                    parts.append(
+                        f"DISRUPTIVE OPS ({len(recs)} recent):\n"
+                        + "\n".join(
+                            f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'date', '')} | "
+                            f"Arr={getattr(r, 'arrested', 0)}, Rem={getattr(r, 'remanded', 0)}, Conv={getattr(r, 'convicted', 0)}"
+                            for r in recs
                         )
+                    )
 
-            if dom in ("ALL", "EXHIBITS"):
-                ExModel = getattr(
-                    models,
-                    "Impounded_Exhibits",
-                    getattr(models, "Exhibits", getattr(models, "ImpoundedExhibits", None)),
-                )
-                if ExModel:
-                    recs = _scope(db.query(ExModel), ExModel).order_by(ExModel.id.desc()).limit(15).all()
-                    tracker["records_scanned"] += len(recs)
-                    if recs:
-                        parts.append(
-                            "Impounded Exhibits:\n"
-                            + "\n".join(
-                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Reg: {getattr(r, 'reg_no', 'N/A')} | "
-                                f"{getattr(r, 'type_make', getattr(r, 'category', 'N/A'))} | Status: {getattr(r, 'status', 'UNKNOWN')}"
-                                for r in recs
-                            )
+        if "EXHIBITS" in domains:
+            ExModel = getattr(
+                models, "Impounded_Exhibits", getattr(models, "Exhibits", getattr(models, "ImpoundedExhibits", None))
+            )
+            if ExModel:
+                recs = _scope(db.query(ExModel), ExModel).order_by(ExModel.id.desc()).limit(15).all()
+                tracker["records_scanned"] += len(recs)
+                if recs:
+                    parts.append(
+                        f"IMPOUNDED EXHIBITS ({len(recs)} recent):\n"
+                        + "\n".join(
+                            f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Reg: {getattr(r, 'reg_no', 'N/A')} | "
+                            f"{getattr(r, 'type_make', getattr(r, 'category', 'N/A'))} | Status: {getattr(r, 'status', 'UNKNOWN')}"
+                            for r in recs
                         )
+                    )
 
-            if dom in ("ALL", "ACCIDENTS"):
-                AccModel = getattr(models, "Accidents_Statistics", getattr(models, "AccidentsStatistics", None))
-                if AccModel:
-                    recs = _scope(db.query(AccModel), AccModel).order_by(AccModel.id.desc()).limit(15).all()
-                    tracker["records_scanned"] += len(recs)
-                    if recs:
-                        parts.append(
-                            "Traffic Accidents:\n"
-                            + "\n".join(
-                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Minor:{getattr(r, 'minor', 0)}, "
-                                f"Serious:{getattr(r, 'serious', 0)}, Fatal:{getattr(r, 'fatal', 0)}, Victims:{getattr(r, 'victims', 0)}"
-                                for r in recs
-                            )
+        if "ACCIDENTS" in domains:
+            AccModel = getattr(models, "Accidents_Statistics", getattr(models, "AccidentsStatistics", None))
+            if AccModel:
+                recs = _scope(db.query(AccModel), AccModel).order_by(AccModel.id.desc()).limit(15).all()
+                tracker["records_scanned"] += len(recs)
+                if recs:
+                    parts.append(
+                        f"TRAFFIC ACCIDENTS ({len(recs)} recent):\n"
+                        + "\n".join(
+                            f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] Minor:{getattr(r, 'minor', 0)}, "
+                            f"Serious:{getattr(r, 'serious', 0)}, Fatal:{getattr(r, 'fatal', 0)}, Victims:{getattr(r, 'victims', 0)}"
+                            for r in recs
                         )
+                    )
 
-            if dom in ("ALL", "AGRIC"):
-                AgricModel = getattr(
-                    models, "Agricultural_Crime_Summary",
-                    getattr(models, "AgriculturalCrimeSummary", getattr(models, "AgricCrimesStatistics", None)),
-                )
-                if AgricModel:
-                    recs = _scope(db.query(AgricModel), AgricModel).order_by(AgricModel.id.desc()).limit(15).all()
-                    tracker["records_scanned"] += len(recs)
-                    if recs:
-                        parts.append(
-                            "Agricultural Crimes:\n"
-                            + "\n".join(
-                                f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'agric_crime_report', 'N/A')}: "
-                                f"Stolen={getattr(r, 'number_count', 0)}, Rec={getattr(r, 'recoveries', 0)}"
-                                for r in recs
-                            )
+        if "AGRIC" in domains:
+            AgricModel = getattr(
+                models, "Agricultural_Crime_Summary",
+                getattr(models, "AgriculturalCrimeSummary", getattr(models, "AgricCrimesStatistics", None)),
+            )
+            if AgricModel:
+                recs = _scope(db.query(AgricModel), AgricModel).order_by(AgricModel.id.desc()).limit(15).all()
+                tracker["records_scanned"] += len(recs)
+                if recs:
+                    parts.append(
+                        f"AGRICULTURAL CRIMES ({len(recs)} recent):\n"
+                        + "\n".join(
+                            f"- [{getattr(r, 'region', 'KMP')}/{getattr(r, 'station', 'HQ')}] {getattr(r, 'agric_crime_report', 'N/A')}: "
+                            f"Stolen={getattr(r, 'number_count', 0)}, Rec={getattr(r, 'recoveries', 0)}"
+                            for r in recs
                         )
+                    )
 
-            return "\n\n".join(parts) if parts else "No matching operational records found."
-        except Exception as e:
-            db.rollback()
-            tracker["errors"].append(f"Ops/Crime: {str(e)}")
-            return f"Error querying operational stats: {str(e)}"
+        return "\n\n".join(parts) if parts else "No matching operational records found for that scope."
+    except Exception as e:
+        db.rollback()
+        tracker["errors"].append(f"Ops/Crime: {str(e)}")
+        return f"Ops/Crime query error: {str(e)}"
 
-    def query_nominal_roll_analytics(search_term: str = "", overdue_rotation_only: bool = False) -> str:
-        """Query Nominal Roll workforce analytics, rank/gender/station distributions, or look up specific officers."""
-        tracker["tools_used"].append("Nominal Roll HR")
-        if not has_ai_hr_access:
-            return "ACCESS_DENIED: User does not have AI Nominal Roll HR clearance."
-        try:
-            HrModel = getattr(models, "Nominal_Roll", getattr(models, "NominalRoll", None))
-            if not HrModel:
-                return "Nominal Roll table not configured."
 
-            base_q = db.query(HrModel)
-            if not is_top_admin and hasattr(HrModel, "station"):
-                base_q = base_q.filter(func.upper(HrModel.station) == user_station_val)
+def _prefetch_nominal_roll(
+    db: Session,
+    current_user: models.Users,
+    prompt: str,
+    region_hint: str,
+    station_hint: str,
+    can_view_confidential_hr: bool,
+    tracker: Dict[str, Any],
+) -> str:
+    tracker["tools_used"].append("Nominal Roll HR")
+    hr_scope = _get_ai_hr_scope(current_user)
+    if not hr_scope:
+        return "NOMINAL ROLL ACCESS DENIED: Your account does not hold AI Nominal Roll HR clearance."
 
-            # Fast SQL-filtered lookup when searching for a specific officer/station/rank
-            if search_term and search_term.strip() and not overdue_rotation_only:
-                kw = f"%{search_term.strip()}%"
-                conds = []
-                for col_name in ("f_num", "fnum", "name", "ipps", "station", "region", "rank"):
-                    col = getattr(HrModel, col_name, None)
-                    if col is not None:
-                        conds.append(col.ilike(kw))
-                if conds:
-                    matches = [r for r in base_q.filter(or_(*conds)).limit(25).all() if not is_invalid_roster_entry(r)][:20]
-                    tracker["records_scanned"] += len(matches)
-                    if not matches:
-                        return f"No officers matched '{search_term}' in your jurisdiction."
+    user_reg_val = str(getattr(current_user, "region", "") or "").strip().upper()
+    user_stn_val = str(getattr(current_user, "station", "") or "").strip().upper()
+    p_low = prompt.lower()
+    overdue_only = any(k in p_low for k in ("overdue", "rotation", "5+ year", "5 years", "long serving"))
+    oc_duty_lookup = any(k in p_low for k in ("oc station", "oc ", "duty officer", "commander"))
+    search_term = _extract_officer_search_term(prompt)
+    include_pii = bool(can_view_confidential_hr and _allow_pii_to_llm())
+
+    try:
+        HrModel = getattr(models, "Nominal_Roll", getattr(models, "NominalRoll", None))
+        if not HrModel:
+            return "Nominal Roll table not configured."
+
+        base_q = db.query(HrModel)
+        if hr_scope == "REGIONAL":
+            if not user_reg_val:
+                return "NOMINAL ROLL ACCESS DENIED: Your account has no assigned region."
+            if hasattr(HrModel, "region"):
+                base_q = base_q.filter(func.upper(func.trim(HrModel.region)) == user_reg_val)
+        elif hr_scope == "STATION":
+            if hasattr(HrModel, "station"):
+                base_q = base_q.filter(func.upper(func.trim(HrModel.station)) == user_stn_val)
+        else:
+            # GLOBAL (Super Admin & KMP Top Tiers): honor optional region filter from prompt
+            if region_hint and hasattr(HrModel, "region"):
+                base_q = base_q.filter(func.upper(func.trim(HrModel.region)) == region_hint)
+
+        if station_hint and hasattr(HrModel, "station"):
+            base_q = base_q.filter(func.upper(HrModel.station).ilike(f"%{station_hint}%"))
+
+        # 1. Targeted Officer Lookup (by Force Number, IPPS, or Name)
+        if search_term and not overdue_only:
+            kw = f"%{search_term}%"
+            conds = [
+                getattr(HrModel, col_name).ilike(kw)
+                for col_name in ("f_num", "fnum", "name", "ipps", "station", "region", "rank", "position")
+                if hasattr(HrModel, col_name)
+            ]
+            if conds:
+                matches = [r for r in base_q.filter(or_(*conds)).limit(35).all() if not is_invalid_roster_entry(r)][:25]
+                tracker["records_scanned"] += len(matches)
+                if matches:
                     lines = []
                     for r in matches:
                         srv_y = calculate_exact_years(getattr(r, "doe", None))
@@ -801,119 +1030,206 @@ def _build_user_scoped_tools(
                             f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | Pos: {getattr(r, 'position', 'N/A')} | "
                             f"Status: {getattr(r, 'status', 'ACTIVE')} | Service: {srv_y}y | At Station: {dep_y}y"
                         )
-                        if can_view_confidential_hr:
+                        if include_pii:
                             line += f" | [CONFIDENTIAL] Contact:{getattr(r, 'contact', 'N/A')} NIN:{getattr(r, 'nin', 'N/A')}"
                         lines.append(line)
-                    return f"Matched Officers ({len(lines)}):\n" + "\n".join(lines)
+                    return (
+                        f"NOMINAL ROLL OFFICER MATCHES (Query: '{search_term}' | Scope: {hr_scope} | Matches: {len(lines)}):\n"
+                        + "\n".join(lines)
+                    )
 
-            # Low-memory summary scan using only required columns + yield_per
-            summary_cols = [
-                getattr(HrModel, c)
-                for c in ("id", "f_num", "fnum", "rank", "name", "sex", "status", "station", "region", "do_post", "dopost")
-                if hasattr(HrModel, c)
-            ]
-            scan_q = base_q.options(load_only(*summary_cols)) if summary_cols else base_q
+        # 2. Full-Scope Nominal Roll Census & Analytics (PgBouncer-safe .all())
+        all_recs = [r for r in base_q.all() if not is_invalid_roster_entry(r)]
+        tracker["records_scanned"] += len(all_recs)
+        if not all_recs:
+            return f"NOMINAL ROLL (Scope: {hr_scope}): 0 active records found."
 
-            rank_dist, sex_dist, status_dist, station_dist = {}, {}, {}, {}
-            overdue_matches = []
-            total_active = 0
+        region_dist: Dict[str, int] = {}
+        rank_dist: Dict[str, int] = {}
+        sex_dist: Dict[str, int] = {}
+        status_dist: Dict[str, int] = {}
+        station_dist: Dict[str, int] = {}
+        overdue_matches: List[str] = []
+        leadership_matches: List[str] = []
 
-            for r in scan_q.yield_per(500):
-                if is_invalid_roster_entry(r):
-                    continue
-                total_active += 1
-                rk = str(getattr(r, "rank", "") or "UNKNOWN").strip().upper()
-                sx = "FEMALE" if "F" in str(getattr(r, "sex", "M") or "M").upper() else "MALE"
-                st = normalize_personnel_status(getattr(r, "status", "ACTIVE"))
-                stn = normalize_station_name(getattr(r, "station", None))
-                rank_dist[rk] = rank_dist.get(rk, 0) + 1
-                sex_dist[sx] = sex_dist.get(sx, 0) + 1
-                status_dist[st] = status_dist.get(st, 0) + 1
-                station_dist[stn] = station_dist.get(stn, 0) + 1
+        for r in all_recs:
+            rg = str(getattr(r, "region", "") or "UNSPECIFIED").strip().upper()
+            rk = str(getattr(r, "rank", "") or "UNKNOWN").strip().upper()
+            sx = "FEMALE" if "F" in str(getattr(r, "sex", "M") or "M").upper() else "MALE"
+            st = normalize_personnel_status(getattr(r, "status", "ACTIVE"))
+            stn = normalize_station_name(getattr(r, "station", None))
+            pos_str = str(getattr(r, "position", "") or "").strip().upper()
 
-                if overdue_rotation_only and len(overdue_matches) < 20:
-                    do_post_val = getattr(r, "do_post", getattr(r, "dopost", None))
-                    if calculate_deployment_length_bracket(do_post_val) == "5+ YEARS (OVERDUE ROTATION)":
-                        overdue_matches.append(
-                            f"- {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {getattr(r, 'rank', '')} {getattr(r, 'name', '')} | "
-                            f"{getattr(r, 'station', '')}/{getattr(r, 'region', '')} | At Station: {calculate_exact_years(do_post_val)}y"
-                        )
+            region_dist[rg] = region_dist.get(rg, 0) + 1
+            rank_dist[rk] = rank_dist.get(rk, 0) + 1
+            sex_dist[sx] = sex_dist.get(sx, 0) + 1
+            status_dist[st] = status_dist.get(st, 0) + 1
+            station_dist[stn] = station_dist.get(stn, 0) + 1
 
-            tracker["records_scanned"] += total_active
-            if total_active == 0:
-                return "No active Nominal Roll records found in your jurisdiction."
+            if overdue_only and len(overdue_matches) < 30:
+                do_post_val = getattr(r, "do_post", getattr(r, "dopost", None))
+                if calculate_deployment_length_bracket(do_post_val) == "5+ YEARS (OVERDUE ROTATION)":
+                    overdue_matches.append(
+                        f"- {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {rk} {getattr(r, 'name', '')} | "
+                        f"{stn}/{rg} | Pos: {pos_str or 'N/A'} | At Station: {calculate_exact_years(do_post_val)}y"
+                    )
 
-            summary = (
-                f"Nominal Roll Summary (Total Active: {total_active}):\n"
-                f"- Gender: {json.dumps(sex_dist)}\n"
-                f"- Status: {json.dumps(status_dist)}\n"
-                f"- Top Ranks: {json.dumps(dict(sorted(rank_dist.items(), key=lambda x: x[1], reverse=True)[:15]))}\n"
-                f"- Top Stations: {json.dumps(dict(sorted(station_dist.items(), key=lambda x: x[1], reverse=True)[:15]))}\n"
+            if oc_duty_lookup and len(leadership_matches) < 25:
+                if any(k in pos_str for k in ("OC STATION", "OC POST", "O/C", "DUTY OFFICER", "DPC")):
+                    leadership_matches.append(
+                        f"- [{rg}/{stn}] {pos_str}: {getattr(r, 'f_num', getattr(r, 'fnum', 'N/A'))} {rk} {getattr(r, 'name', '')}"
+                    )
+
+        pii_note = "Confidential PII Redacted in Python" if not include_pii else "Confidential HR Mode"
+        summary = (
+            f"NOMINAL ROLL ANALYTICS (Scope: {hr_scope} | Total Active Personnel: {len(all_recs)} | {pii_note}):\n"
+            f"- By Region: {json.dumps(dict(sorted(region_dist.items(), key=lambda x: x[1], reverse=True)))}\n"
+            f"- Gender Split: {json.dumps(sex_dist)}\n"
+            f"- Personnel Status: {json.dumps(status_dist)}\n"
+            f"- Complete Rank Breakdown: {json.dumps(dict(sorted(rank_dist.items(), key=lambda x: x[1], reverse=True)))}\n"
+            f"- Top Stations: {json.dumps(dict(sorted(station_dist.items(), key=lambda x: x[1], reverse=True)[:30]))}"
+        )
+
+        if overdue_only:
+            summary += (
+                "\n\nOVERDUE FOR ROTATION (5+ YEARS AT CURRENT STATION — TOP 30):\n" + "\n".join(overdue_matches)
+                if overdue_matches
+                else "\n\nOVERDUE FOR ROTATION: None found with 5+ years at current station in this scope."
             )
 
-            if overdue_rotation_only and overdue_matches:
-                summary += "\nOverdue for Rotation (5+ yrs):\n" + "\n".join(overdue_matches)
+        if oc_duty_lookup and leadership_matches:
+            summary += "\n\nOC STATIONS / DUTY OFFICERS (NOMINAL ROLL):\n" + "\n".join(leadership_matches)
 
-            return summary
-        except Exception as e:
-            db.rollback()
-            tracker["errors"].append(f"Nominal Roll: {str(e)}")
-            return f"Error querying Nominal Roll: {str(e)}"
-
-    def search_uploaded_command_docs(query_text: str) -> str:
-        """Search uploaded operational documents, policies, and command guides via semantic vector search."""
-        tracker["tools_used"].append("Uploaded Command Documents")
-        try:
-            prompt_vector = get_embedding_vector(query_text)
-            rows = db.execute(
-                text("SELECT title, content, region, station FROM operational_document_embeddings ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3"),
-                {"vector": str(prompt_vector)},
-            ).fetchall()
-            if not rows:
-                return "No matching uploaded documents found."
-            return "\n".join(
-                f"--- [{r.title} | {r.region}/{r.station}] ---\n{str(r.content)[:800]}"
-                for r in rows
-            )
-        except Exception as e:
-            db.rollback()
-            tracker["errors"].append(f"Vector Search: {str(e)}")
-            return f"Document search unavailable: {str(e)}"
-
-    return [
-        query_eru_999_dispatches,
-        query_charge_office_status,
-        query_lockup_matrix,
-        query_crime_and_ops_stats,
-        query_nominal_roll_analytics,
-        search_uploaded_command_docs,
-    ]
+        return summary
+    except Exception as e:
+        db.rollback()
+        tracker["errors"].append(f"Nominal Roll: {str(e)}")
+        return f"Nominal Roll query error: {str(e)}"
 
 
-def _try_direct_db_fallback(prompt: str, tools_list: Optional[list]) -> Optional[str]:
-    """Provides a direct scoped SQL readout when Gemini servers return 503/429 on live operational queries."""
-    if not tools_list:
-        return None
-    tool_map = {fn.__name__: fn for fn in tools_list}
-    p = (prompt or "").lower()
-
+def _prefetch_uploaded_docs(db: Session, prompt: str, tracker: Dict[str, Any]) -> str:
+    tracker["tools_used"].append("Uploaded Command Documents")
     try:
-        if any(k in p for k in ("999", "eru", "dispatch", "response time")) and "query_eru_999_dispatches" in tool_map:
-            res = tool_map["query_eru_999_dispatches"](date_str="TODAY" if "today" in p else "")
-            return f"AI model servers are temporarily busy; displaying live 999 ERU database readout:\n\n{res}\n\n[OPEN:eru_999]"
-        if any(k in p for k in ("charge office", "active desk", "handover", "duty officer")) and "query_charge_office_status" in tool_map:
-            res = tool_map["query_charge_office_status"](include_desks=True)
-            return f"AI model servers are temporarily busy; displaying live Charge Office readout:\n\n{res}\n\n[OPEN:charge_office_handover]"
-        if any(k in p for k in ("lockup", "lock-up", "overstay", "detainee", "cell census")) and "query_lockup_matrix" in tool_map:
-            res = tool_map["query_lockup_matrix"]()
-            return f"AI model servers are temporarily busy; displaying live Lock-up Matrix readout:\n\n{res}\n\n[OPEN:lockup-matrix]"
-    except Exception as fb_err:
-        print(f"[AI Direct DB Fallback] failed: {fb_err}")
-    return None
+        prompt_vector = get_embedding_vector(prompt)
+        rows = db.execute(
+            text(
+                "SELECT title, content, region, station "
+                "FROM operational_document_embeddings "
+                "ORDER BY embedding <=> CAST(:vector AS vector) LIMIT 3"
+            ),
+            {"vector": str(prompt_vector)},
+        ).fetchall()
+        if not rows:
+            return ""
+        tracker["records_scanned"] += len(rows)
+        return "UPLOADED COMMAND DOCUMENTS:\n" + "\n".join(
+            f"--- [{r.title} | {r.region}/{r.station}] ---\n{str(r.content)[:800]}"
+            for r in rows
+        )
+    except Exception as e:
+        db.rollback()
+        tracker["errors"].append(f"Vector Search: {str(e)}")
+        return ""
+
+
+def _prefetch_operational_context(
+    db: Session,
+    current_user: models.Users,
+    prompt: str,
+    current_page: Optional[str],
+    db_allowed: bool,
+    can_view_confidential_hr: bool,
+    tracker: Dict[str, Any],
+) -> tuple[str, str, List[str]]:
+    """
+    AliExpress-style deterministic pre-fetch:
+      1. Inspects prompt intent in Python.
+      2. Runs exact RBAC-scoped SQL queries and Manual RAG before touching Gemini.
+      3. Scrubs restricted PII in Python prior to LLM handoff.
+    Returns (manual_context, sanitized_db_context, recommended_open_tags).
+    """
+    p_low = (prompt or "").lower()
+    manual_context = _fetch_manual_context(db, prompt, current_page, tracker) if _needs_manual_rag(prompt) else ""
+
+    if not db_allowed or _is_pure_manual_question(prompt):
+        return manual_context, "", []
+
+    ops_scope = _get_ai_ops_scope(current_user)
+    region_hint = _extract_region_hint(prompt)
+    station_hint = _extract_station_hint(prompt)
+
+    db_sections: List[str] = []
+    open_tags: List[str] = []
+
+    want_eru = any(k in p_low for k in ("999", "eru", "dispatch", "response time", "false alarm"))
+    want_co = any(k in p_low for k in ("charge office", "desk", "handover", "station diary", "duty officer", "oc station", "shift"))
+    want_lockup = any(k in p_low for k in ("lockup", "lock-up", "suspect", "overstay", "detainee", "cell census", ">3 days", "custody"))
+    want_hr = any(
+        k in p_low
+        for k in (
+            "nominal roll", "census", "rank", "manpower", "personnel", "officer", "overdue",
+            "rotation", "workforce", "strength", "staff", "hr", "ipps", "force number", "fnum",
+            "deployment", "deployed", "gender", "female", "male", "constable", "corporal",
+            "sergeant", "inspector", "aip", "asp", "sp ", "ssp", "oc station", "duty officer",
+        )
+    ) or bool(_extract_officer_search_term(prompt))
+
+    ops_domains: List[str] = []
+    if any(k in p_low for k in ("crime", "case", "sd ref", "crb", "offence", "offense", "robbery", "murder", "theft", "assault", "defilement")):
+        ops_domains.append("CRIME")
+    if any(k in p_low for k in ("disruptive", "ops", "arrest", "remand", "convict", "operation")):
+        ops_domains.append("OPS")
+    if any(k in p_low for k in ("exhibit", "impound", "vehicle", "motorcycle", "disposal")):
+        ops_domains.append("EXHIBITS")
+    if any(k in p_low for k in ("accident", "traffic", "fatal", "casualt")):
+        ops_domains.append("ACCIDENTS")
+    if any(k in p_low for k in ("agric", "livestock", "cattle", "crop", "produce")):
+        ops_domains.append("AGRIC")
+
+    want_docs = any(k in p_low for k in ("document", "uploaded", "memo", "circular", "directive"))
+
+    if want_eru:
+        db_sections.append(_prefetch_eru_999(db, current_user, prompt, region_hint, station_hint, tracker))
+        open_tags.append("[OPEN:eru_999]")
+
+    if want_co:
+        db_sections.append(_prefetch_charge_office(db, current_user, ops_scope, region_hint, station_hint, tracker))
+        open_tags.append("[OPEN:charge_office_handover]")
+
+    if want_lockup:
+        db_sections.append(_prefetch_lockup_matrix(db, current_user, ops_scope, region_hint, station_hint, tracker))
+        open_tags.append("[OPEN:lockup-matrix]")
+
+    if want_hr:
+        db_sections.append(
+            _prefetch_nominal_roll(
+                db, current_user, prompt, region_hint, station_hint, can_view_confidential_hr, tracker
+            )
+        )
+        open_tags.append("[OPEN:nominal-roll]")
+
+    if ops_domains:
+        db_sections.append(_prefetch_crime_and_ops(db, current_user, ops_scope, ops_domains, region_hint, station_hint, tracker))
+        if "CRIME" in ops_domains:
+            open_tags.append("[OPEN:reports]")
+        if "EXHIBITS" in ops_domains:
+            open_tags.append("[OPEN:exhibits]")
+
+    if want_docs:
+        doc_blob = _prefetch_uploaded_docs(db, prompt, tracker)
+        if doc_blob:
+            db_sections.append(doc_blob)
+            open_tags.append("[OPEN:documents]")
+
+    raw_db_context = "\n\n".join(s for s in db_sections if s)
+    allow_pii = bool(can_view_confidential_hr and _allow_pii_to_llm())
+    sanitized_db_context = _sanitize_context_for_llm(raw_db_context, allow_pii=allow_pii)
+    return manual_context, sanitized_db_context, list(dict.fromkeys(open_tags))
 
 
 def _build_system_rules(
     current_user: models.Users,
+    hr_scope: Optional[str],
     can_view_confidential_hr: bool,
     is_first_turn: bool,
     current_page: Optional[str] = None,
@@ -925,50 +1241,100 @@ def _build_system_rules(
         else "Ongoing conversation—do NOT repeat greetings. Answer directly."
     )
     pii_rule = (
-        "CONFIDENTIAL HR ACCESS GRANTED: You may cite Nominal Roll fields returned by tools. Never invent data."
-        if can_view_confidential_hr
+        "CONFIDENTIAL HR ACCESS GRANTED: Cite only verified fields present in LIVE KMP DATABASE READOUT. Never invent data."
+        if (can_view_confidential_hr and _allow_pii_to_llm())
         else "OPSEC PII RULE: Never disclose or fabricate Contact/Phone, NIN, TIN, Bank Account Number, or Exact DOB."
     )
 
     return (
-        "You are the Kampala Metropolitan Police (KMP) Tactical AI Assistant—sharp, concise, and direct.\n"
+        "You are the Kampala Metropolitan Police (KMP) Tactical AI Assistant—sharp, precise, and direct.\n"
         f"{greeting_rule}\n"
-        f"- Active Screen: `{current_page or 'Home Dashboard'}`.\n"
-        "- If OFFICIAL KMP MASTER MANUAL EXCERPTS are provided in the prompt, use them to give concise numbered steps matching the exact UI labels.\n"
-        "- Only call live DB tools when asked for live operational data/records.\n"
-        "- You may include inline route buttons like [OPEN:eru_999], [OPEN:charge_office_handover], [OPEN:lockup-matrix], [OPEN:reports], [OPEN:nominal-roll], [OPEN:Admin_Communication], [OPEN:exhibits], [OPEN:consolidated], or [OPEN:hr_establishments].\n"
+        f"- Active Screen: `{current_page or 'Home Dashboard'}` | HR Scope: `{hr_scope or 'NONE'}`.\n"
+        "- STRICT GROUNDING RULE: Answer using ONLY the provided `LIVE KMP DATABASE READOUT` and/or `OFFICIAL KMP MASTER MANUAL EXCERPTS`. "
+        "Never fabricate counts, officer records, or case references. If a section reports 0 records or ACCESS DENIED, state that clearly.\n"
+        "- When `OFFICIAL KMP MASTER MANUAL EXCERPTS` are provided, give concise numbered steps matching the exact UI labels.\n"
+        "- You may include inline route buttons like [OPEN:eru_999], [OPEN:charge_office_handover], [OPEN:lockup-matrix], "
+        "[OPEN:reports], [OPEN:nominal-roll], [OPEN:Admin_Communication], [OPEN:exhibits], [OPEN:consolidated], or [OPEN:hr_establishments].\n"
         "- End with a single line `FOLLOWUPS: chip1 | chip2 | chip3`.\n"
         f"{pii_rule}"
     )
 
 
+def _compose_enriched_prompt(prompt: str, manual_context: str, db_context: str) -> str:
+    blocks = []
+    if manual_context:
+        blocks.append(manual_context)
+    if db_context:
+        blocks.append(f"LIVE KMP DATABASE READOUT (SERVER-SCOPED & SANITIZED):\n{db_context}")
+    if not blocks:
+        return prompt
+    return "\n\n".join(blocks) + f"\n\nUSER QUESTION: {prompt}"
+
+
+def _build_direct_fallback_reply(manual_context: str, db_context: str, open_tags: List[str]) -> Optional[str]:
+    parts = []
+    if db_context:
+        parts.append(
+            "AI model servers are temporarily busy; displaying your live server-scoped database readout:\n\n"
+            f"{db_context}"
+        )
+    if manual_context:
+        parts.append(
+            "Matching KMP Master Manual excerpts:\n\n"
+            f"{manual_context}"
+        )
+    if not parts:
+        return None
+    footer = (" " + " ".join(open_tags)) if open_tags else ""
+    return "\n\n".join(parts) + footer
+
+
 # ====================================================================
-# 3. STATUS, KILL-SWITCH & DIAGNOSTICS ENDPOINTS
+# 5. STATUS, KILL-SWITCH & DIAGNOSTICS ENDPOINTS
 # ====================================================================
 @router.get("/db-query-status")
 def get_ai_db_query_status(
     db: Session = Depends(get_db),
     current_user: models.Users = Depends(get_current_user),
 ):
-    enabled = is_db_query_globally_enabled(current_user, db)
+    ConfigModel = getattr(models, "SystemConfig", None)
+    raw_global_enabled = True
+    if ConfigModel:
+        cfg = db.query(ConfigModel).filter(ConfigModel.config_key == "ai_database_query_enabled").first()
+        if cfg and str(cfg.config_value).lower() == "false":
+            raw_global_enabled = False
+
+    user_enabled = is_db_query_globally_enabled(current_user, db)
     has_clearance = check_ai_db_query_clearance(current_user)
+    is_hc = _is_high_command_admin(current_user)
+    hr_scope = _get_ai_hr_scope(current_user)
+    eru_scope = "GLOBAL" if _is_global_eru_999_ai_user(current_user) else (
+        "REGIONAL" if check_ai_eru_999_clearance(current_user) else "NONE"
+    )
     return {
         "status": "online",
-        "ai_database_query_enabled": bool(enabled),
-        "global_db_query_enabled": bool(enabled),
-        "can_run_db_query": bool(enabled and has_clearance),
+        "ai_database_query_enabled": raw_global_enabled,
+        "global_db_query_enabled": raw_global_enabled,
+        "universal_kill_active": not raw_global_enabled,
+        "can_run_db_query": bool(user_enabled and has_clearance),
+        "effective_db_query_enabled": bool(user_enabled and has_clearance),
+        "can_toggle_global": bool(is_hc),
+        "can_toggle_personal": False,
+        "hr_scope": hr_scope or "NONE",
+        "eru_999_scope": eru_scope,
+        "pii_to_llm_enabled": _allow_pii_to_llm(),
         "user": current_user.fnum,
     }
 
 
 @router.post("/admin/toggle-db-query")
 def toggle_ai_database_queries(
+    payload: Optional[ToggleDbQueryPayload] = Body(default=None),
     db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user),
 ):
-    role = (current_user.role or "").upper()
-    if role not in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]:
+    if not _is_high_command_admin(current_user):
         perms = _parse_user_perms(current_user)
         has_delegated_power = (
             perms.get("can_approve") is True
@@ -978,7 +1344,7 @@ def toggle_ai_database_queries(
         if not has_delegated_power:
             raise HTTPException(
                 status_code=403,
-                detail="Clearance Denied: Super Admin, Assistant Super Admin, or delegated authorization required to toggle the global AI kill switch.",
+                detail="Clearance Denied: Super Admin, High Command, or delegated authorization required to toggle the global AI kill switch.",
             )
 
     ConfigModel = getattr(models, "SystemConfig", None)
@@ -1009,6 +1375,8 @@ def toggle_ai_database_queries(
     return {
         "status": "success",
         "ai_database_query_enabled": new_bool_state,
+        "global_db_query_enabled": new_bool_state,
+        "universal_kill_active": not new_bool_state,
         "message": f"AI Database Querying has been {'ENABLED' if new_bool_state else 'DISABLED (Navigation & Docs Only for standard users)'}.",
     }
 
@@ -1089,7 +1457,7 @@ def verify_client_diagnosis(
 
 
 # ====================================================================
-# 4. PUBLIC ASSISTANT (CONVERSATIONAL + DOCS ONLY)
+# 6. PUBLIC ASSISTANT (CONVERSATIONAL + DOCS ONLY)
 # ====================================================================
 @router.post("/public-query")
 def process_public_tactical_query(
@@ -1140,14 +1508,20 @@ def process_public_tactical_query(
         full_prompt = f"{retrieved_docs}\n\n{payload.prompt}" if retrieved_docs else payload.prompt
         contents = _build_conversation_contents(history, full_prompt)
 
-        response, used_model = _generate_content_with_fallback(
-            client=client,
-            contents=contents,
-            system_instruction=system_rules,
-        )
-
-        raw_text = response.text if hasattr(response, "text") else str(response)
-        clean_reply, followups = _extract_suggested_followups(raw_text)
+        try:
+            response, used_model = _generate_content_with_fallback(
+                client=client,
+                contents=contents,
+                system_instruction=system_rules,
+            )
+            raw_text = response.text if hasattr(response, "text") else str(response)
+            clean_reply, followups = _extract_suggested_followups(raw_text)
+        except Exception as ai_err:
+            if not retrieved_docs:
+                raise ai_err
+            clean_reply = f"Support AI is temporarily busy; here are the matching system guide excerpts:\n\n{retrieved_docs}"
+            followups = []
+            used_model = "direct-manual-fallback"
 
         return {
             "response": clean_reply,
@@ -1163,7 +1537,7 @@ def process_public_tactical_query(
 
 
 # ====================================================================
-# 5. AUTHENTICATED TACTICAL AI (MULTI-TURN + FAST PRE-ROUTING)
+# 7. AUTHENTICATED TACTICAL AI (UNARY ENDPOINT)
 # ====================================================================
 @router.post("/query")
 def process_tactical_query(
@@ -1183,51 +1557,33 @@ def process_tactical_query(
 
     try:
         client = _make_genai_client(api_key)
-
-        user_role_upper = (current_user.role or "").upper()
-        is_top_admin = user_role_upper in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
-        db_queries_allowed = is_db_query_globally_enabled(current_user, db)
-        can_run_db_query = check_ai_db_query_clearance(current_user)
+        db_allowed = bool(is_db_query_globally_enabled(current_user, db) and check_ai_db_query_clearance(current_user))
+        hr_scope = _get_ai_hr_scope(current_user)
         user_perms = _parse_user_perms(current_user)
-
-        has_ai_hr_access = (
-            is_top_admin
-            or user_role_upper == "ADMIN"
-            or user_perms.get("ai_hr_access") is True
-            or user_perms.get("can_approve") is True
-        )
-        can_view_confidential_hr = is_top_admin or user_perms.get("ai_hr_confidential") is True
-        user_tier_scope = f"Station: {current_user.station}, Region: {current_user.region}"
+        can_view_confidential_hr = _is_high_command_admin(current_user) or user_perms.get("ai_hr_confidential") is True
+        user_tier_scope = f"HR:{hr_scope or 'NONE'} | Station:{current_user.station} | Region:{current_user.region}"
 
         parsed_history = _parse_history(history)
         system_rules = _build_system_rules(
-            current_user,
-            can_view_confidential_hr,
+            current_user=current_user,
+            hr_scope=hr_scope,
+            can_view_confidential_hr=can_view_confidential_hr,
             is_first_turn=(len(parsed_history) == 0),
             current_page=current_page,
         )
 
         tracker = {"records_scanned": 0, "tools_used": [], "sources": [], "errors": []}
-
-        # Fast single-pass manual RAG only when needed
-        manual_context = _fetch_manual_context(db, prompt, current_page, tracker) if _needs_manual_rag(prompt) else ""
-        enriched_prompt = f"{manual_context}\n\nUSER QUESTION: {prompt}" if manual_context else prompt
-
-        # Only attach live DB tools when the prompt actually asks for live data
-        db_tools_active = bool(db_queries_allowed and can_run_db_query and _needs_live_db(prompt))
-        tools_list = (
-            _build_user_scoped_tools(
-                db=db,
-                current_user=current_user,
-                is_top_admin=is_top_admin,
-                has_ai_hr_access=has_ai_hr_access,
-                can_view_confidential_hr=can_view_confidential_hr,
-                tracker=tracker,
-            )
-            if db_tools_active
-            else None
+        manual_context, db_context, open_tags = _prefetch_operational_context(
+            db=db,
+            current_user=current_user,
+            prompt=prompt,
+            current_page=current_page,
+            db_allowed=db_allowed,
+            can_view_confidential_hr=can_view_confidential_hr,
+            tracker=tracker,
         )
 
+        enriched_prompt = _compose_enriched_prompt(prompt, manual_context, db_context)
         file_bytes = file.file.read() if file else None
         file_mime = file.content_type if file else None
         contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
@@ -1237,17 +1593,16 @@ def process_tactical_query(
                 client=client,
                 contents=contents,
                 system_instruction=system_rules,
-                tools=tools_list,
             )
             raw_text = response.text if hasattr(response, "text") else str(response)
             clean_reply, followups = _extract_suggested_followups(raw_text)
         except Exception as ai_err:
-            direct_reply = _try_direct_db_fallback(prompt, tools_list)
+            direct_reply = _build_direct_fallback_reply(manual_context, db_context, open_tags)
             if not direct_reply:
                 raise ai_err
             clean_reply = direct_reply
             followups = []
-            used_model = "direct-sql-fallback"
+            used_model = "direct-prefetched-fallback"
 
         try:
             LogModel = getattr(models, "AI_Command_Logs", getattr(models, "AICommandLogs", None))
@@ -1271,7 +1626,7 @@ def process_tactical_query(
             action_type="REGISTER",
             module="TACTICAL_AI",
             target_id="AI_QUERY",
-            changes_summary=f"{current_user.fnum} queried Tactical AI (Tools: {', '.join(tracker['tools_used']) or 'None'}): \"{prompt[:120]}\"",
+            changes_summary=f"{current_user.fnum} queried Tactical AI (Sources: {', '.join(tracker['tools_used']) or 'Chat'}): \"{prompt[:120]}\"",
         )
 
         return {
@@ -1279,7 +1634,11 @@ def process_tactical_query(
             "suggested_followups": followups,
             "sources": tracker["sources"],
             "metadata": {
-                "database_query_status": "Active (On-Demand Tools)" if db_tools_active else "Fast Mode (Manual RAG / Chat)",
+                "database_query_status": (
+                    f"Pre-Fetched ({', '.join(tracker['tools_used'])})"
+                    if tracker["tools_used"]
+                    else "Fast Conversational Mode"
+                ),
                 "jurisdiction_tier": user_tier_scope,
                 "structured_records_count": tracker["records_scanned"],
                 "tools_used": tracker["tools_used"],
@@ -1293,7 +1652,7 @@ def process_tactical_query(
 
 
 # ====================================================================
-# 6. STREAMING SSE ENDPOINT (FAST WORD-BY-WORD LIVE RESPONSE)
+# 8. STREAMING SSE ENDPOINT (SERVER PRE-FETCH + PURE FAST STREAMING)
 # ====================================================================
 @router.post("/query/stream")
 def stream_tactical_query(
@@ -1315,58 +1674,53 @@ def stream_tactical_query(
     file_mime = file.content_type if file else None
     parsed_history = _parse_history(history)
 
-    user_role_upper = (current_user.role or "").upper()
-    is_top_admin = user_role_upper in ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"]
-    db_queries_allowed = is_db_query_globally_enabled(current_user, db)
-    can_run_db_query = check_ai_db_query_clearance(current_user)
+    db_allowed = bool(is_db_query_globally_enabled(current_user, db) and check_ai_db_query_clearance(current_user))
+    hr_scope = _get_ai_hr_scope(current_user)
     user_perms = _parse_user_perms(current_user)
-    has_ai_hr_access = (
-        is_top_admin or user_role_upper == "ADMIN" or user_perms.get("ai_hr_access") is True or user_perms.get("can_approve") is True
-    )
-    can_view_confidential_hr = is_top_admin or user_perms.get("ai_hr_confidential") is True
+    can_view_confidential_hr = _is_high_command_admin(current_user) or user_perms.get("ai_hr_confidential") is True
 
     system_rules = _build_system_rules(
-        current_user,
-        can_view_confidential_hr,
+        current_user=current_user,
+        hr_scope=hr_scope,
+        can_view_confidential_hr=can_view_confidential_hr,
         is_first_turn=(len(parsed_history) == 0),
         current_page=current_page,
     )
     tracker = {"records_scanned": 0, "tools_used": [], "sources": [], "errors": []}
 
-    need_manual = _needs_manual_rag(prompt)
-    need_live_db = bool(db_queries_allowed and can_run_db_query and _needs_live_db(prompt))
-
-    tools_list = (
-        _build_user_scoped_tools(
-            db=db,
-            current_user=current_user,
-            is_top_admin=is_top_admin,
-            has_ai_hr_access=has_ai_hr_access,
-            can_view_confidential_hr=can_view_confidential_hr,
-            tracker=tracker,
-        )
-        if need_live_db
-        else None
-    )
-
     def event_generator():
         client = _make_genai_client(api_key)
-        full_reply = []
+        full_reply: List[str] = []
         used_model = None
         last_err = None
 
-        yield f"data: {json.dumps({'type': 'status', 'text': 'Searching manual...' if need_manual else 'Analyzing request...'})}\n\n"
+        yield f"data: {json.dumps({'type': 'status', 'text': 'Querying scoped KMP ledgers & manual...'})}\n\n"
 
-        manual_context = _fetch_manual_context(db, prompt, current_page, tracker) if need_manual else ""
+        manual_context, db_context, open_tags = _prefetch_operational_context(
+            db=db,
+            current_user=current_user,
+            prompt=prompt,
+            current_page=current_page,
+            db_allowed=db_allowed,
+            can_view_confidential_hr=can_view_confidential_hr,
+            tracker=tracker,
+        )
+
         if tracker["sources"]:
             yield f"data: {json.dumps({'type': 'sources', 'sources': tracker['sources']})}\n\n"
 
-        enriched_prompt = f"{manual_context}\n\nUSER QUESTION: {prompt}" if manual_context else prompt
+        if db_context:
+            scanned = tracker["records_scanned"]
+            yield f"data: {json.dumps({'type': 'status', 'text': f'Synthesizing {scanned} scoped records...'})}\n\n"
+        else:
+            yield f"data: {json.dumps({'type': 'status', 'text': 'Generating response...'})}\n\n"
+
+        enriched_prompt = _compose_enriched_prompt(prompt, manual_context, db_context)
         contents = _build_conversation_contents(parsed_history, enriched_prompt, file_bytes, file_mime)
 
         candidates = _get_candidate_models()
         for m_idx, m in enumerate(candidates):
-            gen_config = _make_gen_config(system_rules, tools=tools_list, model_name=m)
+            gen_config = _make_gen_config(system_rules, model_name=m)
             for attempt in range(2):
                 try:
                     stream = client.models.generate_content_stream(
@@ -1396,21 +1750,15 @@ def stream_tactical_query(
             if full_reply:
                 break
 
-        if not full_reply and last_err:
-            direct_reply = _try_direct_db_fallback(prompt, tools_list)
-            if not direct_reply and manual_context:
-                direct_reply = (
-                    "AI servers are temporarily busy; displaying the matching KMP Master Manual excerpts:\n\n"
-                    f"{manual_context}"
-                )
+        if not full_reply:
+            direct_reply = _build_direct_fallback_reply(manual_context, db_context, open_tags)
             if direct_reply:
                 full_reply.append(direct_reply)
-                used_model = "direct-fallback"
+                used_model = "direct-prefetched-fallback"
                 yield f"data: {json.dumps({'type': 'token', 'text': direct_reply})}\n\n"
             else:
                 yield f"data: {json.dumps({'type': 'error', 'text': _format_friendly_ai_error(last_err)})}\n\n"
                 return
-
 
         clean_reply, followups = _extract_suggested_followups("".join(full_reply))
 
@@ -1436,7 +1784,7 @@ def stream_tactical_query(
             action_type="REGISTER",
             module="TACTICAL_AI",
             target_id="AI_QUERY_STREAM",
-            changes_summary=f"{current_user.fnum} streamed Tactical AI query (Tools: {', '.join(tracker['tools_used']) or 'None'}): \"{prompt[:120]}\"",
+            changes_summary=f"{current_user.fnum} streamed Tactical AI query (Sources: {', '.join(tracker['tools_used']) or 'Chat'}): \"{prompt[:120]}\"",
         )
 
         yield f"data: {json.dumps({'type': 'done', 'response': clean_reply, 'suggested_followups': followups, 'sources': tracker['sources'], 'tools_used': tracker['tools_used'], 'records_scanned': tracker['records_scanned'], 'ai_model_used': used_model})}\n\n"
@@ -1449,17 +1797,8 @@ def stream_tactical_query(
 
 
 # ====================================================================
-# 7. CRASH TELEMETRY & BACKGROUND PROCESSING
+# 9. CRASH TELEMETRY & BACKGROUND PROCESSING
 # ====================================================================
-class CrashTelemetryPayload(BaseModel):
-    glitch_category: str
-    page_name: str
-    element_point: str
-    description: str
-    console_logs: list[str] = []
-    network_errors: list[str] = []
-
-
 async def send_email_notification(recipients: list[str], subject: str, html_body: str):
     await send_email_async(recipients, subject, html_body)
 

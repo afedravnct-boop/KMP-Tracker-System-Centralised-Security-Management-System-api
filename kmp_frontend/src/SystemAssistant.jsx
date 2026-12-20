@@ -1,7 +1,23 @@
 // src/components/SystemAssistant.jsx
 import React, { useState, useRef, useEffect } from 'react';
-import { Sparkles, Send, Bot, User, Loader2, Minimize2, Maximize2, ChevronDown, Wrench, X, Database, BookOpen } from 'lucide-react';
+import {
+  Sparkles,
+  Send,
+  Bot,
+  User,
+  Loader2,
+  Minimize2,
+  Maximize2,
+  ChevronDown,
+  Wrench,
+  X,
+  Database,
+  BookOpen,
+  RefreshCw,
+} from 'lucide-react';
 import { authFetch } from './api';
+
+const STREAM_TIMEOUT_MS = 45000;
 
 const OPEN_ROUTE_LABELS = {
   eru_999: 'Open 999 ERU',
@@ -14,9 +30,11 @@ const OPEN_ROUTE_LABELS = {
   statistics: 'Open Disruptive OPS Stats',
   analytics: 'Open Analytics Dashboard',
   documents: 'Open Documents Hub',
+  reports_hub: 'Open Documents & Reports',
   approvals: 'Open Access Approvals',
   consolidated: 'Open Command Master Ledger',
   hr_establishments: 'Open HR & Establishments',
+  interop: 'Open Interoperability Gateway',
 };
 
 const renderInlineStyles = (text, onNavigate) => {
@@ -62,6 +80,9 @@ const FormattedMessage = ({ content, onNavigate }) => {
   return (
     <div className="space-y-1.5 leading-relaxed break-words font-sans">
       {lines.map((line, idx) => {
+        // Hide raw FOLLOWUPS: metadata line while SSE is still streaming
+        if (/^\s*FOLLOWUPS\s*:/i.test(line)) return null;
+
         if (line.startsWith('### ') || (line.startsWith('**') && line.endsWith('**'))) {
           const text = line.replace(/^###\s*/, '').replace(/\*\*/g, '');
           return (
@@ -96,16 +117,17 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
 
   // High-Command Clearance Check for Technical Glitch Diagnostics
   const hasDiagnosticClearance =
+    (currentUser?.fnum || '').toUpperCase().includes('A/2408') ||
     ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes((currentUser?.role || '').toUpperCase()) ||
     (currentUser?.position || '').toUpperCase().includes('KMP COMMANDER') ||
     (currentUser?.position || '').toUpperCase().includes('DEPUTY KMP COMMANDER');
 
-  // 3-Tier AI DB Query Status (Personal session toggle for cleared regional/delegated users)
+  // 3-Tier AI DB Query Status
   const [dbQueryStatus, setDbQueryStatus] = useState({
     can_toggle_personal: false,
     global_db_query_enabled: true,
     universal_kill_active: false,
-    personal_db_query_enabled: false
+    personal_db_query_enabled: false,
   });
   const canTogglePersonalRef = useRef(false);
 
@@ -127,14 +149,15 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
         : `**KMP Centralised Security Data Management System (CSDMS) - Intelligence Assistant**\n\nWelcome, ${currentUser?.rank || 'Officer'} ${currentUser?.name || ''}. How may I assist your command jurisdiction today?`,
       suggested_followups: [],
       sources: [],
-      metadata: null
-    }
+      metadata: null,
+    },
   ]);
   const [inputPrompt, setInputPrompt] = useState('');
   const [loading, setLoading] = useState(false);
   const [streamStatus, setStreamStatus] = useState('');
 
   const chatScrollRef = useRef(null);
+  const abortControllerRef = useRef(null);
 
   useEffect(() => {
     if (chatScrollRef.current) {
@@ -148,8 +171,16 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
       const res = await authFetch('/api/v1/ai/db-query-status');
       if (res && res.ok) {
         const data = await res.json();
-        setDbQueryStatus(data);
-        canTogglePersonalRef.current = Boolean(data.can_toggle_personal);
+        const globalEnabled = data.global_db_query_enabled ?? data.ai_database_query_enabled ?? true;
+        const canTogglePersonal = Boolean(data.can_toggle_personal);
+        setDbQueryStatus((prev) => ({
+          ...prev,
+          ...data,
+          global_db_query_enabled: Boolean(globalEnabled),
+          universal_kill_active: data.universal_kill_active ?? !globalEnabled,
+          can_toggle_personal: canTogglePersonal,
+        }));
+        canTogglePersonalRef.current = canTogglePersonal;
       }
     } catch {
       // keep default state
@@ -164,10 +195,12 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
       authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
       setDbQueryStatus((prev) => ({ ...prev, personal_db_query_enabled: false }));
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, limitedMode]);
 
   useEffect(() => {
     return () => {
+      abortControllerRef.current?.abort();
       if (!limitedMode && canTogglePersonalRef.current) {
         authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
       }
@@ -179,7 +212,7 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
       const res = await authFetch('/api/v1/ai/admin/toggle-db-query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ scope: 'PERSONAL' })
+        body: JSON.stringify({ scope: 'PERSONAL' }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -192,6 +225,11 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
     }
   };
 
+  const handleCancelStream = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  };
+
   const quickPrompts = limitedMode
     ? [
         'How do Charge Office desk logins work?',
@@ -200,7 +238,7 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
         'How do I request access?',
         'What format is my Force Number?',
         'Password requirements',
-        'Mobile site not loading (DNS)?'
+        'Mobile site not loading (DNS)?',
       ]
     : [
         "Today's 999 ERU dispatches & avg response",
@@ -208,19 +246,19 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
         'Recent Charge Office handovers',
         'How to add a statement to an existing case',
         'Full rank census breakdown',
-        'Officers overdue for rotation (5+ yrs)'
+        'Officers overdue for rotation (5+ yrs)',
       ];
 
-  // Local rule-based engine for unauthenticated visitors on the login screen (aligned with redacted v7 manual)
+  // Local rule-based engine for unauthenticated visitors on the login screen
   const getLocalLoginAnswer = (query) => {
     const lower = query.toLowerCase();
 
     if (lower.includes('999') || lower.includes('eru') || lower.includes('emergency response')) {
       return (
-        "### 999 ERU (Emergency Response Unit)\n" +
-        "• **Express Default Access:** ERU Regional Personnel, Commander ERU 999, KMP Commander, Deputy KMP Commander, KMP Admin, KMP Operations, RPCs, Deputy RPCs, Super Admins, and Assistant Super Admins.\n" +
-        "• **Other Officers:** Subject to clearance (`acc_eru_999`) granted under **Access Approvals → Clearance Matrix**.\n" +
-        "• **Capabilities:** Logs emergency calls, patrol vehicle dispatches, auto-calculated Time to Scene minutes (from 24-hour Reporting & Actual Arrival times), 9 tactical filter pills, and **EXPORT .XLSX**."
+        '### 999 ERU (Emergency Response Unit)\n' +
+        '• **Express Default Access:** ERU Regional Personnel, Commander ERU 999, KMP Commander, Deputy KMP Commander, KMP Admin, KMP Operations, RPCs, Deputy RPCs, Super Admins, and Assistant Super Admins.\n' +
+        '• **Other Officers:** Subject to clearance (`acc_eru_999`) granted under **Access Approvals → Clearance Matrix**.\n' +
+        '• **Capabilities:** Logs emergency calls, patrol vehicle dispatches, auto-calculated Time to Scene minutes (from 24-hour Reporting & Actual Arrival times), 9 tactical filter pills, and **EXPORT .XLSX**.'
       );
     }
     if (
@@ -233,62 +271,62 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
       lower.includes('oc station')
     ) {
       return (
-        "### Charge Office Accounts & Desk Login (OTP)\n" +
-        "• **Shared Station Terminals:** Charge Office accounts use the `CO-[STATION]` login ID and support up to **5 concurrent desks (`DESK 1`–`DESK 5`)** on a **12-hour shift lock**.\n" +
-        "• **Two-Gateway Verification (OTP):** Under Gateway 1, pick an **AVAILABLE** desk; under Gateway 2, enter the **6-digit SMS OTP** sent to your personal phone to lock the desk.\n" +
-        "• **Route Sandboxing:** Charge Office terminals are restricted to **6 station modules** (Charge Office Handover, Command Comms, Crime Registry, Daily Lock-up Matrix, OPS Statistics, Impounded Exhibits). Use your personal Force Number account for HR, Analytics, or 999 ERU."
+        '### Charge Office Accounts & Desk Login (OTP)\n' +
+        '• **Shared Station Terminals:** Charge Office accounts use the `CO-[STATION]` login ID and support up to **5 concurrent desks (`DESK 1`–`DESK 5`)** on a **12-hour shift lock**.\n' +
+        '• **Two-Gateway Verification (OTP):** Under Gateway 1, pick an **AVAILABLE** desk; under Gateway 2, enter the **6-digit SMS OTP** sent to your personal phone to lock the desk.\n' +
+        '• **Route Sandboxing:** Charge Office terminals are restricted to **6 station modules** (Charge Office Handover, Command Comms, Crime Registry, Daily Lock-up Matrix, OPS Statistics, Impounded Exhibits). Use your personal Force Number account for HR, Analytics, or 999 ERU.'
       );
     }
     if (lower.includes('statement') || lower.includes('existing case') || lower.includes('update button')) {
       return (
-        "### Entering Statements for Existing Cases\n" +
-        "• **No Duplicate Cases Needed:** Locate the case in the **Crime/Incident Registry Ledger** and click **Update** on that row (or open the **Official Crime Dossier** and click **RECORD STATEMENT** / **MODIFY LEDGER**).\n" +
-        "• **Modes Supported:** Record Complainant, Witness, Accused, Suspect, or Charge & Caution statements via **Write**, **Upload .docx**, or **Scan Handwritten**.\n" +
-        "• **Client Receipts:** With **Auto-Send Ref** checked, complainants receive SMS and Email reference confirmations (plus AES-256 encrypted statement PDFs)."
+        '### Entering Statements for Existing Cases\n' +
+        '• **No Duplicate Cases Needed:** Locate the case in the **Crime/Incident Registry Ledger** and click **Update** on that row (or open the **Official Crime Dossier** and click **RECORD STATEMENT** / **MODIFY LEDGER**).\n' +
+        '• **Modes Supported:** Record Complainant, Witness, Accused, Suspect, or Charge & Caution statements via **Write**, **Upload .docx**, or **Scan Handwritten**.\n' +
+        '• **Client Receipts:** With **Auto-Send Ref** checked, complainants receive SMS and Email reference confirmations (plus AES-256 encrypted statement PDFs).'
       );
     }
     if (lower.includes('email') || lower.includes('gmail') || lower.includes('onboarding') || lower.includes('not received')) {
       return (
-        "### Two-Option Email Failover (Onboarding Email + Gmail)\n" +
-        "• All outbound emails (onboarding, approvals, password resets, complainant receipts, and compliance alerts) try **Option 1** (primary institutional onboarding email) first.\n" +
-        "• If Option 1 stalls or throttles, the backend automatically fails over to **Option 2 (Gmail SMTP relay)**.\n" +
-        "• **Quick Fix:** Check both **Inbox** and **Spam/Junk** folders and verify your email address has no typos."
+        '### Two-Option Email Failover (Onboarding Email + Gmail)\n' +
+        '• All outbound emails (onboarding, approvals, password resets, complainant receipts, and compliance alerts) try **Option 1** (primary institutional onboarding email) first.\n' +
+        '• If Option 1 stalls or throttles, the backend automatically fails over to **Option 2 (Gmail SMTP relay)**.\n' +
+        '• **Quick Fix:** Check both **Inbox** and **Spam/Junk** folders and verify your email address has no typos.'
       );
     }
     if (lower.includes('glitch') || lower.includes('crash') || lower.includes('white screen') || lower.includes('error')) {
       return (
-        "### Glitched Page Fault Isolation (ErrorBoundary)\n" +
-        "• Every operational page is wrapped in an isolated **ErrorBoundary**—if one page glitches, the fault stays contained while the left sidebar, session, and all other pages continue working.\n" +
-        "• Refresh the affected page or report the module name via **Command Communications → Technical Glitches** (or submit a manual fault ticket below)."
+        '### Glitched Page Fault Isolation (ErrorBoundary)\n' +
+        '• Every operational page is wrapped in an isolated **ErrorBoundary**—if one page glitches, the fault stays contained while the left sidebar, session, and all other pages continue working.\n' +
+        '• Refresh the affected page or report the module name via **Command Communications → Technical Glitches** (or submit a manual fault ticket below).'
       );
     }
     if (lower.includes('dns') || lower.includes('mobile') || lower.includes('not loading') || lower.includes('isp')) {
       return (
-        "### Mobile ISP / DNS Access Fix (Uganda)\n" +
-        "• If `kmp-tracker-system-csdms.vercel.app` fails to load on mobile data:\n" +
-        "• Open phone **Settings → Network & Internet → Private DNS**.\n" +
-        "• Set Private DNS provider hostname to `dns.google`, save, and reload the app."
+        '### Mobile ISP / DNS Access Fix (Uganda)\n' +
+        '• If `kmp-tracker-system-csdms.vercel.app` fails to load on mobile data:\n' +
+        '• Open phone **Settings → Network & Internet → Private DNS**.\n' +
+        '• Set Private DNS provider hostname to `dns.google`, save, and reload the app.'
       );
     }
     if (lower.includes('zip') || lower.includes('export') || lower.includes('decrypt')) {
       return (
-        "### AES-256 Encrypted ZIP Exports\n" +
-        "• Master Database, Crime Ledger, Suspect Register, Exhibits, HR, and Command Master Ledger exports are AES-256 encrypted.\n" +
-        "• Enter the downloading officer's exact case-sensitive **Force Number** (e.g., `A/XXXX` or `XXXXX`) as the ZIP password."
+        '### AES-256 Encrypted ZIP Exports\n' +
+        '• Master Database, Crime Ledger, Suspect Register, Exhibits, HR, and Command Master Ledger exports are AES-256 encrypted.\n' +
+        '• Enter the downloading officer\'s exact case-sensitive **Force Number** (e.g., `A/XXXX` or `XXXXX`) as the ZIP password.'
       );
     }
     if (lower.includes('read-only') || lower.includes('observer') || lower.includes('greyed out')) {
       return (
-        "### Global Observer Read-Only Mode\n" +
-        "• Accounts flagged as **Global Observer** lock all form inputs and editors to prevent accidental changes while keeping search, filters, and the AI Console active.\n" +
-        "• Super Admin can grant write clearance in **Access Approvals → Clearance Matrix** if needed."
+        '### Global Observer Read-Only Mode\n' +
+        '• Accounts flagged as **Global Observer** lock all form inputs and editors to prevent accidental changes while keeping search, filters, and the AI Console active.\n' +
+        '• Super Admin can grant write clearance in **Access Approvals → Clearance Matrix** if needed.'
       );
     }
     if (lower.includes('timeout') || lower.includes('session') || lower.includes('globe') || lower.includes('curtain')) {
       return (
-        "### Session Security & Idle Curtain\n" +
-        "• **Active Workspace Curtain:** Engages after 60 seconds of inactivity with a 3D KMP globe and national-color bands. Move your mouse or click **Continue Session** to resume.\n" +
-        "• **Charge Office Desks:** Locked to a **12-hour shift window** tied to the verified desk officer's OTP."
+        '### Session Security & Idle Curtain\n' +
+        '• **Active Workspace Curtain:** Engages after 60 seconds of inactivity with a 3D KMP globe and national-color bands. Move your mouse or click **Continue Session** to resume.\n' +
+        '• **Charge Office Desks:** Locked to a **12-hour shift window** tied to the verified desk officer\'s OTP.'
       );
     }
     if (lower.includes('access') || lower.includes('request') || lower.includes('signup') || lower.includes('account')) {
@@ -320,7 +358,7 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
     if (limitedMode) {
       setMessages((prev) => [
         ...prev,
-        { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, sources: [], metadata: null }
+        { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, sources: [], metadata: null },
       ]);
       await new Promise((resolve) => setTimeout(resolve, 250));
       const localAnswer = getLocalLoginAnswer(currentPrompt);
@@ -332,29 +370,98 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
           text: localAnswer,
           suggested_followups: [],
           sources: [],
-          metadata: { ai_model_used: 'Local Rule Engine' }
-        }
+          metadata: { ai_model_used: 'Local Rule Engine' },
+        },
       ]);
       setLoading(false);
       return;
     }
 
-    // Build last 10 turns of conversation memory
+    // Build last 10 non-error turns of conversation memory
     const historyPayload = messages
-      .filter((m) => m.id !== 'init-1' && m.text)
+      .filter((m) => m.id !== 'init-1' && !m.isError && m.text)
       .slice(-10)
       .map((m) => ({
         role: m.sender === 'user' ? 'user' : 'assistant',
-        content: m.text
+        content: m.text,
       }));
 
     const aiMsgId = `ai-${Date.now()}`;
     setMessages((prev) => [
       ...prev,
       { id: `usr-${Date.now()}`, sender: 'user', text: currentPrompt, sources: [], metadata: null },
-      { id: aiMsgId, sender: 'ai', text: '', suggested_followups: [], sources: [], metadata: null }
+      {
+        id: aiMsgId,
+        sender: 'ai',
+        text: '',
+        retryPrompt: currentPrompt,
+        suggested_followups: [],
+        sources: [],
+        metadata: null,
+      },
     ]);
-    setStreamStatus('Analyzing request...');
+    setStreamStatus('Querying scoped KMP ledgers...');
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, STREAM_TIMEOUT_MS);
+
+    let receivedTokens = false;
+    let receivedDone = false;
+
+    const processRawEvent = (rawEvent) => {
+      const dataLine = rawEvent.split('\n').find((l) => l.startsWith('data: '));
+      if (!dataLine) return;
+
+      let evt;
+      try {
+        evt = JSON.parse(dataLine.slice(6));
+      } catch {
+        return;
+      }
+
+      if (evt.type === 'status') {
+        setStreamStatus(evt.text || evt.step || 'Processing...');
+      } else if (evt.type === 'sources' && Array.isArray(evt.sources)) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === aiMsgId ? { ...m, sources: evt.sources } : m))
+        );
+      } else if (evt.type === 'token') {
+        receivedTokens = true;
+        setStreamStatus('');
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === aiMsgId ? { ...m, text: (m.text || '') + evt.text } : m
+          )
+        );
+      } else if (evt.type === 'done') {
+        receivedDone = true;
+        if (evt.response) receivedTokens = true;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === aiMsgId
+              ? {
+                  ...m,
+                  text: evt.response ?? m.text,
+                  suggested_followups: evt.suggested_followups || [],
+                  sources: evt.sources || m.sources || [],
+                  metadata: {
+                    tools_used: evt.tools_used || [],
+                    records_scanned: evt.records_scanned || 0,
+                    ai_model_used: evt.ai_model_used || null,
+                  },
+                }
+              : m
+          )
+        );
+      } else if (evt.type === 'error') {
+        throw new Error(evt.text || evt.detail || 'Streaming error');
+      }
+    };
 
     try {
       const formData = new FormData();
@@ -370,7 +477,8 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
 
       const res = await authFetch('/api/v1/ai/query/stream', {
         method: 'POST',
-        body: formData
+        body: formData,
+        signal: controller.signal,
       });
 
       if (!res.ok || !res.body) {
@@ -391,64 +499,43 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
         buffer = events.pop() || '';
 
         for (const rawEvent of events) {
-          const dataLine = rawEvent.split('\n').find((l) => l.startsWith('data: '));
-          if (!dataLine) continue;
-
-          let evt;
-          try {
-            evt = JSON.parse(dataLine.slice(6));
-          } catch {
-            continue;
-          }
-
-          if (evt.type === 'status') {
-            setStreamStatus(evt.text || evt.step || 'Processing...');
-          } else if (evt.type === 'sources' && Array.isArray(evt.sources)) {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === aiMsgId ? { ...m, sources: evt.sources } : m))
-            );
-          } else if (evt.type === 'token') {
-            setStreamStatus('');
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === aiMsgId ? { ...m, text: (m.text || '') + evt.text } : m
-              )
-            );
-          } else if (evt.type === 'done') {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === aiMsgId
-                  ? {
-                      ...m,
-                      text: evt.response ?? m.text,
-                      suggested_followups: evt.suggested_followups || [],
-                      sources: evt.sources || m.sources || [],
-                      metadata: {
-                        tools_used: evt.tools_used || [],
-                        records_scanned: evt.records_scanned || 0,
-                        ai_model_used: evt.ai_model_used || null
-                      }
-                    }
-                  : m
-              )
-            );
-          } else if (evt.type === 'error') {
-            throw new Error(evt.text || evt.detail || 'Streaming error');
-          }
+          processRawEvent(rawEvent);
         }
       }
+
+      // Flush any trailing SSE event left in buffer when stream closes
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processRawEvent(buffer);
+      }
+
+      if (!receivedTokens && !receivedDone) {
+        throw new Error('Connection closed before the AI returned a response. Please retry.');
+      }
     } catch (err) {
+      const friendlyErr =
+        err?.name === 'AbortError'
+          ? timedOut
+            ? 'Request timed out after 45 seconds. Please retry.'
+            : 'Request cancelled.'
+          : err.message;
+
       setMessages((prev) =>
         prev.map((m) =>
           m.id === aiMsgId
             ? {
                 ...m,
-                text: `⚠️ **System Intelligence Notice:** Connection to server delayed (${err.message}). Please try your prompt again in a moment.`
+                isError: true,
+                text: `⚠️ **System Intelligence Notice:** ${friendlyErr}`,
               }
             : m
         )
       );
     } finally {
+      clearTimeout(timeoutId);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setLoading(false);
       setStreamStatus('');
     }
@@ -460,6 +547,7 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
     setVerificationResult(null);
 
     try {
+      const liveNetErrors = window.__kmp_global_telemetry?.network || [];
       const response = await authFetch('/api/v1/ai/verify-diagnosis', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -469,8 +557,8 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
           element_point: verifyElement,
           description: 'Audited telemetry analysis requested via assistant console.',
           console_logs: [verifyLogs],
-          network_errors: ['500 Internal Server Error at /api/v1/communications']
-        })
+          network_errors: liveNetErrors.length > 0 ? liveNetErrors : ['No captured network errors'],
+        }),
       });
 
       if (!response.ok) {
@@ -494,10 +582,18 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
 
   const renderMessageBubble = (m, idx, isCompact = false) => (
     <div key={m.id || idx} className={`flex flex-col ${m.sender === 'user' ? 'items-end' : 'items-start'}`}>
-      <div className={`flex items-start space-x-2 ${isCompact ? 'max-w-[92%]' : 'max-w-[90%]'} ${m.sender === 'user' ? 'flex-row-reverse space-x-reverse' : ''}`}>
+      <div
+        className={`flex items-start space-x-2 ${isCompact ? 'max-w-[92%]' : 'max-w-[90%]'} ${
+          m.sender === 'user' ? 'flex-row-reverse space-x-reverse' : ''
+        }`}
+      >
         <div
           className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
-            m.sender === 'user' ? 'bg-[#3a3225] text-white' : 'bg-slate-900 text-amber-400'
+            m.sender === 'user'
+              ? 'bg-[#3a3225] text-white'
+              : m.isError
+              ? 'bg-red-900 text-red-200'
+              : 'bg-slate-900 text-amber-400'
           }`}
         >
           {m.sender === 'user' ? <User size={isCompact ? 10 : 11} /> : <Bot size={isCompact ? 10 : 11} />}
@@ -506,19 +602,41 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
           className={`${isCompact ? 'p-2.5 rounded-xl' : 'p-3 rounded-2xl relative group space-y-2'} ${
             m.sender === 'user'
               ? 'bg-[#596E47] text-white rounded-tr-none'
+              : m.isError
+              ? 'bg-red-50 dark:bg-red-950/60 text-red-900 dark:text-red-100 border border-red-300 dark:border-red-800 rounded-tl-none'
               : 'bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800 rounded-tl-none'
           }`}
         >
           {m.text ? (
             <FormattedMessage content={m.text} onNavigate={onNavigate} />
-          ) : (
+          ) : loading ? (
             <span className="text-slate-400 italic flex items-center gap-1.5 text-[10px]">
               <Loader2 size={11} className="animate-spin text-amber-500" />
               {streamStatus || 'Thinking...'}
             </span>
+          ) : (
+            <span className="text-red-500 italic text-[10px]">No response received. Please retry.</span>
+          )}
+
+          {m.isError && m.retryPrompt && !loading && (
+            <button
+              type="button"
+              onClick={() => executeQuery(m.retryPrompt)}
+              className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-700 hover:bg-red-600 text-white text-[9.5px] font-bold transition cursor-pointer"
+            >
+              <RefreshCw size={9} /> Retry
+            </button>
           )}
         </div>
       </div>
+
+      {/* Compact Telemetry Footer */}
+      {m.sender === 'ai' && m.metadata && (m.metadata.records_scanned > 0 || m.metadata.ai_model_used) && (
+        <div className="flex flex-wrap gap-1.5 mt-1 pl-7 text-[9px] font-mono text-slate-500 dark:text-slate-400">
+          {m.metadata.records_scanned > 0 && <span>{m.metadata.records_scanned} rows</span>}
+          {m.metadata.ai_model_used && <span>• {m.metadata.ai_model_used}</span>}
+        </div>
+      )}
 
       {/* Manual Source Citations (from SSE RAG) */}
       {m.sender === 'ai' && Array.isArray(m.sources) && m.sources.length > 0 && (
@@ -529,7 +647,8 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
               className="inline-flex items-center gap-1 text-[9px] font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 px-2 py-0.5 rounded-full border border-amber-200 dark:border-amber-800"
             >
               <BookOpen size={9} />
-              {src.section || 'Manual'}{src.page ? ` (p.${src.page})` : ''}
+              {src.section || 'Manual'}
+              {src.page ? ` (p.${src.page})` : ''}
             </span>
           ))}
         </div>
@@ -590,13 +709,24 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
             placeholder="Ask questions or type query..."
             className="flex-1 text-[11px] border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 outline-none focus:border-[#596E47] bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
           />
-          <button
-            type="submit"
-            disabled={loading || !inputPrompt.trim()}
-            className="bg-[#3a3225] hover:bg-black text-white p-2 rounded-lg transition cursor-pointer disabled:opacity-40"
-          >
-            <Send size={11} />
-          </button>
+          {loading ? (
+            <button
+              type="button"
+              onClick={handleCancelStream}
+              className="bg-red-700 hover:bg-red-600 text-white p-2 rounded-lg transition cursor-pointer"
+              title="Stop Request"
+            >
+              <X size={11} />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!inputPrompt.trim()}
+              className="bg-[#3a3225] hover:bg-black text-white p-2 rounded-lg transition cursor-pointer disabled:opacity-40"
+            >
+              <Send size={11} />
+            </button>
+          )}
         </form>
       </div>
     );
@@ -663,7 +793,10 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
               </button>
               <button
                 type="button"
-                onClick={() => setIsOpen(false)}
+                onClick={() => {
+                  handleCancelStream();
+                  setIsOpen(false);
+                }}
                 className="text-slate-400 hover:text-white p-1 rounded transition cursor-pointer"
               >
                 <ChevronDown size={15} />
@@ -699,13 +832,24 @@ const SystemAssistant = ({ currentUser, currentPage = '', limitedMode = false, e
               placeholder="Ask questions..."
               className="flex-1 text-[11px] border border-slate-300 dark:border-slate-700 rounded-xl px-3 py-2 outline-none focus:border-[#596E47] bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
             />
-            <button
-              type="submit"
-              disabled={loading || !inputPrompt.trim()}
-              className="bg-[#3a3225] hover:bg-black text-white p-2.5 rounded-xl transition cursor-pointer disabled:opacity-40"
-            >
-              <Send size={12} />
-            </button>
+            {loading ? (
+              <button
+                type="button"
+                onClick={handleCancelStream}
+                className="bg-red-700 hover:bg-red-600 text-white p-2.5 rounded-xl transition cursor-pointer"
+                title="Stop Request"
+              >
+                <X size={12} />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!inputPrompt.trim()}
+                className="bg-[#3a3225] hover:bg-black text-white p-2.5 rounded-xl transition cursor-pointer disabled:opacity-40"
+              >
+                <Send size={12} />
+              </button>
+            )}
           </form>
         </div>
       )}
