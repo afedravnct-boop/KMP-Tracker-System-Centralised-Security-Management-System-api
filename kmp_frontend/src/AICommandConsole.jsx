@@ -1,4 +1,4 @@
-// src/AIcommand_console.jsx
+// src/AICommandConsole.jsx
 import React, { useState, useRef, useEffect } from 'react';
 import {
   Send,
@@ -26,18 +26,18 @@ import { authFetch } from './api';
 // ====================================================================
 const KNOWN_SYSTEM_ERRORS = [
   {
-    pattern: "models/gemini.*is not found|404 NOT FOUND.*generateContent",
+    pattern: "models/gemini.*is not found|404 NOT FOUND.*generateContent|Configured AI model is unavailable",
     category: "Gemini Model Deprecation / API Version Mismatch",
     module: "routers/ai_router.py",
-    source: "Google API model rotation or free-tier restriction affecting older model endpoints.",
-    fix: "Update CANDIDATE_MODELS in ai_router.py to target active models ('gemini-2.5-flash', 'gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite')."
+    source: "Google API model rotation or outdated GEMINI_MODEL / GEMINI_FALLBACK_MODELS environment variables on Render.",
+    fix: "Update GEMINI_MODEL and GEMINI_FALLBACK_MODELS on Render (and defaults in ai_router.py) to active models ('gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.6-flash')."
   },
   {
-    pattern: "Render waking up|503 Service Unavailable|gateway timeout|upstream request timeout",
-    category: "Render Free-Tier Cold Start Delay",
-    module: "Infrastructure / Render Hosting",
-    source: "Render server instance spinning down due to inactivity, causing initial request latency or temporary gateway timeout.",
-    fix: "Wait 15–30 seconds for backend wake-up; client-side auto-retry and idle-aware heartbeat polling will recover automatically."
+    pattern: "Render waking up|503 Service Unavailable|503 UNAVAILABLE|gateway timeout|upstream request timeout|temporarily busy",
+    category: "Render Cold Start or Gemini API High Demand (503)",
+    module: "Infrastructure / Render Hosting & Gemini API",
+    source: "Render server instance waking from idle or temporary Google Gemini API traffic spike.",
+    fix: "Wait 15–30 seconds and retry. Multi-model fallback and direct SQL/Manual fallback in ai_router.py handle transient 503 spikes automatically."
   },
   {
     pattern: "NeonDB|psycopg2\\.OperationalError|connection closed|server closed the connection unexpectedly|pool exhausted",
@@ -61,10 +61,10 @@ const KNOWN_SYSTEM_ERRORS = [
     fix: "Wait 60 seconds for protective backoff or quota window reset; verify model fallback chain in ai_router.py."
   },
   {
-    pattern: "Network connectivity interrupted|Failed to fetch|ERR_CONNECTION_REFUSED|NET_DROP|DNS_PROBE_FINISHED",
+    pattern: "Network connectivity interrupted|Failed to fetch|ERR_CONNECTION_REFUSED|ERR_CONNECTION_CLOSED|NET_DROP|DNS_PROBE_FINISHED",
     category: "Client-Server Network Connection Drop / Mobile ISP DNS",
     module: "src/api.js / Mobile ISP Routing",
-    source: "Intermittent local network drop or Ugandan mobile ISP DNS blockage affecting .vercel.app domains.",
+    source: "Intermittent local network drop, worker reset, or Ugandan mobile ISP DNS blockage affecting .vercel.app domains.",
     fix: "On mobile devices in Uganda, set Private DNS to dns.google. Offline records queue locally and auto-flush every 30s once Live Sync Active returns."
   },
   {
@@ -149,6 +149,8 @@ const OPEN_ROUTE_LABELS = {
   hr_establishments: 'Open HR & Establishments',
   analytics: 'Open Analytics Dashboard',
   documents: 'Open Documents Hub',
+  reports_hub: 'Open Documents & Reports',
+  interop: 'Open Interoperability Gateway',
 };
 
 const renderCleanAiMessage = (rawText, onNavigate) => {
@@ -207,6 +209,8 @@ const renderCleanAiMessage = (rawText, onNavigate) => {
       );
     });
 };
+
+const STREAM_TIMEOUT_MS = 45000;
 
 const AICommandConsole = ({ currentUser, currentPage = 'ai_console', onBack, onNavigate }) => {
   const officerFnum = currentUser?.fnum || 'N/A';
@@ -273,13 +277,13 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     is_super_admin: initIsSA,
     can_toggle_universal: initIsSA,
     can_toggle_global: initIsHC,
-    can_toggle_personal: initHasClearance && !initIsHC,
+    can_toggle_personal: false,
     global_db_query_enabled: true,
     universal_kill_active: false,
     personal_db_query_enabled: false,
-    effective_db_query_enabled: initIsHC,
+    effective_db_query_enabled: initHasClearance,
   });
-  const canTogglePersonalRef = useRef(initHasClearance && !initIsHC);
+  const canTogglePersonalRef = useRef(false);
 
   // Technical Glitch Verification States
   const [showVerificationModal, setShowVerificationModal] = useState(false);
@@ -291,9 +295,9 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
   const [verificationResult, setVerificationResult] = useState(null);
   const [capturedCrashes, setCapturedCrashes] = useState([]);
 
-  // Live Telemetry Buffer Ref
+  // Live Telemetry & Active Request Refs
   const capturedLogsRef = useRef({ console: [], network: [] });
-
+  const abortControllerRef = useRef(null);
   const chatEndRef = useRef(null);
   const fileInputRef = useRef(null);
 
@@ -320,6 +324,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     return () => {
       console.error = originalConsoleError;
       window.removeEventListener('error', handleWindowError);
+      abortControllerRef.current?.abort();
     };
   }, []);
 
@@ -332,8 +337,29 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
       const res = await authFetch('/api/v1/ai/db-query-status');
       if (res && res.ok) {
         const data = await res.json();
-        setDbQueryStatus(data);
-        canTogglePersonalRef.current = Boolean(data.can_toggle_personal);
+        const globalEnabled =
+          data.global_db_query_enabled ??
+          data.ai_database_query_enabled ??
+          true;
+        const universalKill =
+          data.universal_kill_active ?? !globalEnabled;
+        const canToggleGlobal =
+          data.can_toggle_global ?? initIsHC;
+        const canTogglePersonal = Boolean(data.can_toggle_personal);
+
+        setDbQueryStatus((prev) => ({
+          ...prev,
+          ...data,
+          global_db_query_enabled: Boolean(globalEnabled),
+          universal_kill_active: Boolean(universalKill),
+          can_toggle_global: Boolean(canToggleGlobal),
+          can_toggle_personal: canTogglePersonal,
+          effective_db_query_enabled:
+            data.effective_db_query_enabled ??
+            data.can_run_db_query ??
+            Boolean(globalEnabled),
+        }));
+        canTogglePersonalRef.current = canTogglePersonal;
       }
     } catch {
       // keep default state
@@ -348,6 +374,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
         authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
       }
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleFileChange = (e) => {
@@ -383,7 +410,13 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     }
   };
 
+  const handleCancelStream = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+  };
+
   const handleCloseConsole = async () => {
+    abortControllerRef.current?.abort();
     if (canTogglePersonalRef.current) {
       await authFetch('/api/v1/ai/personal-db-query/reset', { method: 'POST' }).catch(() => {});
     }
@@ -519,6 +552,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
         id: aiMsgId,
         sender: 'ai',
         text: '',
+        retryPrompt: cleanPrompt,
         suggested_followups: [],
         sources: [],
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -531,6 +565,72 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     if (overridePrompt === null) clearAttachment();
     setIsLoading(true);
     setStreamStatus('Connecting to Tactical AI...');
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, STREAM_TIMEOUT_MS);
+
+    let receivedTokens = false;
+    let receivedDone = false;
+
+    const processRawEvent = (rawEvent) => {
+      const dataLine = rawEvent
+        .split('\n')
+        .find((l) => l.startsWith('data: '));
+      if (!dataLine) return;
+
+      let evt;
+      try {
+        evt = JSON.parse(dataLine.slice(6));
+      } catch {
+        return;
+      }
+
+      if (evt.type === 'status') {
+        setStreamStatus(evt.text || evt.step || 'Processing...');
+      } else if (evt.type === 'sources' && Array.isArray(evt.sources)) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === aiMsgId ? { ...m, sources: evt.sources } : m))
+        );
+      } else if (evt.type === 'token') {
+        receivedTokens = true;
+        setStreamStatus('');
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === aiMsgId ? { ...m, text: (m.text || '') + evt.text } : m
+          )
+        );
+      } else if (evt.type === 'done') {
+        receivedDone = true;
+        if (evt.response) receivedTokens = true;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === aiMsgId
+              ? {
+                  ...m,
+                  text: evt.response ?? m.text,
+                  suggested_followups: evt.suggested_followups || [],
+                  sources: evt.sources || m.sources || [],
+                  metadata: {
+                    database_query_status:
+                      (evt.tools_used || []).length > 0
+                        ? `Active (${evt.tools_used.join(', ')})`
+                        : 'Conversational (0 DB Queries)',
+                    structured_records_count: evt.records_scanned || 0,
+                    ai_model_used: evt.ai_model_used || null,
+                  },
+                }
+              : m
+          )
+        );
+      } else if (evt.type === 'error') {
+        throw new Error(evt.text || evt.detail || 'Streaming error');
+      }
+    };
 
     try {
       const formData = new FormData();
@@ -550,6 +650,7 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
       const response = await authFetch('/api/v1/ai/query/stream', {
         method: 'POST',
         body: formData,
+        signal: controller.signal,
       });
 
       if (!response.ok || !response.body) {
@@ -570,70 +671,43 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
         buffer = events.pop() || '';
 
         for (const rawEvent of events) {
-          const dataLine = rawEvent
-            .split('\n')
-            .find((l) => l.startsWith('data: '));
-          if (!dataLine) continue;
-
-          let evt;
-          try {
-            evt = JSON.parse(dataLine.slice(6));
-          } catch {
-            continue;
-          }
-
-          if (evt.type === 'status') {
-            setStreamStatus(evt.text || evt.step || 'Processing...');
-          } else if (evt.type === 'sources' && Array.isArray(evt.sources)) {
-            setMessages((prev) =>
-              prev.map((m) => (m.id === aiMsgId ? { ...m, sources: evt.sources } : m))
-            );
-          } else if (evt.type === 'token') {
-            setStreamStatus('');
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === aiMsgId ? { ...m, text: (m.text || '') + evt.text } : m
-              )
-            );
-          } else if (evt.type === 'done') {
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === aiMsgId
-                  ? {
-                      ...m,
-                      text: evt.response ?? m.text,
-                      suggested_followups: evt.suggested_followups || [],
-                      sources: evt.sources || m.sources || [],
-                      metadata: {
-                        database_query_status:
-                          (evt.tools_used || []).length > 0
-                            ? `Active (${evt.tools_used.join(', ')})`
-                            : 'Conversational (0 DB Queries)',
-                        structured_records_count: evt.records_scanned || 0,
-                        ai_model_used: evt.ai_model_used || null,
-                      },
-                    }
-                  : m
-              )
-            );
-          } else if (evt.type === 'error') {
-            throw new Error(evt.text || evt.detail || 'Streaming error');
-          }
+          processRawEvent(rawEvent);
         }
       }
+
+      // Flush any trailing SSE event left in buffer when stream closes
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        processRawEvent(buffer);
+      }
+
+      if (!receivedTokens && !receivedDone) {
+        throw new Error('Connection closed before the AI returned a response. Please retry.');
+      }
     } catch (err) {
+      const friendlyErr =
+        err?.name === 'AbortError'
+          ? (timedOut
+              ? 'AI request timed out after 45 seconds. The backend or Gemini API may be waking up—please retry.'
+              : 'Request cancelled by operator.')
+          : err.message;
+
       setMessages((prev) =>
         prev.map((m) =>
           m.id === aiMsgId
             ? {
                 ...m,
                 isError: true,
-                text: `⚠️ **Tactical Processing Error**: ${err.message}`,
+                text: `⚠️ **Tactical Processing Error**: ${friendlyErr}`,
               }
             : m
         )
       );
     } finally {
+      clearTimeout(timeoutId);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsLoading(false);
       setStreamStatus('');
     }
@@ -647,6 +721,8 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
     "Provide a full rank census breakdown across KMP",
     "Which officers are overdue for rotation (5+ years at current station)?"
   ];
+
+  const isGlobalKillOn = !dbQueryStatus.global_db_query_enabled || dbQueryStatus.universal_kill_active;
 
   return (
     <div className={`flex flex-col bg-[#020617] text-slate-100 rounded-2xl border-2 border-slate-700 shadow-2xl overflow-hidden transition-all duration-300 ${
@@ -803,21 +879,21 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
             <button
               onClick={() => handleKillSwitchToggle('GLOBAL')}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border ${
-                !dbQueryStatus.global_db_query_enabled
+                isGlobalKillOn
                   ? 'bg-emerald-950 border-emerald-600 text-emerald-200 hover:bg-emerald-900'
                   : 'bg-red-950 border-red-600 text-red-200 hover:bg-red-900'
               }`}
               title="Toggle System-Wide AI DB Query (Super Admin remains exempt)"
             >
               <Power className="w-3.5 h-3.5" />
-              <span>{dbQueryStatus.universal_kill_active ? 'Lift Universal Kill' : 'Universal Kill'}</span>
+              <span>{isGlobalKillOn ? 'Restore AI DB' : 'Kill AI DB'}</span>
             </button>
           )}
 
           {dbQueryStatus.can_toggle_personal && (
             <button
               onClick={() => handleKillSwitchToggle('PERSONAL')}
-              disabled={dbQueryStatus.universal_kill_active || !dbQueryStatus.global_db_query_enabled}
+              disabled={isGlobalKillOn}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border disabled:opacity-40 disabled:cursor-not-allowed ${
                 dbQueryStatus.personal_db_query_enabled
                   ? 'bg-emerald-950 border-emerald-500 text-emerald-200 hover:bg-emerald-900'
@@ -868,14 +944,26 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
                 )}
                 <div className="space-y-0.5">
                   {msg.sender === 'ai'
-                    ? (msg.text ? renderCleanAiMessage(msg.text, onNavigate) : (
+                    ? (msg.text ? renderCleanAiMessage(msg.text, onNavigate) : isLoading ? (
                         <span className="text-slate-400 italic flex items-center gap-2">
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
                           {streamStatus || 'Thinking...'}
                         </span>
+                      ) : (
+                        <span className="text-red-300 italic">No response received. Please retry.</span>
                       ))
                     : msg.text}
                 </div>
+
+                {msg.isError && msg.retryPrompt && !isLoading && (
+                  <button
+                    type="button"
+                    onClick={() => handleSendQuery(null, msg.retryPrompt)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-red-800 hover:bg-red-700 border border-red-500 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3" /> Retry Query
+                  </button>
+                )}
               </div>
 
               {/* Manual Source Citations (from SSE RAG) */}
@@ -986,10 +1074,26 @@ Region: \`${currentUser?.region || 'ALL'}\` | Station: \`${currentUser?.station 
           placeholder="Issue operational query or attach screenshot..."
           className="flex-1 bg-[#020617] border-2 border-slate-700 rounded-xl px-4 py-3 text-xs sm:text-sm text-white placeholder-slate-400 font-medium focus:outline-none focus:border-sky-500 transition-colors shadow-inner"
         />
-        <button type="submit" disabled={isLoading || (!inputQuery.trim() && !selectedFile)} className="px-6 py-3 bg-sky-600 hover:bg-sky-500 active:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs uppercase tracking-wider rounded-xl transition-colors flex items-center gap-2 shrink-0 shadow-lg cursor-pointer border border-sky-400">
-          {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-          Execute
-        </button>
+
+        {isLoading ? (
+          <button
+            type="button"
+            onClick={handleCancelStream}
+            className="px-5 py-3 bg-red-700 hover:bg-red-600 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl transition-colors flex items-center gap-2 shrink-0 shadow-lg cursor-pointer border border-red-400"
+          >
+            <X className="w-4 h-4" />
+            Stop
+          </button>
+        ) : (
+          <button
+            type="submit"
+            disabled={!inputQuery.trim() && !selectedFile}
+            className="px-6 py-3 bg-sky-600 hover:bg-sky-500 active:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs uppercase tracking-wider rounded-xl transition-colors flex items-center gap-2 shrink-0 shadow-lg cursor-pointer border border-sky-400"
+          >
+            <Send className="w-4 h-4" />
+            Execute
+          </button>
+        )}
       </form>
     </div>
   );

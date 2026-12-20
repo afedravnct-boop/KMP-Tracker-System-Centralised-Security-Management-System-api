@@ -62,34 +62,45 @@ def _get_candidate_models() -> List[str]:
         for m in (os.getenv("GEMINI_FALLBACK_MODELS") or "").split(",")
         if m.strip()
     ]
-    defaults = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash"]
+    defaults = [
+        "gemini-helium",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+    ]
     ordered = ([env_primary] if env_primary else []) + env_fallbacks + defaults
 
     seen = set()
     result = []
     for model_name in ordered:
         clean = model_name.removeprefix("models/").strip()
-        if clean and clean not in seen and not clean.startswith("gemini-2.0"):
+        if (
+            clean
+            and clean not in seen
+            and not clean.startswith("gemini-2.0")
+            and not clean.startswith("gemini-2.5")
+        ):
             seen.add(clean)
             result.append(clean)
     return result
 
 
-def _is_retryable_model_error(err: Exception) -> bool:
-    code = getattr(err, "code", None) or getattr(err, "status_code", None)
-    if isinstance(code, int) and code in _RETRYABLE_STATUS_CODES:
-        return True
+def _make_gen_config(
+    system_instruction: str,
+    tools: Optional[list] = None,
+    model_name: str = "",
+) -> types.GenerateContentConfig:
+    kwargs: Dict[str, Any] = {"system_instruction": system_instruction}
+    if tools:
+        kwargs["tools"] = tools
 
-    msg = str(err).upper()
-    if any(k in msg for k in ("PERMISSION_DENIED", "UNAUTHENTICATED", "INVALID_ARGUMENT")) or re.search(
-        r"\b(401|403)\b", msg
-    ):
-        return False
-
-    if any(phrase in msg for phrase in _RETRYABLE_PHRASES):
-        return True
-
-    return bool(re.search(r"\b(404|408|429|500|502|503|504)\b", msg))
+    m = (model_name or "").lower()
+    try:
+        if any(tag in m for tag in ("gemini-helium", "gemini-4", "gemini-3.")):
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+    except Exception:
+        pass
+    return types.GenerateContentConfig(**kwargs)
 
 
 def _format_friendly_ai_error(err: Optional[Exception]) -> str:
@@ -1387,13 +1398,19 @@ def stream_tactical_query(
 
         if not full_reply and last_err:
             direct_reply = _try_direct_db_fallback(prompt, tools_list)
+            if not direct_reply and manual_context:
+                direct_reply = (
+                    "AI servers are temporarily busy; displaying the matching KMP Master Manual excerpts:\n\n"
+                    f"{manual_context}"
+                )
             if direct_reply:
                 full_reply.append(direct_reply)
-                used_model = "direct-sql-fallback"
+                used_model = "direct-fallback"
                 yield f"data: {json.dumps({'type': 'token', 'text': direct_reply})}\n\n"
             else:
                 yield f"data: {json.dumps({'type': 'error', 'text': _format_friendly_ai_error(last_err)})}\n\n"
                 return
+
 
         clean_reply, followups = _extract_suggested_followups("".join(full_reply))
 
