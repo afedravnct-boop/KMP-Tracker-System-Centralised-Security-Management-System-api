@@ -14,6 +14,12 @@ _ACTOR_CONTEXT: ContextVar[dict | None] = ContextVar("_ACTOR_CONTEXT", default=N
 
 # Ordered priority list for identifying what record was touched on any table
 _ENTITY_REF_FIELDS = [
+    ("filename", "File"),
+    ("file_name", "File"),
+    ("original_filename", "File"),
+    ("doc_title", "Document"),
+    ("title", "Title"),
+    ("subject", "Subject"),
     ("sd_ref", "SD Ref"),
     ("crb_no", "CRB No"),
     ("case_ref", "Case Ref"),
@@ -25,7 +31,6 @@ _ENTITY_REF_FIELDS = [
     ("suspect_name", "Suspect"),
     ("station", "Station"),
     ("name", "Name"),
-    ("title", "Title"),
     ("id", "Record ID"),
 ]
 
@@ -36,6 +41,7 @@ _TABLE_MODULE_MAP = {
     "reports": ("CRIME_REGISTRY", "Crime Report"),
     "general_documents": ("GENERAL_DOCUMENTS", "General Document"),
     "documents": ("GENERAL_DOCUMENTS", "Document"),
+    "command_templates": ("COMMAND_TEMPLATES", "Command Template File"),
     "statistics": ("OPERATIONAL_STATISTICS", "Operational Statistic"),
     "agric_crimes": ("OPERATIONAL_STATISTICS", "Agricultural Crime Record"),
     "lockups": ("SUSPECT_LOCKUP", "Suspect Lock-up Record"),
@@ -43,6 +49,7 @@ _TABLE_MODULE_MAP = {
     "exhibits": ("IMPOUNDED_EXHIBITS", "Impounded Exhibit"),
     "impounded_exhibits": ("IMPOUNDED_EXHIBITS", "Impounded Exhibit"),
     "nominal_roll": ("NOMINAL_ROLL", "Nominal Roll Officer Record"),
+    "nominal_roll_archives": ("NOMINAL_ROLL", "Archived Officer Record"),
     "establishments": ("ESTABLISHMENTS", "Establishment Record"),
     "success_stories": ("SUCCESS_STORIES", "Success Story"),
     "communications": ("COMMAND_COMMUNICATIONS", "Command Communication"),
@@ -51,6 +58,9 @@ _TABLE_MODULE_MAP = {
     "modification_requests": ("USER_ACCOUNTS", "HR Modification Request"),
     "password_resets": ("PASSWORD_RESETS", "Password Reset Request"),
     "charge_office_handovers": ("CHARGE_OFFICE_HANDOVER", "Charge Office Handover"),
+    "eru_999_incidents": ("ERU_999", "999 ERU Incident"),
+    "interop_case_links": ("INTEROP_GATEWAY", "Interoperability Case Link"),
+    "prisoner_property_app": ("PRISONER_PROPERTY", "Prisoner Property Record"),
 }
 
 # Tables that should never trigger recursive or ephemeral telemetry audit logging
@@ -108,6 +118,41 @@ _IGNORED_PERM_KEYS = {
     "unread_count",
 }
 
+# Human-readable labels for users.permissions JSON keys
+_PERMISSION_LABELS = {
+    "acc_home": "Home Dashboard",
+    "acc_comms": "Command Communications page",
+    "acc_crime": "Crime/Incident Registry page",
+    "acc_eru_999": "999 ERU page",
+    "acc_lockup": "Daily Lock-up Matrix page",
+    "acc_ops": "Disruptive OPS Statistics page",
+    "acc_stats": "OPS Statistics page",
+    "acc_stories": "Success Stories page",
+    "acc_est": "Establishments page",
+    "acc_exhibits": "Impounded Exhibits page",
+    "acc_analytics": "Analytics & Reports page",
+    "acc_hr": "Nominal Roll page",
+    "acc_documents": "Documents & Reports page",
+    "acc_ai": "AI Command Console page",
+    "acc_interop": "Interoperability page",
+    "interop_revoked": "Interoperability page",
+    "interop_access": "Interoperability Hub access",
+    "interop_dispatch": "Interoperability dispatch privilege",
+    "interop_execute_disposal": "Exhibit disposal execution privilege",
+    "interop_portfolio_all": "Interoperability global portfolio",
+    "acc_approvals": "Access & Command Approvals page",
+    "acc_consolidated": "Consolidated Entries ledger",
+    "export_data": "Database Export privilege",
+    "export_logs": "Audit Logs Export privilege",
+    "global_observer": "Global Observer (Read-Only) clearance",
+    "global_open": "Global Open Jurisdiction clearance",
+    "bypass_jurisdiction": "Jurisdiction Bypass clearance",
+    "ai_hr_access": "AI Nominal Roll query access",
+    "ai_hr_confidential": "AI Confidential HR query access",
+    "can_approve": "Delegated Command Approval power",
+    "system_admin": "System Administrator clearance",
+}
+
 # Automatic polling / heartbeat route segments (matched with trailing slash boundaries)
 _IGNORED_ROUTE_SEGMENTS = (
     "/heartbeat/",
@@ -158,7 +203,7 @@ def reset_forensic_actor(token):
 
 
 def _extract_entity_badge(orm_obj) -> str:
-    """Extracts human-readable operational keys (SD Ref, F/No, Exhibit No, Station, etc.) from an ORM row."""
+    """Extracts human-readable operational keys (File, SD Ref, F/No, Exhibit No, Station, etc.) from an ORM row."""
     parts = []
     seen = set()
     for attr, label in _ENTITY_REF_FIELDS:
@@ -290,13 +335,26 @@ def _capture_session_changes(session: Session) -> list[dict]:
                     continue
 
                 if key == "permissions" and isinstance(old_val, dict) and isinstance(new_val, dict):
+                    # Skip duplicate raw diff when admin_users.py already logs the surgical ACCESS_MATRIX entry
+                    if "/admin/users/" in route_path and ("/access" in route_path or "/bulk-access" in route_path):
+                        row_had_auto_change = True
+                        continue
+
                     all_keys = set(old_val.keys()) | set(new_val.keys())
                     for pk in sorted(all_keys):
-                        if pk.startswith("_") or pk.lower() in _IGNORED_PERM_KEYS:
+                        if pk.startswith("_") or pk.lower() in _IGNORED_PERM_KEYS or pk == "super_admin_locks":
                             row_had_auto_change = True
                             continue
-                        if old_val.get(pk) != new_val.get(pk):
-                            diffs.append(f"perm.{pk}: '{old_val.get(pk)}' -> '{new_val.get(pk)}'")
+                        old_b = bool(old_val.get(pk, False))
+                        new_b = bool(new_val.get(pk, False))
+                        if old_b == new_b:
+                            continue
+                        label = _PERMISSION_LABELS.get(pk, pk.replace("_", " "))
+                        if pk == "interop_revoked":
+                            verb = "Turned OFF access to" if new_b else "Restored access to"
+                        else:
+                            verb = "Granted access to" if new_b else "Revoked access to"
+                        diffs.append(f"{verb} {label}")
                 else:
                     diffs.append(f"{key}: '{_format_val(old_val)}' -> '{_format_val(new_val)}'")
         except Exception:

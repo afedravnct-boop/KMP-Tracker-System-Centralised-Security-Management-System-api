@@ -92,6 +92,49 @@ async def notify_user_approval_status(user_email, user_name, is_approved: bool, 
         """
     await send_email_notification([user_email], subject, html_body)
 
+PERMISSION_LABELS: Dict[str, str] = {
+    "acc_home": "Home Dashboard",
+    "acc_comms": "Command Communications page",
+    "acc_crime": "Crime/Incident Registry page",
+    "acc_eru_999": "999 ERU page",
+    "acc_lockup": "Daily Lock-up Matrix page",
+    "acc_ops": "Disruptive OPS Statistics page",
+    "acc_stats": "OPS Statistics page",
+    "acc_stories": "Success Stories page",
+    "acc_est": "Establishments page",
+    "acc_exhibits": "Impounded Exhibits page",
+    "acc_analytics": "Analytics & Reports page",
+    "acc_hr": "Nominal Roll page",
+    "acc_documents": "Documents & Reports page",
+    "acc_ai": "AI Command Console page",
+    "acc_interop": "Interoperability page",
+    "acc_approvals": "Access & Command Approvals page",
+    "acc_consolidated": "Consolidated Entries ledger",
+    "acc_ledgers": "Reports & Ledgers panel",
+    "acc_online": "Active Online Roster",
+    "acc_profile": "Officer Profile page",
+    "interop_revoked": "Interoperability page (hard-lock)",
+    "interop_access": "Interoperability Hub access",
+    "interop_dispatch": "Interoperability dispatch privilege",
+    "interop_execute_disposal": "Exhibit disposal execution privilege",
+    "interop_portfolio_all": "Interoperability global portfolio",
+    "export_data": "Database Export privilege",
+    "export_logs": "Audit Logs Export privilege",
+    "view_nominal_roll": "Nominal Roll view privilege",
+    "view_global_roster": "Global Roster visibility",
+    "global_observer": "Global Observer (Read-Only) clearance",
+    "global_open": "Global Open Jurisdiction clearance",
+    "bypass_jurisdiction": "Jurisdiction Bypass clearance",
+    "ai_hr_access": "AI Nominal Roll query access",
+    "ai_hr_confidential": "AI Confidential HR query access",
+    "can_approve": "Delegated Command Approval power",
+    "system_admin": "System Administrator clearance",
+}
+
+def _perm_label(perm_key: str) -> str:
+    return PERMISSION_LABELS.get(perm_key, perm_key.replace("_", " "))
+
+
 # 🟢 HELPER: APPEND AUDIT TIMELINE EVENT TO USER PROFILE
 def append_user_audit_event(target_user: models.Users, action_type: str, actor_fnum: str, details: str):
     eat_tz = pytz.timezone('Africa/Nairobi')
@@ -683,7 +726,7 @@ def update_user_access(
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
-    enforce_mutation_clearance(current_user) # 🟢 GUARANTEES NO READ-ONLY OBSERVERS SNEAK PAST
+    enforce_mutation_clearance(current_user)
     delegation = verify_admin_delegation(current_user, db)
     if not delegation["is_admin"]:
         raise HTTPException(status_code=403, detail="Clearance Denied: Unauthorized to modify user clearances.")
@@ -713,6 +756,9 @@ def update_user_access(
             "message": f"Account {clean_fnum} is protected (established by Super Admin / Charge Office). Access has been BLOCKED and a revocation recommendation was sent to RPC, Deputy RPC, KMP Command, Assistant Super Admin, and Super Admin."
         }
 
+    surgical_changes: List[str] = []
+    target_label = f"user {clean_fnum} ({target_user.name or 'UNKNOWN'})"
+
     if "role" in payload:
         if is_charge_office_account(target_user) and not is_super_admin:
             raise HTTPException(
@@ -722,10 +768,15 @@ def update_user_access(
         old_role = target_user.role
         target_user.role = payload["role"]
         if old_role != payload["role"]:
-            append_user_audit_event(target_user, "ROLE_CHANGE", current_user.fnum, f"Role changed from {old_role} to {payload['role']}")
+            msg = f"Changed {target_label} role from {old_role} to {payload['role']}"
+            surgical_changes.append(msg)
+            append_user_audit_event(target_user, "ROLE_CHANGE", current_user.fnum, msg)
 
-    if "is_approved" in payload:
+    if "is_approved" in payload and bool(target_user.is_approved) != bool(payload["is_approved"]):
         target_user.is_approved = payload["is_approved"]
+        surgical_changes.append(
+            f"{'Approved' if payload['is_approved'] else 'Suspended'} {target_label} account status"
+        )
 
     if "permissions" in payload:
         new_perms = payload["permissions"]
@@ -751,21 +802,29 @@ def update_user_access(
         is_principal_super_admin = "A/2408" in actor_fnum or actor_tier >= 5
 
         for perm_key, new_val in new_perms.items():
-            if perm_key.startswith("_"):
+            if perm_key.startswith("_") or perm_key == "super_admin_locks":
                 continue
 
-            old_val = current_perms.get(perm_key, False)
+            old_val = bool(current_perms.get(perm_key, False))
+            new_bool = bool(new_val)
+            label = _perm_label(perm_key)
 
-            if old_val is True and new_val is False:
+            if old_val is True and new_bool is False:
                 clearance_locks[perm_key] = {
                     "revoked_by_fnum": actor_fnum,
                     "revoked_by_name": current_user.name,
                     "tier": actor_tier,
                     "timestamp": datetime.now(pytz.timezone('Africa/Nairobi')).isoformat()
                 }
-                append_user_audit_event(target_user, "PERMISSION_REVOKED", actor_fnum, f"Granular clearance '{perm_key}' was revoked/unchecked.")
+                msg = (
+                    f"Restored {target_label} access to Interoperability page"
+                    if perm_key == "interop_revoked"
+                    else f"Revoked {target_label} access to {label}"
+                )
+                surgical_changes.append(msg)
+                append_user_audit_event(target_user, "PERMISSION_REVOKED", actor_fnum, msg)
 
-            elif old_val is False and new_val is True:
+            elif old_val is False and new_bool is True:
                 lock_info = clearance_locks.get(perm_key)
                 if lock_info:
                     lock_tier = lock_info.get("tier", 0)
@@ -774,20 +833,25 @@ def update_user_access(
                     if "A/2408" in locked_by_fnum and not is_principal_super_admin:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
-                            detail=f"Security Violation: Clearance '{perm_key}' was revoked by Principal Super Admin A/2408. No other administrator can reinstate it."
+                            detail=f"Security Violation: Clearance '{label}' was revoked by Principal Super Admin A/2408. No other administrator can reinstate it."
                         )
 
                     if actor_tier < lock_tier and not is_principal_super_admin:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
-                            detail=f"Security Violation: Clearance '{perm_key}' was locked by a superior command authority. You lack sufficient clearance rank to reinstate it."
+                            detail=f"Security Violation: Clearance '{label}' was locked by a superior command authority. You lack sufficient clearance rank to reinstate it."
                         )
 
                 if perm_key in clearance_locks:
                     del clearance_locks[perm_key]
-                append_user_audit_event(target_user, "PERMISSION_REINSTATED", actor_fnum, f"Granular clearance '{perm_key}' was checked/reinstated.")
+                msg = (
+                    f"Turned OFF {target_label} access to Interoperability page"
+                    if perm_key == "interop_revoked"
+                    else f"Granted {target_label} access to {label}"
+                )
+                surgical_changes.append(msg)
+                append_user_audit_event(target_user, "PERMISSION_REINSTATED", actor_fnum, msg)
 
-        # Preserve all internal system metadata (_established_by_super_admin, _imprinted_oc_station, _access_block, _revocation_recommendation, etc.)
         for meta_key, meta_val in current_perms.items():
             if meta_key.startswith("_") or meta_key in ("created_by", "created_by_role"):
                 new_perms[meta_key] = meta_val
@@ -827,7 +891,6 @@ def update_user_access(
                 detail="Security Violation: Only Super Admins, KMP High Command, RPCs, or Commander ERU 999 can grant 999 ERU clearance."
             )
 
-        # 🟢 INTER-AGENCY INTEROPERABILITY (CRMS / CID / ODPP / ECCMIS / UPS) GUARD
         INTEROP_BOOL_KEYS = (
             "acc_interop",
             "interop_access",
@@ -881,12 +944,9 @@ def update_user_access(
                         detail="Security Violation: Only Super Admins, Assistant Super Admins, KMP High Command, KMP Admin, or KMP Commander CID can grant or modify Interoperability clearances.",
                     )
                 if raw_new_scope != raw_old_scope:
-                    append_user_audit_event(
-                        target_user,
-                        "INTEROP_SCOPE_UPDATED",
-                        actor_fnum,
-                        f"Interoperability territorial scope changed from {raw_old_scope or 'DEFAULT'} to {raw_new_scope or 'DEFAULT'}.",
-                    )
+                    scope_msg = f"Changed {target_label} Interoperability scope from {raw_old_scope or 'DEFAULT'} to {raw_new_scope or 'DEFAULT'}"
+                    surgical_changes.append(scope_msg)
+                    append_user_audit_event(target_user, "INTEROP_SCOPE_UPDATED", actor_fnum, scope_msg)
 
         target_user.permissions = new_perms
         flag_modified(target_user, "permissions")
@@ -894,14 +954,15 @@ def update_user_access(
     db.commit()
     db.refresh(target_user)
 
-    record_neon_activity(
-        logs_db=logs_db,
-        fnum=current_user.fnum,
-        action_type="UPDATE",
-        module="USER_ACCOUNTS",
-        target_id=clean_fnum,
-        changes_summary=f"{current_user.fnum} updated access/clearances for {clean_fnum}.",
-    )
+    if surgical_changes:
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action_type="CLEARANCE_UPDATED",
+            module="ACCESS_MATRIX",
+            target_id=clean_fnum,
+            changes_summary="; ".join(surgical_changes),
+        )
 
     return {
         "status": "success",
@@ -996,14 +1057,18 @@ def bulk_update_user_access(
 
     db.commit()
 
-    record_neon_activity(
-        logs_db=logs_db,
-        fnum=current_user.fnum,
-        action_type="UPDATE",
-        module="USER_ACCOUNTS",
-        target_id=f"BULK_{perm_key}",
-        changes_summary=f"{actor_fnum} bulk-set '{perm_key}'={new_val} for {len(updated)} accounts (skipped: {len(skipped)}).",
-    )
+    if updated:
+        label = _perm_label(perm_key)
+        verb = ("Turned OFF" if new_val else "Restored") if perm_key == "interop_revoked" else ("Granted" if new_val else "Revoked")
+        preview_users = ", ".join(updated[:10]) + (f" (+{len(updated) - 10} more)" if len(updated) > 10 else "")
+        record_neon_activity(
+            logs_db=logs_db,
+            fnum=current_user.fnum,
+            action_type="BULK_CLEARANCE_UPDATED",
+            module="ACCESS_MATRIX",
+            target_id=f"BULK_{perm_key}",
+            changes_summary=f"{verb} access to {label} for {len(updated)} officer(s): {preview_users}.",
+        )
 
     return {
         "status": "success",
@@ -1363,6 +1428,14 @@ def force_password_reset(
     db.commit()
     return {"status": "success", "message": f"Password successfully updated for {clean_fnum}."}
 
+    record_neon_activity(
+        logs_db=logs_db,
+        fnum=current_user.fnum,
+        action_type="FORCE_PASSWORD_RESET",
+        module="PASSWORD_RESETS",
+        target_id=clean_fnum,
+        changes_summary=f"Super Admin {current_user.fnum} forced password reset for user {clean_fnum} ({target_user.name}).",
+    )
 
 # 9. SYSTEM LOCKDOWN STATUS & MAINTENANCE TOGGLE
 @router.get("/lockdown/status")
