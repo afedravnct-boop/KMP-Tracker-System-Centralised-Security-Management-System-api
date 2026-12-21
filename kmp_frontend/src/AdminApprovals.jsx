@@ -89,6 +89,29 @@ const canGrantEru999Clearance = (actor) => {
   );
 };
 
+const canAccessExportForensics = (user) => {
+  if (!user || isChargeOfficeAccount(user)) return false;
+  const role = stripHtmlTags(user.role || '').trim().toUpperCase();
+  const pos = stripHtmlTags(user.position || '').trim().toUpperCase();
+  const fnum = stripHtmlTags(user.fnum || '').trim().toUpperCase();
+
+  if (fnum === 'A/2408' || ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'IGP', 'DIGP'].includes(role)) return true;
+  if (
+    ['RPC', 'DEPUTY_RPC', 'D_RPC', 'DEPUTY COMMANDER'].includes(role) ||
+    pos.includes('RPC') ||
+    pos.includes('REGIONAL COMMANDER') ||
+    pos.includes('DEPUTY COMMANDER')
+  ) return true;
+  if (
+    pos.includes('KMP COMMANDER') ||
+    pos.includes('DEPUTY KMP COMMANDER') ||
+    pos.includes('KMP ADMIN') ||
+    pos.includes('DIRECTOR')
+  ) return true;
+
+  return false;
+};
+
 
 const SignupDossierModal = ({ user, onClose, isProcessingAction, handleRejectUser, handleApproveUser, handleRegrantAccess, handlePermanentDelete, isSuperAdmin, isReadOnlyObserver }) => {
   if (!user) return null;
@@ -812,6 +835,11 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
     ['PRINCIPAL SUPER ADMIN', 'SUPER ADMIN', 'ASSISTANT SUPER ADMIN', 'SYSTEM MANAGER', 'ASSISTANT SYSTEM MANAGER', 'KMP COMMANDER', 'DEPUTY KMP COMMANDER', 'KMP ADMIN OFFICER', 'KMP CID COMMANDER', 'KMP CI COMMANDER', 'CI COMMANDER (KMP)', 'CID COMMANDER (KMP)'].some(pos => userPosClean.includes(pos)) ||
     userPosClean.includes('KMP COMMANDER') || userPosClean.includes('KMP CI') || userPosClean.includes('KMP CID');
 
+  const canViewForensicVerifier = useMemo(
+    () => canAccessExportForensics(currentUser),
+    [currentUser]
+  );
+
   const [filterRegion, setFilterRegion] = useState(canViewGlobalActive ? 'ALL REGIONS' : userRegClean);
   const [filterStation, setFilterStation] = useState('ALL STATIONS');
 
@@ -1476,9 +1504,10 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
       'requests': 'HR Modification Requests',
       'logs': 'System Audit Logs',
       'account-activity': 'Individual Account Activity Trail',
+      'forensics': 'Universal Document & Export Forensic Verifier',
       'resets': 'Password Reset Queue'
     };
-    
+
     authFetch('/api/v1/activity-logs', {
       method: 'POST',
       body: JSON.stringify({
@@ -1523,9 +1552,20 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
   const filteredResets = useMemo(() => filterByRegionStation(resetRequests, 'region', 'station', ['fnum', 'name', 'station', 'region']), [resetRequests, filterRegion, filterStation, canViewGlobalActive, searchTerm]);
   const filteredSystemUsers = useMemo(() => filterByRegionStation(allSystemUsers, 'region', 'station', ['fnum', 'name', 'rank', 'station', 'region', 'ipps', 'phone', 'email', 'role']), [allSystemUsers, filterRegion, filterStation, canViewGlobalActive, searchTerm]);
 
+      const detailsLower = String(log.details || '').toLowerCase();
+      if (detailsLower.includes('/users/heartbeat') || detailsLower.includes('last_active_at:')) {
+        return false;
+      }
+
+
   const filteredLogs = useMemo(() => {
     const safeLogs = Array.isArray(auditLogs) ? auditLogs : [];
     return safeLogs.filter(log => {
+      const detailsLower = String(log.details || '').toLowerCase();
+      if (detailsLower.includes('/users/heartbeat') || detailsLower.includes('last_active_at:')) {
+        return false;
+      }
+
       const logUser = (Array.isArray(allSystemUsers) ? allSystemUsers : []).find(u => u.fnum === log.user_fnum);
       const logRegion = stripHtmlTags(log.region || logUser?.region || '').trim().toUpperCase();
       const logStation = stripHtmlTags(log.station || logUser?.station || '').trim().toUpperCase();
@@ -1834,18 +1874,19 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
           <Activity className="w-3.5 h-3.5 shrink-0" /> Account History
         </button>
 
-<button
-  type="button"
-  onClick={() => setActiveTab('forensics')}
-  className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
-    activeTab === 'forensics'
-      ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-sky-500 text-sky-700 dark:text-sky-400 shadow-inner'
-      : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
-  }`}
->
-  <Shield className="w-3.5 h-3.5 shrink-0" /> Forensic Verifier
-</button>
-
+        {canViewForensicVerifier && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('forensics')}
+            className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+              activeTab === 'forensics'
+                ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-sky-500 text-sky-700 dark:text-sky-400 shadow-inner'
+                : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+            }`}
+          >
+            <Shield className="w-3.5 h-3.5 shrink-0" /> Forensic Verifier
+          </button>
+        )}
 
         <button
           type="button"
@@ -2278,13 +2319,13 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
 
       {activeTab === 'account-activity' && <AccountActivityHistoryTab />}
 
-{activeTab === 'forensics' && (
-  <ExportIntegrityVerifier
-    currentUser={currentUser}
-  />
-)}
+      {activeTab === 'forensics' && canViewForensicVerifier && (
+        <ExportIntegrityVerifier
+          currentUser={currentUser}
+        />
+      )}
 
-      {activeTab === 'resets' && (  
+      {activeTab === 'resets' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-xs border border-red-200 dark:border-red-900/50 overflow-hidden w-full">
           <div className="bg-slate-900 dark:bg-slate-950 px-4 py-2.5 text-white font-semibold text-xs uppercase">Authorized Password Recovery</div>
           <div className="w-full overflow-x-auto custom-scrollbar">

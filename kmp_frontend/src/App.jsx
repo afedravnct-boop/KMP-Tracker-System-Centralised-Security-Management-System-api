@@ -40,7 +40,6 @@ import ChargeOfficeHandover from './ChargeOfficeHandover';
 import DeskConfirmationGate from './DeskConfirmationGate';
 import Eru999 from './Eru999';
 import InteropGateway from './components/InteropCasePanel';
-import ExportIntegrityVerifier from './components/ExportIntegrityVerifier';
 import InteropHubPage from './components/InteropHubPage';
 
 
@@ -318,28 +317,6 @@ const canAccessInterop = (user) => {
   );
 };
 
-const canAccessExportForensics = (user) => {
-  if (!user || isChargeOfficeAccount(user)) return false;
-  const role = String(user.role || '').trim().toUpperCase();
-  const pos = String(user.position || '').trim().toUpperCase();
-  const fnum = String(user.fnum || '').trim().toUpperCase();
-
-  if (fnum === 'A/2408' || ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'IGP', 'DIGP'].includes(role)) return true;
-  if (
-    ['RPC', 'DEPUTY_RPC', 'D_RPC', 'DEPUTY COMMANDER'].includes(role) ||
-    pos.includes('RPC') ||
-    pos.includes('REGIONAL COMMANDER') ||
-    pos.includes('DEPUTY COMMANDER')
-  ) return true;
-  if (
-    pos.includes('KMP COMMANDER') ||
-    pos.includes('DEPUTY KMP COMMANDER') ||
-    pos.includes('KMP ADMIN') ||
-    pos.includes('DIRECTOR')
-  ) return true;
-
-  return false;
-};
 
 const CHARGE_OFFICE_ALLOWED_PAGES = new Set([
   'charge_office_handover',
@@ -601,20 +578,6 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
           </div>
         )}
         
-        {canAccessExportForensics(currentUser) && (
-          <div
-            onClick={() => setCurrentPage('export_integrity')}
-            className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2"
-          >
-            <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
-              <Shield size={15} />
-            </div>
-            <div className="min-w-0">
-              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Export Forensics</h3>
-              <p className="text-[10px] text-slate-400 font-medium mt-0.5 leading-snug truncate">Verify workbook seals &amp; metadata.</p>
-            </div>
-          </div>
-        )}
 
         {canViewConsolidated && (
           <div onClick={onViewConsolidated} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
@@ -1624,6 +1587,7 @@ const DashboardLayout = ({
     }).catch(err => console.error("Activity log error:", err));
   }, [currentPage, currentUser?.fnum]);
 
+  const isCOUser = isChargeOfficeAccount(currentUser);
   const safeSidebarComms = Array.isArray(adminCommsData) ? adminCommsData : (adminCommsData?.data || adminCommsData?.items || []);
   const relevantComms = safeSidebarComms.filter((c) => {
     if (currentUser?.role === 'SUPER_ADMIN') return true;
@@ -1656,8 +1620,6 @@ const DashboardLayout = ({
 
 
   const hasUnreadComms = adminCommsData?.hasUnread === true;
-
-  const isCOUser = isChargeOfficeAccount(currentUser);
 
   const sameStationDesksOnline = useMemo(() => {
     const myStation = stripHtmlTags(currentUser?.station || '').trim().toUpperCase();
@@ -1824,7 +1786,7 @@ const DashboardLayout = ({
     <div className="px-4 space-y-3 min-w-max">
       <div
         className={`rounded-lg p-3 transition-colors space-y-2 ${
-          ['approvals', 'export_integrity'].includes(currentPage)
+          currentPage === 'approvals'
             ? 'bg-slate-700 border border-slate-600'
             : 'bg-slate-800'
         }`}
@@ -1842,19 +1804,6 @@ const DashboardLayout = ({
         >
           All Access Approvals &amp; Logs
         </button>
-
-        {canAccessExportForensics(currentUser) && (
-          <button
-            onClick={() => setCurrentPage('export_integrity')}
-            className={`w-full text-xs py-2.5 rounded transition font-medium cursor-pointer flex items-center justify-center gap-1.5 ${
-              currentPage === 'export_integrity'
-                ? 'bg-sky-600 text-white'
-                : 'bg-slate-900 hover:bg-slate-700 text-sky-300 border border-sky-800'
-            }`}
-          >
-            <Shield size={14} /> Export Forensic Verifier
-          </button>
-        )}
       </div>
     </div>
   )}
@@ -3041,26 +2990,6 @@ if (forceReload) {
           />
         ); 
 
-    case 'export_integrity':
-      return canAccessExportForensics(currentUser) ? (
-        <ErrorBoundary>
-          <ExportIntegrityVerifier
-            currentUser={currentUser}
-            setCurrentPage={handlePageChange}
-          />
-        </ErrorBoundary>
-      ) : (
-        <HomeDashboard 
-          currentUser={currentUser} 
-          setCurrentPage={handlePageChange} 
-          onMasterExport={handleMasterExport} 
-          onViewConsolidated={handleViewConsolidated} 
-          adminCommsData={adminCommsData} 
-          onAcknowledgeComm={handleAcknowledgeComm} 
-          onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }} 
-        />
-      );
-
 
       case 'profile':  
         return checkClearance(currentUser, 'acc_profile', true) ? (
@@ -3068,7 +2997,8 @@ if (forceReload) {
             <AdminProfile 
               currentUser={currentUser} 
               setCurrentUser={setCurrentUser} 
-              setCurrentPage={handlePageChange} 
+              setCurrentPage={handlePageChange}
+              onLogout={handleSecureLogout}
             />
           </ErrorBoundary>
         ) : (

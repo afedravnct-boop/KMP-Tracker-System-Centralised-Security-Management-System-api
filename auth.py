@@ -1258,7 +1258,7 @@ def process_public_crash_bg(payload: PublicGlitchTelemetryPayload, user_identity
             try:
                 client = genai.Client(api_key=api_key)
                 response = client.models.generate_content(
-                    model='gemini-2.5-flash',
+                    model=os.getenv("GEMINI_MODEL", "gemini-helium"),
                     contents=prompt_text,
                     config=types.GenerateContentConfig(
                         system_instruction="You are a strict QA system debugger for law enforcement software. Return only the requested report concisely."
@@ -1540,7 +1540,10 @@ def auth_heartbeat(
     db: Session = Depends(database.get_db),
     current_user: models.Users = Depends(get_current_user),
 ):
-    current_user.last_active_at = get_eat_datetime()
+    db.query(models.Users).filter(models.Users.id == current_user.id).update(
+        {"last_active_at": get_eat_datetime()},
+        synchronize_session=False,
+    )
     db.commit()
 
     token_data: Dict[str, Any] = {"sub": current_user.fnum}
@@ -1572,4 +1575,3 @@ def auth_heartbeat(
         "new_token": new_token,
         "token_type": "bearer",
     }
-

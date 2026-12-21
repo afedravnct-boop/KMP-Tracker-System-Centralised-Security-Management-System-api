@@ -53,15 +53,93 @@ _TABLE_MODULE_MAP = {
     "charge_office_handovers": ("CHARGE_OFFICE_HANDOVER", "Charge Office Handover"),
 }
 
-# Tables that should never trigger recursive audit logging
+# Tables that should never trigger recursive or ephemeral telemetry audit logging
+# (charge_office_handovers and system_config remain audited)
 _IGNORED_TABLES = {
     "activity_logs",
     "audit_logs",
     "deleted_account_archives",
     "alembic_version",
+    "ai_command_logs",
+    "charge_office_desk_sessions",
+    "session_logs",
+    "user_sessions",
+    "refresh_tokens",
 }
 
+# System-managed / presence / OTP / ephemeral columns (not human-initiated edits)
+_AUTO_SYSTEM_COLS = {
+    "updated_at",
+    "created_at",
+    "last_seen",
+    "last_seen_at",
+    "last_login",
+    "last_login_at",
+    "last_active",
+    "last_active_at",
+    "last_activity",
+    "last_activity_at",
+    "last_ping_at",
+    "last_heartbeat",
+    "heartbeat_at",
+    "is_online",
+    "online_status",
+    "unread_count",
+    "read_at",
+    "last_read_at",
+    "otp_code",
+    "otp_hash",
+    "otp_expires_at",
+    "otp_attempts",
+    "otp_sent_at",
+    "shift_expires_at",
+    "session_token",
+    "refresh_token",
+    "jti",
+    "co_jti",
+}
+
+# Ephemeral keys inside users.permissions JSON that should not appear as clearance edits
+_IGNORED_PERM_KEYS = {
+    "last_active_at",
+    "last_seen",
+    "last_seen_at",
+    "last_ping_at",
+    "unread_count",
+}
+
+# Automatic polling / heartbeat route segments (matched with trailing slash boundaries)
+_IGNORED_ROUTE_SEGMENTS = (
+    "/heartbeat/",
+    "/users/online/",
+    "/ping-unread/",
+    "/unread-count/",
+    "/desks/status/",
+    "/db-query-status/",
+    "/personal-db-query/reset/",
+    "/log-session/",
+    "/activity-logs/",
+    "/health/",
+    "/keepalive/",
+    "/ping/",
+)
+
 _HOOKS_INSTALLED = False
+
+
+def _is_ignored_route(route_path: str) -> bool:
+    norm = (route_path or "").split("?")[0].rstrip("/").lower()
+    if not norm:
+        return False
+    bounded = f"{norm}/"
+    return any(seg in bounded for seg in _IGNORED_ROUTE_SEGMENTS)
+
+
+def _is_system_actor(actor: dict | None) -> bool:
+    if not actor:
+        return True
+    fnum = str(actor.get("fnum") or "").strip().upper()
+    return fnum in ("", "SYSTEM", "SYSTEM_AUTO")
 
 
 def set_forensic_actor(fnum: str, rank: str = "", name: str = "", path: str = ""):
@@ -112,15 +190,32 @@ def _format_val(val, max_len: int = 110) -> str:
 def _capture_session_changes(session: Session) -> list[dict]:
     """
     Inspects `session.new`, `session.dirty`, and `session.deleted` right before `db.commit()`
-    and builds structured forensic event payloads.
+    and builds structured forensic event payloads. Filters out automatic polling/presence updates
+    and tags background/non-HTTP mutations as SYSTEM_AUTO / SYSTEM_<ACTION>.
     """
-    actor = _ACTOR_CONTEXT.get() or {}
-    actor_fnum = actor.get("fnum") or "SYSTEM"
-    actor_sig = " ".join(p for p in [actor_fnum, actor.get("rank"), actor.get("name")] if p).strip()
-    route_path = actor.get("path") or ""
+    actor = _ACTOR_CONTEXT.get()
+    route_path = (actor or {}).get("path") or ""
 
-    skip_cols = {"updated_at", "created_at", "last_seen", "last_login"} | _REDACTED_KEYS
+    # Skip automatic heartbeat/polling routes completely
+    if _is_ignored_route(route_path):
+        session.info["_suppressed_auto_audit"] = True
+        return []
+
+    is_system = _is_system_actor(actor)
+    if is_system:
+        actor_fnum = "SYSTEM_AUTO"
+        actor_prefix = "System [AUTOMATIC]"
+    else:
+        actor_fnum = (actor or {}).get("fnum") or "SYSTEM"
+        actor_sig = " ".join(
+            p for p in [actor_fnum, (actor or {}).get("rank"), (actor or {}).get("name")] if p
+        ).strip()
+        actor_prefix = f"Officer [{actor_sig}]"
+
+    redacted_lower = {str(k).lower() for k in _REDACTED_KEYS}
+    skip_cols = _AUTO_SYSTEM_COLS | redacted_lower
     captured = []
+    saw_auto_only_change = False
 
     # 1. INSERTED RECORDS
     for obj in list(session.new):
@@ -130,7 +225,6 @@ def _capture_session_changes(session: Session) -> list[dict]:
         mod_code, entity_label = _TABLE_MODULE_MAP.get(table, (table.upper(), table.replace("_", " ").title()))
         badge = _extract_entity_badge(obj)
 
-        # Capture key non-sensitive populated fields on creation
         field_snippets = []
         try:
             mapper = sa_inspect(obj).mapper
@@ -146,17 +240,19 @@ def _capture_session_changes(session: Session) -> list[dict]:
         except Exception:
             pass
 
-        summary = f"Officer [{actor_sig}] CREATED {entity_label}"
+        summary = f"{actor_prefix} CREATED {entity_label}"
         if badge:
             summary += f" [{badge}]"
         if field_snippets:
             summary += " | " + " | ".join(field_snippets)
         if route_path:
             summary += f" | Route: {route_path}"
+        elif is_system:
+            summary += " | Origin: BACKGROUND_JOB"
 
         captured.append({
             "fnum": actor_fnum,
-            "action": "CREATE",
+            "action": "SYSTEM_CREATE" if is_system else "CREATE",
             "module": mod_code,
             "details": summary,
         })
@@ -172,15 +268,22 @@ def _capture_session_changes(session: Session) -> list[dict]:
         badge = _extract_entity_badge(obj)
 
         diffs = []
+        row_had_auto_change = False
         try:
             state = sa_inspect(obj)
             for attr in state.attrs:
                 key = attr.key
-                if key.lower() in skip_cols or key.startswith("_"):
+                if key.startswith("_"):
                     continue
                 hist = attr.history
                 if not hist.has_changes():
                     continue
+                if key.lower() in _AUTO_SYSTEM_COLS:
+                    row_had_auto_change = True
+                    continue
+                if key.lower() in redacted_lower:
+                    continue
+
                 old_val = hist.deleted[0] if hist.deleted else None
                 new_val = hist.added[0] if hist.added else None
                 if old_val == new_val:
@@ -189,7 +292,8 @@ def _capture_session_changes(session: Session) -> list[dict]:
                 if key == "permissions" and isinstance(old_val, dict) and isinstance(new_val, dict):
                     all_keys = set(old_val.keys()) | set(new_val.keys())
                     for pk in sorted(all_keys):
-                        if pk.startswith("_"):
+                        if pk.startswith("_") or pk.lower() in _IGNORED_PERM_KEYS:
+                            row_had_auto_change = True
                             continue
                         if old_val.get(pk) != new_val.get(pk):
                             diffs.append(f"perm.{pk}: '{old_val.get(pk)}' -> '{new_val.get(pk)}'")
@@ -199,18 +303,22 @@ def _capture_session_changes(session: Session) -> list[dict]:
             pass
 
         if not diffs:
+            if row_had_auto_change:
+                saw_auto_only_change = True
             continue
 
-        summary = f"Officer [{actor_sig}] UPDATED {entity_label}"
+        summary = f"{actor_prefix} UPDATED {entity_label}"
         if badge:
             summary += f" [{badge}]"
         summary += " | " + " | ".join(diffs)
         if route_path:
             summary += f" | Route: {route_path}"
+        elif is_system:
+            summary += " | Origin: BACKGROUND_JOB"
 
         captured.append({
             "fnum": actor_fnum,
-            "action": "UPDATE",
+            "action": "SYSTEM_UPDATE" if is_system else "UPDATE",
             "module": mod_code,
             "details": summary,
         })
@@ -223,18 +331,23 @@ def _capture_session_changes(session: Session) -> list[dict]:
         mod_code, entity_label = _TABLE_MODULE_MAP.get(table, (table.upper(), table.replace("_", " ").title()))
         badge = _extract_entity_badge(obj)
 
-        summary = f"Officer [{actor_sig}] DELETED {entity_label}"
+        summary = f"{actor_prefix} DELETED {entity_label}"
         if badge:
             summary += f" [{badge}]"
         if route_path:
             summary += f" | Route: {route_path}"
+        elif is_system:
+            summary += " | Origin: BACKGROUND_JOB"
 
         captured.append({
             "fnum": actor_fnum,
-            "action": "DELETE",
+            "action": "SYSTEM_DELETE" if is_system else "DELETE",
             "module": mod_code,
             "details": summary,
         })
+
+    if not captured and saw_auto_only_change:
+        session.info["_suppressed_auto_audit"] = True
 
     return captured
 
@@ -254,6 +367,14 @@ def install_universal_forensic_hooks():
         # Skip logging sessions to avoid infinite recursion
         if session.bind is getattr(database, "logs_engine", None):
             return
+
+        actor = _ACTOR_CONTEXT.get() or {}
+        if _is_ignored_route(actor.get("path") or ""):
+            ctx = _REQUEST_AUDIT_CTX.get()
+            if isinstance(ctx, dict):
+                ctx["logged"] = True
+            return
+
         pending = _capture_session_changes(session)
         if pending:
             session.info["_pending_forensic_logs"] = pending
@@ -261,7 +382,15 @@ def install_universal_forensic_hooks():
     @event.listens_for(Session, "after_commit")
     def _on_after_commit(session: Session):
         pending = session.info.pop("_pending_forensic_logs", None)
+        suppressed = session.info.pop("_suppressed_auto_audit", False)
+
         if not pending:
+            # Prevent SystemActivityMiddleware from emitting a fallback generic UPDATE log
+            # when the commit only changed automatic fields (e.g., last_active_at)
+            if suppressed:
+                ctx = _REQUEST_AUDIT_CTX.get()
+                if isinstance(ctx, dict):
+                    ctx["logged"] = True
             return
 
         # Tell SystemActivityMiddleware that exact ORM-level forensic logs were already written
@@ -303,3 +432,4 @@ def install_universal_forensic_hooks():
     @event.listens_for(Session, "after_rollback")
     def _on_after_rollback(session: Session):
         session.info.pop("_pending_forensic_logs", None)
+        session.info.pop("_suppressed_auto_audit", False)
