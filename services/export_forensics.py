@@ -11,6 +11,8 @@ import zipfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
+from fastapi import Depends, File, Form, HTTPException, UploadFile
+from services.export_forensics import verify_document_integrity
 
 from openpyxl.packaging.core import DocumentProperties
 from openpyxl.xml.functions import fromstring, tostring
@@ -1370,20 +1372,19 @@ def verify_document_integrity(
     return response
 
 
-def verify_xlsx_integrity(
-    file_bytes: bytes,
-    filename: str = "",
-    declared_mime: str = "",
-    zip_password: str = "",
-) -> Dict[str, Any]:
-    """
-    Backward-compatible entry point. Now inspects ALL document formats (PDF, Word,
-    PowerPoint, Excel, ODF, RTF, text, images, plain/AES-256 ZIP folders) and runs
-    cryptographic KMP-CSDMS seal verification on Excel workbooks (including inside ZIPs).
-    """
+@router.post("/verify-integrity")  # keep your existing route path & auth dependency
+async def verify_export_integrity(
+    file: UploadFile = File(...),
+    zip_password: str = Form(""),
+    current_user = Depends(get_current_user),  # keep your existing dependency
+):
+    raw_bytes = await file.read(75 * 1024 * 1024 + 1)
+    if len(raw_bytes) > 75 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="File exceeds 75 MB limit.")
+
     return verify_document_integrity(
-        file_bytes=file_bytes,
-        filename=filename,
-        declared_mime=declared_mime,
-        zip_password=zip_password,
+        file_bytes=raw_bytes,
+        filename=file.filename or "",
+        declared_mime=file.content_type or "",
+        zip_password=zip_password.strip(),
     )

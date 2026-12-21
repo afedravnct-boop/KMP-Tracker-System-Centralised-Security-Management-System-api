@@ -1588,19 +1588,33 @@ def export_master_database(
         cleanup_file(zip_path)
         raise HTTPException(status_code=500, detail=f"Failed to generate master export: {str(e)}")
 
+MAX_FORENSIC_BYTES = 75 * 1024 * 1024  # 75 MB
+
 @app.post("/api/v1/exports/verify-integrity")
 async def verify_exported_workbook_integrity(
     file: UploadFile = File(...),
+    zip_password: str = Form(""),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(require_admin_or_observer),
 ):
-    if not file or not file.filename or not file.filename.lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="Please upload a valid .xlsx file.")
+    if not file or not file.filename:
+        raise HTTPException(status_code=400, detail="Please upload a valid document or ZIP archive.")
 
-    from services.export_forensics import verify_xlsx_integrity
+    raw_bytes = await file.read(MAX_FORENSIC_BYTES + 1)
+    if len(raw_bytes) > MAX_FORENSIC_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds the 75 MB forensic inspection limit.",
+        )
 
-    raw_bytes = await file.read()
-    report = verify_xlsx_integrity(raw_bytes)
+    from services.export_forensics import verify_document_integrity
+
+    report = verify_document_integrity(
+        file_bytes=raw_bytes,
+        filename=file.filename or "",
+        declared_mime=file.content_type or "",
+        zip_password=(zip_password or "").strip(),
+    )
 
     log_independent_activity(
         logs_db=logs_db,
@@ -1609,6 +1623,8 @@ async def verify_exported_workbook_integrity(
         module="SECURITY_VAULT",
         details=(
             f"Verified '{file.filename}' -> Verdict={report.get('verdict')} | "
+            f"Detected={report.get('detected_format')} | "
+            f"Spoofed={report.get('spoofing_detected')} | "
             f"ExportID={report.get('export_id') or 'NONE'} | "
             f"MetadataEdited={report.get('metadata_edited')}"
         ),

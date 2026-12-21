@@ -1552,12 +1552,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
   const filteredResets = useMemo(() => filterByRegionStation(resetRequests, 'region', 'station', ['fnum', 'name', 'station', 'region']), [resetRequests, filterRegion, filterStation, canViewGlobalActive, searchTerm]);
   const filteredSystemUsers = useMemo(() => filterByRegionStation(allSystemUsers, 'region', 'station', ['fnum', 'name', 'rank', 'station', 'region', 'ipps', 'phone', 'email', 'role']), [allSystemUsers, filterRegion, filterStation, canViewGlobalActive, searchTerm]);
 
-      const detailsLower = String(log.details || '').toLowerCase();
-      if (detailsLower.includes('/users/heartbeat') || detailsLower.includes('last_active_at:')) {
-        return false;
-      }
-
-
   const filteredLogs = useMemo(() => {
     const safeLogs = Array.isArray(auditLogs) ? auditLogs : [];
     return safeLogs.filter(log => {
