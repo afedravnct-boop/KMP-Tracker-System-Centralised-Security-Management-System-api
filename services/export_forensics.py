@@ -12,7 +12,6 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 from fastapi import Depends, File, Form, HTTPException, UploadFile
-from services.export_forensics import verify_document_integrity
 
 from openpyxl.packaging.core import DocumentProperties
 from openpyxl.xml.functions import fromstring, tostring
