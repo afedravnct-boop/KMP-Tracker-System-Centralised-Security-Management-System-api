@@ -1368,21 +1368,3 @@ def verify_document_integrity(
         response["current_file_info"] = info["metadata"]
 
     return response
-
-
-@router.post("/verify-integrity")  # keep your existing route path & auth dependency
-async def verify_export_integrity(
-    file: UploadFile = File(...),
-    zip_password: str = Form(""),
-    current_user = Depends(get_current_user),  # keep your existing dependency
-):
-    raw_bytes = await file.read(75 * 1024 * 1024 + 1)
-    if len(raw_bytes) > 75 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="File exceeds 75 MB limit.")
-
-    return verify_document_integrity(
-        file_bytes=raw_bytes,
-        filename=file.filename or "",
-        declared_mime=file.content_type or "",
-        zip_password=zip_password.strip(),
-    )
