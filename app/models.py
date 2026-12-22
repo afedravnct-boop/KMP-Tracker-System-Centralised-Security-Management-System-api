@@ -977,3 +977,32 @@ class InteropTransactionLog(Base):
     created_at = Column(DateTime, default=get_eat_time, nullable=False)
 
     case_link = relationship("InteropCaseLink", back_populates="transactions")
+
+# ==========================================
+# 20. COLD ARCHIVE MANIFESTS (5-YEAR S3 RETRIEVAL INDEX)
+# ==========================================
+class ArchiveManifest(Base):
+    __tablename__ = "archive_manifests"
+    __table_args__ = (
+        Index("idx_archive_manifests_module_period", "module", "period_start", "period_end"),
+        {"extend_existing": True},
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    archive_id = Column(String(64), unique=True, index=True, nullable=False)
+    module = Column(String(64), index=True, nullable=False)
+    period_start = Column(Date, nullable=False)
+    period_end = Column(Date, nullable=False)
+    region_scope = Column(String(120), nullable=False, default="ALL")
+    record_count = Column(Integer, nullable=False, default=0)
+    raw_bytes = Column(Integer, nullable=False, default=0)
+    compressed_bytes = Column(Integer, nullable=False, default=0)
+    s3_bucket = Column(String(128), nullable=False)
+    s3_key = Column(Text, nullable=False)
+    schema_version = Column(String(32), nullable=False)
+    content_sha256 = Column(String(64), nullable=False)
+    seal_hmac = Column(String(64), nullable=False)
+    created_by_fnum = Column(String(64), nullable=False)
+    status = Column(String(32), nullable=False, default="SEALED")
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+

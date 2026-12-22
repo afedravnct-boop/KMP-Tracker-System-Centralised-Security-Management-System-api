@@ -113,6 +113,7 @@ PERMISSION_LABELS: Dict[str, str] = {
     "acc_ledgers": "Reports & Ledgers panel",
     "acc_online": "Active Online Roster",
     "acc_profile": "Officer Profile page",
+    "acc_cold_archive": "Cold Archive Vault (Admin Approvals)",
     "interop_revoked": "Interoperability page (hard-lock)",
     "interop_access": "Interoperability Hub access",
     "interop_dispatch": "Interoperability dispatch privilege",
@@ -800,6 +801,11 @@ def update_user_access(
         actor_tier = get_command_tier(current_user)
         actor_fnum = (current_user.fnum or "").strip().upper()
         is_principal_super_admin = "A/2408" in actor_fnum or actor_tier >= 5
+        is_sa_actor = (
+            (actor_role == "SUPER_ADMIN")
+            or ("SUPER ADMIN" in str(current_user.position or "").upper())
+            or ("A/2408" in actor_fnum)
+        )
 
         for perm_key, new_val in new_perms.items():
             if perm_key.startswith("_") or perm_key == "super_admin_locks":
@@ -813,37 +819,60 @@ def update_user_access(
                 clearance_locks[perm_key] = {
                     "revoked_by_fnum": actor_fnum,
                     "revoked_by_name": current_user.name,
+                    "revoked_by_role": "SUPER_ADMIN" if is_sa_actor else actor_role,
                     "tier": actor_tier,
-                    "timestamp": datetime.now(pytz.timezone('Africa/Nairobi')).isoformat()
+                    "timestamp": datetime.now(pytz.timezone("Africa/Nairobi")).isoformat(),
                 }
-                msg = (
-                    f"Restored {target_label} access to Interoperability page"
-                    if perm_key == "interop_revoked"
-                    else f"Revoked {target_label} access to {label}"
-                )
+                if perm_key == "acc_cold_archive" and is_sa_actor:
+                    new_perms["cold_archive_revoked_by_super_admin"] = True
+                    msg = f"Revoked {target_label} access to Cold Archive (Admin Approvals) [SUPER ADMIN LOCK]"
+                elif perm_key == "interop_revoked":
+                    msg = f"Restored {target_label} access to Interoperability page"
+                else:
+                    msg = f"Revoked {target_label} access to {label}"
                 surgical_changes.append(msg)
                 append_user_audit_event(target_user, "PERMISSION_REVOKED", actor_fnum, msg)
 
             elif old_val is False and new_bool is True:
-                lock_info = clearance_locks.get(perm_key)
+                lock_info = clearance_locks.get(perm_key) or {}
+                locked_by_sa = (
+                    current_perms.get("cold_archive_revoked_by_super_admin") is True
+                    or str(lock_info.get("revoked_by_role", "")).strip().upper() == "SUPER_ADMIN"
+                    or "A/2408" in str(lock_info.get("revoked_by_fnum", "")).strip().upper()
+                )
+                if perm_key == "acc_cold_archive" and locked_by_sa and not is_principal_super_admin:
+                    denied_msg = (
+                        f"Blocked reinstatement of {target_label} Cold Archive clearance: "
+                        f"revoked by Super Admin ({lock_info.get('revoked_by_fnum') or 'SUPER_ADMIN'})."
+                    )
+                    record_neon_activity(
+                        logs_db=logs_db,
+                        fnum=actor_fnum,
+                        action_type="REINSTATE_BLOCKED",
+                        module="ACCESS_MATRIX",
+                        target_id=clean_fnum,
+                        changes_summary=denied_msg,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Security Violation: Cold Archive clearance was revoked by Super Admin and can only be reinstated by Super Admin.",
+                    )
                 if lock_info:
                     lock_tier = lock_info.get("tier", 0)
                     locked_by_fnum = lock_info.get("revoked_by_fnum", "")
-
                     if "A/2408" in locked_by_fnum and not is_principal_super_admin:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
-                            detail=f"Security Violation: Clearance '{label}' was revoked by Principal Super Admin A/2408. No other administrator can reinstate it."
+                            detail=f"Security Violation: Clearance '{label}' was revoked by Principal Super Admin A/2408. No other administrator can reinstate it.",
                         )
-
                     if actor_tier < lock_tier and not is_principal_super_admin:
                         raise HTTPException(
                             status_code=status.HTTP_403_FORBIDDEN,
-                            detail=f"Security Violation: Clearance '{label}' was locked by a superior command authority. You lack sufficient clearance rank to reinstate it."
+                            detail=f"Security Violation: Clearance '{label}' was locked by a superior command authority. You lack sufficient clearance rank to reinstate it.",
                         )
-
-                if perm_key in clearance_locks:
-                    del clearance_locks[perm_key]
+                clearance_locks.pop(perm_key, None)
+                if perm_key == "acc_cold_archive" and is_sa_actor:
+                    new_perms.pop("cold_archive_revoked_by_super_admin", None)
                 msg = (
                     f"Turned OFF {target_label} access to Interoperability page"
                     if perm_key == "interop_revoked"
@@ -971,7 +1000,6 @@ def update_user_access(
         "permissions": target_user.permissions,
         "message": f"Access clearances updated for {clean_fnum}.",
     }
-
 
 # 4B. BULK COLUMN CLEARANCE TOGGLE (SINGLE TRANSACTION)
 @router.put("/users/bulk-access")
@@ -1426,7 +1454,6 @@ def force_password_reset(
     append_user_audit_event(target_user, "PASSWORD_RESET", current_user.fnum, "Administrative force password reset executed.")
     
     db.commit()
-    return {"status": "success", "message": f"Password successfully updated for {clean_fnum}."}
 
     record_neon_activity(
         logs_db=logs_db,
@@ -1436,6 +1463,8 @@ def force_password_reset(
         target_id=clean_fnum,
         changes_summary=f"Super Admin {current_user.fnum} forced password reset for user {clean_fnum} ({target_user.name}).",
     )
+
+    return {"status": "success", "message": f"Password successfully updated for {clean_fnum}."}
 
 # 9. SYSTEM LOCKDOWN STATUS & MAINTENANCE TOGGLE
 @router.get("/lockdown/status")
