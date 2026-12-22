@@ -1,6 +1,6 @@
 // src/components/Statistics.jsx
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import { BarChart3, PlusCircle, Edit, AlertTriangle, CheckCircle, Sprout, Save, HardDrive, X, Car, Flame, Info, Home } from 'lucide-react';
+import { BarChart3, PlusCircle, Edit, AlertTriangle, CheckCircle, Sprout, Save, HardDrive, X, Car, Flame, Info, Home, Clock, Eye, Loader2 } from 'lucide-react';
 import { authFetch, hasValidSession } from './api';
 
 const REGIONAL_HIERARCHY = {
@@ -44,6 +44,8 @@ const COMMON_FIRES = [
   "OTHER"
 ];
 
+const MONTHS_SHORT = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+
 const cleanStr = (str) => {
   if (!str) return '';
   return String(str).replace(/\s+/g, ' ').trim().toUpperCase();
@@ -61,6 +63,88 @@ const isStationEquivalent = (statA, statB) => {
   return cleanA === cleanB && cleanA.length > 0;
 };
 
+const getBackendDomainKey = (domain) => (domain === 'DISRUPTIVE' ? 'STATS' : domain);
+
+const parseIsoDateUtc = (raw) => {
+  if (!raw) return null;
+  const iso = String(raw).split('T')[0].trim();
+  const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  return new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+};
+
+const formatShortDateUpper = (utcDate) => {
+  if (!utcDate) return '';
+  const dd = String(utcDate.getUTCDate()).padStart(2, '0');
+  const mon = MONTHS_SHORT[utcDate.getUTCMonth()];
+  const yy = String(utcDate.getUTCFullYear()).slice(-2);
+  return `${dd} ${mon} ${yy}`;
+};
+
+const getWeekRangeInfo = (utcDate) => {
+  const day = utcDate.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMon = day === 0 ? -6 : 1 - day;
+  const mon = new Date(utcDate.getTime() + diffToMon * 86400000);
+  const sun = new Date(mon.getTime() + 6 * 86400000);
+  const span = `${formatShortDateUpper(mon)} TO ${formatShortDateUpper(sun)}`;
+  return {
+    week_start: mon.toISOString().slice(0, 10),
+    week_end: sun.toISOString().slice(0, 10),
+    week_range: span,
+    week_banner_prefix: `AS OF THE WEEK DATED ${span}`,
+  };
+};
+
+const buildClientFreshnessFallback = (rawRows) => {
+  const todayIso = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Nairobi' }).split(',')[0].replace(/\//g, '-');
+  const todayUtc = parseIsoDateUtc(todayIso);
+  const currentWeek = todayUtc ? getWeekRangeInfo(todayUtc) : null;
+
+  let bestDate = null;
+  let bestRow = null;
+  (Array.isArray(rawRows) ? rawRows : []).forEach((r) => {
+    const d = parseIsoDateUtc(r.date || r.created_at);
+    if (!d) return;
+    if (!bestDate || d.getTime() > bestDate.getTime()) {
+      bestDate = d;
+      bestRow = r;
+    }
+  });
+
+  if (!bestDate) {
+    return {
+      has_submissions: false,
+      week_banner_prefix: 'NO SUBMISSIONS RECORDED',
+      current_week_range: currentWeek?.week_range || null,
+      is_current_week: false,
+      latest_date_display: null,
+      age_label: 'No submissions',
+      days_since_update: null,
+      last_updated_by: null,
+    };
+  }
+
+  const latestWeek = getWeekRangeInfo(bestDate);
+  const daysAgo = todayUtc ? Math.round((todayUtc.getTime() - bestDate.getTime()) / 86400000) : null;
+  const ageLabel = daysAgo === null ? '' : daysAgo === 0 ? 'Today' : daysAgo === 1 ? '1 day ago' : daysAgo > 1 ? `${daysAgo} days ago` : 'Future-dated';
+
+  return {
+    has_submissions: true,
+    latest_date: bestDate.toISOString().slice(0, 10),
+    latest_date_display: formatShortDateUpper(bestDate),
+    latest_week_start: latestWeek.week_start,
+    latest_week_end: latestWeek.week_end,
+    latest_week_range: latestWeek.week_range,
+    week_banner_prefix: latestWeek.week_banner_prefix,
+    current_week_range: currentWeek?.week_range || null,
+    is_current_week: Boolean(currentWeek && latestWeek.week_start === currentWeek.week_start),
+    days_since_update: daysAgo,
+    age_label: ageLabel,
+    last_updated_by: bestRow?.last_updated_by || bestRow?.entered_by || null,
+    last_updated_station: cleanStr(bestRow?.station) || null,
+  };
+};
+
 const MetricCard = ({ title, value, colorClass }) => (
   <div className="bg-white dark:bg-slate-800 p-2 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm flex flex-col items-center justify-center text-center">
     <h4 className="text-[10px] font-bold mb-1 uppercase tracking-wider text-slate-500 dark:text-slate-400">{title}</h4>
@@ -68,7 +152,7 @@ const MetricCard = ({ title, value, colorClass }) => (
   </div>
 );
 
-const ExpandableTableCard = ({ title, children, onToggle }) => {
+const ExpandableTableCard = ({ title, titlePrefix, isCurrentWeek = false, subtitle, children, onToggle }) => {
   const [isExpanded, setIsExpanded] = useState(false);
 
   const openFullScreen = () => {
@@ -81,17 +165,32 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
     if (typeof onToggle === 'function') onToggle(false);
   };
 
+  const renderHeading = (sizeClass, suffix = '') => (
+    <div className="flex flex-col gap-0.5 min-w-0">
+      <h3 className={`font-extrabold text-white ${sizeClass} uppercase tracking-wider leading-snug`}>
+        {titlePrefix && (
+          <>
+            <span className={isCurrentWeek ? 'text-emerald-300' : 'text-amber-300'}>
+              {titlePrefix}
+            </span>
+            {' — '}
+          </>
+        )}
+        {title}{suffix}
+      </h3>
+      {subtitle && <div className="text-[10px] font-semibold leading-tight">{subtitle}</div>}
+    </div>
+  );
+
   return (
     <>
       {isExpanded ? (
         <div className="fixed inset-0 z-[250] bg-slate-900/95 backdrop-blur-sm flex flex-col p-4 sm:p-8 animate-in fade-in zoom-in duration-200">
-          <div className="bg-slate-900 dark:bg-slate-950 px-6 py-4 flex justify-between items-center rounded-t-xl shadow-2xl shrink-0 border-b border-slate-800">
-            <h3 className="font-extrabold text-white text-[13px] uppercase tracking-wider">
-              {title} (FULL SCREEN)
-            </h3>
+          <div className="bg-slate-900 dark:bg-slate-950 px-6 py-4 flex justify-between items-center gap-3 rounded-t-xl shadow-2xl shrink-0 border-b border-slate-800">
+            {renderHeading('text-[13px]', ' (FULL SCREEN)')}
             <button
               onClick={closeFullScreen}
-              className="text-xs text-blue-400 hover:text-white font-bold cursor-pointer transition-colors bg-slate-800 dark:bg-slate-900 px-4 py-2 rounded-lg border border-slate-700"
+              className="text-xs text-blue-400 hover:text-white font-bold cursor-pointer transition-colors bg-slate-800 dark:bg-slate-900 px-4 py-2 rounded-lg border border-slate-700 shrink-0"
             >
               Collapse ↙
             </button>
@@ -102,11 +201,11 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
         </div>
       ) : (
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden flex flex-col h-full relative z-10 mt-3">
-          <div className="bg-slate-900 dark:bg-slate-950 px-4 py-2.5 flex justify-between items-center shrink-0 relative z-30">
-            <h3 className="font-extrabold text-white text-[11px] uppercase tracking-wider">{title}</h3>
+          <div className="bg-slate-900 dark:bg-slate-950 px-4 py-2.5 flex justify-between items-center gap-3 shrink-0 relative z-30">
+            {renderHeading('text-[11px]')}
             <button
               onClick={openFullScreen}
-              className="text-[10px] text-blue-400 hover:text-white font-bold cursor-pointer transition-colors bg-slate-800 hover:bg-slate-700 px-2 py-1 rounded border border-slate-700 shadow-inner"
+              className="text-[10px] text-blue-400 hover:text-white font-bold cursor-pointer transition-colors bg-slate-800 hover:bg-slate-700 px-2 py-1 rounded border border-slate-700 shadow-inner shrink-0"
             >
               Expand ↗
             </button>
@@ -117,6 +216,174 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
         </div>
       )}
     </>
+  );
+};
+
+const StatisticsDossierModal = ({ dossierState, onClose }) => {
+  if (!dossierState?.open) return null;
+
+  const { loading, error, data } = dossierState;
+  const domain = String(data?.domain || 'STATS').toUpperCase();
+  const freshness = data?.freshness;
+  const records = Array.isArray(data?.records) ? data.records : [];
+
+  return (
+    <div
+      className="fixed inset-0 z-[9999] bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150"
+      onClick={onClose}
+    >
+      <div
+        className="bg-slate-900 text-white border border-slate-700 rounded-2xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="bg-slate-950 px-5 py-3.5 border-b border-slate-800 flex items-start justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-black uppercase tracking-wider text-amber-300 flex items-center gap-2">
+              <Eye className="w-4 h-4 text-blue-400 shrink-0" />
+              Statistics Submission Dossier — {data?.station || dossierState.stationLabel || 'Loading...'}
+            </h3>
+            {freshness?.has_submissions ? (
+              <p className="text-[11px] text-slate-300 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span className={freshness.is_current_week ? 'text-emerald-300 font-bold' : 'text-amber-300 font-bold'}>
+                  {freshness.week_banner_prefix}
+                </span>
+                <span>•</span>
+                <span>
+                  Last Updated: <strong className="text-white">{freshness.latest_date_display}</strong> ({freshness.age_label})
+                </span>
+                {freshness.last_updated_at && (
+                  <>
+                    <span>•</span>
+                    <span className="font-mono text-slate-400">Logged {freshness.last_updated_at}</span>
+                  </>
+                )}
+              </p>
+            ) : (
+              !loading && (
+                <p className="text-[11px] text-rose-300 mt-1 font-semibold">
+                  No submissions recorded for this division/station yet.
+                </p>
+              )
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-slate-400 hover:text-white cursor-pointer p-1 rounded-lg hover:bg-slate-800 transition-colors shrink-0"
+            title="Close dossier"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-3 text-xs custom-scrollbar">
+          {loading && (
+            <div className="py-12 text-center text-slate-400 font-bold flex items-center justify-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin text-blue-400" />
+              Loading station submission dossier...
+            </div>
+          )}
+
+          {error && (
+            <div className="p-3 rounded-lg bg-red-950/60 border border-red-700 text-red-200 font-bold">
+              {error}
+            </div>
+          )}
+
+          {!loading && !error && freshness && !freshness.is_current_week && freshness.current_week_range && (
+            <div className="p-3 rounded-lg bg-amber-950/50 border border-amber-500/40 text-amber-200 text-[11px] font-bold flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                No submission logged yet for current week ({freshness.current_week_range}). Showing {records.length} historical submission(s) matching the active filter ({data?.period || 'ALL'}).
+              </span>
+            </div>
+          )}
+
+          {!loading && !error && records.length === 0 && (
+            <div className="py-10 text-center text-slate-400 font-bold">
+              No submission records found for this station in the selected time filter.
+            </div>
+          )}
+
+          {!loading && !error && records.map((rec, idx) => (
+            <div key={rec.id || rec.sn || idx} className="bg-slate-800/70 border border-slate-700 rounded-xl p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 pb-2">
+                <div className="font-bold text-white flex items-center gap-2">
+                  <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>
+                    Report Date: <span className="text-amber-300">{rec.date_display || rec.date}</span>{' '}
+                    <span className="text-slate-400 font-normal">({rec.age_label || 'Recorded'})</span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold">
+                  {(domain === 'STATS' || domain === 'AGRICULTURAL' || domain === 'AGRIC') && typeof rec.balance_ok === 'boolean' && (
+                    <span className={`px-2 py-0.5 rounded border ${
+                      rec.balance_ok
+                        ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                        : 'bg-red-950/60 border-red-500/50 text-red-300'
+                    }`}>
+                      {rec.balance_ok ? 'BALANCE VERIFIED' : `IMBALANCE (${rec.balance_in} vs ${rec.balance_out})`}
+                    </span>
+                  )}
+                  {rec.logged_at_eat && (
+                    <span className="text-slate-300 font-mono bg-slate-900 px-2 py-0.5 rounded border border-slate-700">
+                      Logged: {rec.logged_at_eat}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {domain === 'ACCIDENTS' ? (
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px]">
+                  <div className="bg-slate-900/70 p-2 rounded col-span-2">Nature: <strong className="text-red-300">{rec.nature_of_accident}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Minor: <strong className="text-blue-300">{rec.minor}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Serious: <strong className="text-orange-300">{rec.serious}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Fatal: <strong className="text-red-400">{rec.fatal}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Victims: <strong className="text-purple-300">{rec.victims}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded col-span-2">Total Crashes: <strong className="text-white">{rec.total}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded col-span-4">Submitted By: <strong className="text-blue-300">{rec.last_updated_by || rec.entered_by || 'Unknown'}</strong></div>
+                </div>
+              ) : domain === 'FIRES' ? (
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px]">
+                  <div className="bg-slate-900/70 p-2 rounded col-span-2">Nature: <strong className="text-amber-300">{rec.nature_of_fire}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Minor: <strong className="text-amber-200">{rec.minor_outbreaks}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Major: <strong className="text-orange-300">{rec.major_disasters}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Fatal: <strong className="text-red-400">{rec.fatal_fires}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Victims: <strong className="text-amber-300">{rec.victims}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded col-span-2">Total Incidents: <strong className="text-white">{rec.total}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded col-span-4">Submitted By: <strong className="text-blue-300">{rec.last_updated_by || rec.entered_by || 'Unknown'}</strong></div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+                  <div className="bg-slate-900/70 p-2 rounded">Arrested: <strong className="text-white">{rec.arrested ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Given Bond: <strong className="text-emerald-300">{rec.given_bond ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Cautioned: <strong className="text-blue-300">{rec.cautioned ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Taken (Prev/Today): <strong className="text-red-300">{rec.taken_to_court_prev_lockup ?? 0}/{rec.taken_to_court_today_ops ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Pending (Prev/Today): <strong className="text-amber-300">{rec.pending_court_prev_ops ?? 0}/{rec.pending_court_today_ops ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Released: <strong className="text-emerald-300">{rec.released ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Remanded: <strong className="text-rose-300">{rec.remanded ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded">Convicted: <strong className="text-purple-300">{rec.convicted ?? 0}</strong></div>
+                  <div className="bg-slate-900/70 p-2 rounded col-span-2">
+                    Submitted By: <strong className="text-blue-300">{rec.last_updated_by || rec.entered_by || 'Unknown'}</strong>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="bg-slate-950 px-5 py-3 border-t border-slate-800 flex justify-between items-center text-[11px] text-slate-400">
+          <span>Region: <strong className="text-slate-200">{data?.region || 'N/A'}</strong> • Records Shown: <strong className="text-slate-200">{records.length}</strong></span>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg font-bold text-xs cursor-pointer transition-colors"
+          >
+            Close Dossier
+          </button>
+        </div>
+      </div>
+    </div>
   );
 };
 
@@ -229,6 +496,8 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
   const [fireStats, setFireStats] = useState([]);
   const [agricSummaryRecords, setAgricSummaryRecords] = useState([]);
   const [backendRegionalRows, setBackendRegionalRows] = useState(null);
+  const [domainFreshness, setDomainFreshness] = useState(null);
+  const [dossierState, setDossierState] = useState({ open: false, loading: false, stationLabel: '', data: null, error: null });
   const [expandedAgricRegions, setExpandedAgricRegions] = useState({
     "KMP NORTH": true, "KMP SOUTH": false, "KMP EAST": false,
     "KMP HEADQUARTERS": false, "POLICE HEADQUARTERS": false
@@ -359,6 +628,23 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
     }
   }, [statsDomain, filterRegion, filterStation, canViewGlobalLevel]);
 
+  const fetchDomainFreshness = useCallback(async () => {
+    if (!hasValidSession()) return;
+    try {
+      const params = new URLSearchParams({ domain: getBackendDomainKey(statsDomain) });
+      if (filterRegion && filterRegion !== 'ALL REGIONS') params.append('region', filterRegion);
+      if (filterStation && filterStation !== 'ALL STATIONS') params.append('station', filterStation);
+
+      const res = await authFetch(`/api/v1/stats/freshness?${params.toString()}`);
+      if (res.ok) {
+        const payload = await res.json();
+        setDomainFreshness(payload);
+      }
+    } catch (err) {
+      console.error(`Failed to load ${statsDomain} freshness:`, err);
+    }
+  }, [statsDomain, filterRegion, filterStation]);
+
   const fetchRegionalSummation = useCallback(async () => {
     if (!hasValidSession() || statsDomain !== 'DISRUPTIVE' || viewMode !== 'REGIONAL') {
       setBackendRegionalRows(null);
@@ -378,6 +664,9 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
         const payload = await res.json();
         if (Array.isArray(payload?.rows)) {
           setBackendRegionalRows(payload.rows);
+        }
+        if (payload?.freshness) {
+          setDomainFreshness(payload.freshness);
         }
       }
     } catch (err) {
@@ -405,24 +694,67 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
     }
   }, [statsDomain, filterRegion, filterStation, canViewGlobalLevel]);
 
+  const openStationDossier = useCallback(async (stationName, regionName) => {
+    if (!stationName || !hasValidSession()) return;
+    setDossierState({ open: true, loading: true, stationLabel: cleanStr(stationName), data: null, error: null });
+    try {
+      const params = new URLSearchParams({
+        station: stationName,
+        domain: getBackendDomainKey(statsDomain),
+        period: dateFilter === 'ALL TIME' ? 'ALL' : dateFilter.replace(/\s+/g, '_'),
+      });
+      if (regionName && regionName !== 'ALL REGIONS') params.append('region', regionName);
+      const { start, end } = getDateRangeParams(dateFilter);
+      if (start) params.append('start_date', start);
+      if (end) params.append('end_date', end);
+
+      const res = await authFetch(`/api/v1/stats/dossier?${params.toString()}`);
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.detail || 'Failed to load station dossier.');
+      setDossierState({ open: true, loading: false, stationLabel: cleanStr(stationName), data: payload, error: null });
+    } catch (err) {
+      setDossierState({ open: true, loading: false, stationLabel: cleanStr(stationName), data: null, error: err.message });
+    }
+  }, [statsDomain, dateFilter]);
+
   useEffect(() => {
     fetchDomainStats();
+    fetchDomainFreshness();
     fetchRegionalSummation();
     fetchAgricSummaries();
-  }, [fetchDomainStats, fetchRegionalSummation, fetchAgricSummaries]);
+  }, [fetchDomainStats, fetchDomainFreshness, fetchRegionalSummation, fetchAgricSummaries]);
+
+  const rawDomainStats = useMemo(() => {
+    if (statsDomain === 'DISRUPTIVE') return disruptiveStats;
+    if (statsDomain === 'AGRICULTURAL') return agricStats;
+    if (statsDomain === 'ACCIDENTS') return accidentStats;
+    if (statsDomain === 'FIRES') return fireStats;
+    return [];
+  }, [statsDomain, disruptiveStats, agricStats, accidentStats, fireStats]);
+
+  const effectiveFreshness = useMemo(() => {
+    if (domainFreshness) return domainFreshness;
+    const activeReg = cleanStr(filterRegion);
+    const activeStat = cleanStr(filterStation);
+    const scopedUnfiltered = rawDomainStats.filter((item) => {
+      const itemRegion = cleanStr(item.region);
+      const itemStation = cleanStr(item.station);
+      if (canViewGlobalLevel && activeReg === 'ALL REGIONS' && activeStat === 'ALL STATIONS') return true;
+      const belongsToRegion = activeReg === 'ALL REGIONS' || itemRegion === activeReg ||
+        (REGIONAL_HIERARCHY[activeReg] && REGIONAL_HIERARCHY[activeReg].some((s) => isStationEquivalent(s, itemStation)));
+      if (!belongsToRegion) return false;
+      if (activeStat && activeStat !== 'ALL STATIONS' && !isStationEquivalent(itemStation, activeStat)) return false;
+      return true;
+    });
+    return buildClientFreshnessFallback(scopedUnfiltered);
+  }, [domainFreshness, rawDomainStats, filterRegion, filterStation, canViewGlobalLevel]);
 
   const currentDomainStats = useMemo(() => {
-    let raw = [];
-    if (statsDomain === 'DISRUPTIVE') raw = disruptiveStats;
-    else if (statsDomain === 'AGRICULTURAL') raw = agricStats;
-    else if (statsDomain === 'ACCIDENTS') raw = accidentStats;
-    else if (statsDomain === 'FIRES') raw = fireStats;
-
     const { start, end } = getDateRangeParams(dateFilter);
     const activeReg = cleanStr(filterRegion);
     const activeStat = cleanStr(filterStation);
 
-    return raw.filter(item => {
+    return rawDomainStats.filter(item => {
       const itemDateStr = String(item.date || item.created_at || '').split('T')[0];
       const itemRegion = cleanStr(item.region);
       const itemStation = cleanStr(item.station);
@@ -438,7 +770,7 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
 
       return true;
     });
-  }, [statsDomain, disruptiveStats, agricStats, accidentStats, fireStats, dateFilter, filterRegion, filterStation, canViewGlobalLevel]);
+  }, [rawDomainStats, dateFilter, filterRegion, filterStation, canViewGlobalLevel]);
 
   const availableUpdateStats = useMemo(() => {
     const q = cleanStr(updateSearch);
@@ -471,16 +803,21 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
         return true;
       });
     }
-   
+
     const stationsList = filterRegion !== 'ALL REGIONS' && REGIONAL_HIERARCHY[filterRegion]
       ? REGIONAL_HIERARCHY[filterRegion]
       : Object.values(REGIONAL_HIERARCHY).flat();
+
+    const todayIso = new Date().toLocaleDateString('en-CA', { timeZone: 'Africa/Nairobi' }).split(',')[0].replace(/\//g, '-');
+    const todayUtc = parseIsoDateUtc(todayIso);
 
     const stationMap = {};
     stationsList.forEach(stn => {
       stationMap[stn] = {
         station: stn,
-        arrested: 0, given_bond: 0, cautioned: 0, taken_to_court: 0, released: 0, remanded: 0, convicted: 0
+        region: filterRegion !== 'ALL REGIONS' ? filterRegion : '',
+        arrested: 0, given_bond: 0, cautioned: 0, taken_to_court: 0, released: 0, remanded: 0, convicted: 0,
+        last_updated_date_display: null, age_label: 'No submissions', days_since_update: null, _bestDate: null,
       };
     });
 
@@ -490,16 +827,30 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
       if (!matchedKey) {
         matchedKey = stnName;
         stationMap[matchedKey] = {
-          station: matchedKey, arrested: 0, given_bond: 0, cautioned: 0, taken_to_court: 0, released: 0, remanded: 0, convicted: 0
+          station: matchedKey,
+          region: cleanStr(stat.region),
+          arrested: 0, given_bond: 0, cautioned: 0, taken_to_court: 0, released: 0, remanded: 0, convicted: 0,
+          last_updated_date_display: null, age_label: 'No submissions', days_since_update: null, _bestDate: null,
         };
       }
-      stationMap[matchedKey].arrested += (parseInt(stat.arrested) || 0);
-      stationMap[matchedKey].given_bond += (parseInt(stat.given_bond) || 0);
-      stationMap[matchedKey].cautioned += (parseInt(stat.cautioned) || 0);
-      stationMap[matchedKey].taken_to_court += (parseInt(stat.taken_to_court_prev_lockup) || 0) + (parseInt(stat.taken_to_court_today_ops) || 0);
-      stationMap[matchedKey].released += (parseInt(stat.released) || 0);
-      stationMap[matchedKey].remanded += (parseInt(stat.remanded) || 0);
-      stationMap[matchedKey].convicted += (parseInt(stat.convicted) || 0);
+      const bucket = stationMap[matchedKey];
+      bucket.arrested += (parseInt(stat.arrested) || 0);
+      bucket.given_bond += (parseInt(stat.given_bond) || 0);
+      bucket.cautioned += (parseInt(stat.cautioned) || 0);
+      bucket.taken_to_court += (parseInt(stat.taken_to_court_prev_lockup) || 0) + (parseInt(stat.taken_to_court_today_ops) || 0);
+      bucket.released += (parseInt(stat.released) || 0);
+      bucket.remanded += (parseInt(stat.remanded) || 0);
+      bucket.convicted += (parseInt(stat.convicted) || 0);
+      if (!bucket.region && stat.region) bucket.region = cleanStr(stat.region);
+
+      const parsedD = parseIsoDateUtc(stat.date || stat.created_at);
+      if (parsedD && (!bucket._bestDate || parsedD.getTime() > bucket._bestDate.getTime())) {
+        bucket._bestDate = parsedD;
+        bucket.last_updated_date_display = formatShortDateUpper(parsedD);
+        const days = todayUtc ? Math.round((todayUtc.getTime() - parsedD.getTime()) / 86400000) : null;
+        bucket.days_since_update = days;
+        bucket.age_label = days === null ? '' : days === 0 ? 'Today' : days === 1 ? '1 day ago' : `${days} days ago`;
+      }
     });
 
     return Object.values(stationMap).filter((s) => {
@@ -732,6 +1083,7 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
         }
 
         fetchDomainStats();
+        fetchDomainFreshness();
         fetchRegionalSummation();
         setNotification(`✅ Suspects statistics recorded successfully for ${activeStation}!`);
         setFormData(getInitialFormData());
@@ -794,6 +1146,7 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
         }
 
         fetchDomainStats();
+        fetchDomainFreshness();
         fetchRegionalSummation();
         setNotification(`✅ Statistics ID ${recordKey} successfully updated!`);
         handleOperationToggle('new');
@@ -856,6 +1209,7 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
     setFormData(getInitialFormData());
     setOperation('new');
     setUpdateSearch('');
+    setDomainFreshness(null);
   }, [statsDomain, getInitialFormData]);
 
   const handleToggleDomain = (domain) => {
@@ -929,6 +1283,36 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
     if (statsDomain === 'FIRES') return '🔥 Fire & Rescue Incidents Statistics';
     return '⚡ Disruptive OPS Statistics';
   };
+
+  const freshnessSubtitle = useMemo(() => {
+    if (!effectiveFreshness?.has_submissions) {
+      return (
+        <span className="text-rose-300 font-bold">
+          No statistics submitted yet for this scope.
+        </span>
+      );
+    }
+    return (
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5">
+        <span className={effectiveFreshness.is_current_week ? 'text-emerald-300' : 'text-amber-300'}>
+          {effectiveFreshness.is_current_week ? '✓ Current Week Submission' : '⚠ Prior Week Submission'}
+          {' • '}Last Updated: <strong className="text-white">{effectiveFreshness.latest_date_display}</strong>
+          {effectiveFreshness.age_label ? ` (${effectiveFreshness.age_label})` : ''}
+        </span>
+        {effectiveFreshness.last_updated_by && (
+          <span className="text-slate-300">
+            By: <strong className="text-white">{effectiveFreshness.last_updated_by}</strong>
+          </span>
+        )}
+        {!effectiveFreshness.is_current_week && effectiveFreshness.current_week_range && (
+          <span className="text-rose-300 font-bold">
+            No submissions yet for current week ({effectiveFreshness.current_week_range})
+          </span>
+        )}
+        <span className="text-slate-400 font-normal">• Click any row to open Dossier</span>
+      </div>
+    );
+  }, [effectiveFreshness]);
 
   return (
     <div className="p-3 sm:p-6 max-w-[1600px] mx-auto space-y-6 relative z-10 dark:text-slate-100 font-[Tahoma]">
@@ -1346,7 +1730,13 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
               </div>
             </div>
 
-            <ExpandableTableCard title={`WEEKLY METRICS BREAKDOWN LEDGER (${statsDomain === 'AGRICULTURAL' ? 'AGRICULTURAL CRIMES' : statsDomain === 'ACCIDENTS' ? 'ACCIDENTS' : statsDomain === 'FIRES' ? 'FIRES & RESCUE' : viewMode === 'REGIONAL' ? 'REGIONAL SUMMATION TABLE (REVISED REG TEMPLATE)' : 'DISRUPTIVE OPS (REVISED DIV TEMPLATE)'})`} onToggle={(expanded) => { if (setSidebarOpen) setSidebarOpen(!expanded); }}>
+            <ExpandableTableCard
+              titlePrefix={effectiveFreshness?.week_banner_prefix}
+              isCurrentWeek={Boolean(effectiveFreshness?.is_current_week)}
+              subtitle={freshnessSubtitle}
+              title={`WEEKLY METRICS BREAKDOWN LEDGER (${statsDomain === 'AGRICULTURAL' ? 'AGRICULTURAL CRIMES' : statsDomain === 'ACCIDENTS' ? 'ACCIDENTS' : statsDomain === 'FIRES' ? 'FIRES & RESCUE' : viewMode === 'REGIONAL' ? 'REGIONAL SUMMATION TABLE (REVISED REG TEMPLATE)' : 'DISRUPTIVE OPS (REVISED DIV TEMPLATE)'})`}
+              onToggle={(expanded) => { if (setSidebarOpen) setSidebarOpen(!expanded); }}
+            >
               <div className="overflow-x-auto w-full dark:bg-slate-900">
 
                 {statsDomain === 'ACCIDENTS' ? (
@@ -1371,7 +1761,15 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
                     </thead>
                     <tbody className="bg-white dark:bg-slate-900 divide-y divide-gray-200 dark:divide-slate-800">
                       {currentDomainStats.map((stat, idx) => (
-                        <tr key={stat.id || stat.sn} className="even:bg-slate-50 dark:even:bg-slate-800/40 hover:bg-red-50 dark:hover:bg-slate-800 transition-colors cursor-pointer" onClick={() => { if (operation === 'update') populateUpdateForm(stat); }}>
+                        <tr
+                          key={stat.id || stat.sn}
+                          title={operation === 'update' ? 'Click to load into edit form' : 'Click to inspect station dossier'}
+                          className="even:bg-slate-50 dark:even:bg-slate-800/40 hover:bg-red-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          onClick={() => {
+                            if (operation === 'update') populateUpdateForm(stat);
+                            else openStationDossier(stat.station, stat.region);
+                          }}
+                        >
                           <td className="px-2 py-2 text-center font-bold text-gray-900 dark:text-slate-100 border-r border-slate-200 dark:border-slate-800">{idx + 1}</td>
                           <td className="px-2 py-2 text-center whitespace-nowrap text-gray-500 dark:text-slate-400 border-r border-slate-200 dark:border-slate-800">{stat.date}</td>
                           <td className="px-2 py-2 text-center font-bold text-red-800 dark:text-red-400 border-r border-slate-200 dark:border-slate-800">{stat.station}</td>
@@ -1421,7 +1819,15 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
                     </thead>
                     <tbody className="bg-white dark:bg-slate-900 divide-y divide-gray-200 dark:divide-slate-800">
                       {currentDomainStats.map((stat, idx) => (
-                        <tr key={stat.id || stat.sn} className="even:bg-slate-50 dark:even:bg-slate-800/40 hover:bg-amber-50 dark:hover:bg-slate-800 transition-colors cursor-pointer" onClick={() => { if (operation === 'update') populateUpdateForm(stat); }}>
+                        <tr
+                          key={stat.id || stat.sn}
+                          title={operation === 'update' ? 'Click to load into edit form' : 'Click to inspect station dossier'}
+                          className="even:bg-slate-50 dark:even:bg-slate-800/40 hover:bg-amber-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          onClick={() => {
+                            if (operation === 'update') populateUpdateForm(stat);
+                            else openStationDossier(stat.station, stat.region);
+                          }}
+                        >
                           <td className="px-2 py-2 text-center font-bold text-gray-900 dark:text-slate-100 border-r border-slate-200 dark:border-slate-800">{idx + 1}</td>
                           <td className="px-2 py-2 text-center whitespace-nowrap text-gray-500 dark:text-slate-400 border-r border-slate-200 dark:border-slate-800">{stat.date}</td>
                           <td className="px-2 py-2 text-center font-bold text-amber-800 dark:text-amber-400 border-r border-slate-200 dark:border-slate-800">{stat.station}</td>
@@ -1471,9 +1877,30 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
                       </thead>
                       <tbody className="bg-white dark:bg-slate-900 divide-y divide-gray-200 dark:divide-slate-800">
                         {regionalSummationData.map((row, idx) => (
-                          <tr key={row.station || idx} className="hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors">
+                          <tr
+                            key={row.station || idx}
+                            onClick={() => openStationDossier(row.station, row.region)}
+                            title="Click to inspect submission dossier & timestamps"
+                            className="hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors cursor-pointer group"
+                          >
                             <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800">{idx + 1}</td>
-                            <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">{row.station}</td>
+                            <td className="px-3 py-2 text-left font-bold border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">
+                              <div className="flex items-center justify-between gap-2">
+                                <span>{row.station}</span>
+                                <span className="text-[10px] font-bold text-blue-600 dark:text-blue-400 group-hover:underline inline-flex items-center gap-1 shrink-0">
+                                  <Eye className="w-3 h-3" /> Dossier
+                                </span>
+                              </div>
+                              <div className={`text-[9px] font-semibold mt-0.5 ${
+                                typeof row.days_since_update === 'number' && row.days_since_update > 6
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}>
+                                {row.last_updated_date_display
+                                  ? `Last updated: ${row.last_updated_date_display} (${row.age_label})`
+                                  : 'No submissions in selected window'}
+                              </div>
+                            </td>
                             <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800 font-bold">{row.arrested}</td>
                             <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.given_bond}</td>
                             <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800">{row.cautioned}</td>
@@ -1542,7 +1969,15 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
                     </thead>
                     <tbody className="bg-white dark:bg-slate-900 divide-y divide-gray-200 dark:divide-slate-800">
                       {currentDomainStats.map((stat, idx) => (
-                        <tr key={stat.id || stat.sn} className="even:bg-slate-50 dark:even:bg-slate-800/40 hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors cursor-pointer" onClick={() => { if (operation === 'update') populateUpdateForm(stat); }}>
+                        <tr
+                          key={stat.id || stat.sn}
+                          title={operation === 'update' ? 'Click to load into edit form' : 'Click to inspect station dossier'}
+                          className="even:bg-slate-50 dark:even:bg-slate-800/40 hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          onClick={() => {
+                            if (operation === 'update') populateUpdateForm(stat);
+                            else openStationDossier(stat.station, stat.region);
+                          }}
+                        >
                           <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800">{idx + 1}</td>
                           <td className="px-2 py-2 text-center font-bold border-r border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200">{stat.station}</td>
                           <td className="px-2 py-2 text-center border-r border-slate-200 dark:border-slate-800 whitespace-nowrap">{stat.date}</td>
@@ -1714,6 +2149,11 @@ const Statistics = ({ currentUser, canViewGlobal: propCanViewGlobal = false, set
           </div>
         </>
       </div>
+
+      <StatisticsDossierModal
+        dossierState={dossierState}
+        onClose={() => setDossierState({ open: false, loading: false, stationLabel: '', data: null, error: null })}
+      />
     </div>
   );
 };

@@ -1615,7 +1615,9 @@ async def verify_exported_workbook_integrity(
         file_bytes=raw_bytes,
         filename=file.filename or "",
         declared_mime=file.content_type or "",
-        zip_password=(zip_password or "").strip(),
+        zip_password=archive_password or "",
+        db=db,
+        logs_db=logs_db,
     )
 
     log_independent_activity(

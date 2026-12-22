@@ -1006,3 +1006,22 @@ class ArchiveManifest(Base):
     status = Column(String(32), nullable=False, default="SEALED")
     created_at = Column(DateTime, default=get_eat_time, nullable=False)
 
+class ExportForensicLedger(Base):
+    __tablename__ = "export_forensic_ledger"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    outer_sha256 = Column(String(64), index=True, nullable=True)   # SHA-256 of .zip (if zipped)
+    inner_sha256 = Column(String(64), index=True, nullable=False)  # SHA-256 of raw document
+    archive_filename = Column(String(255), nullable=True)
+    inner_filename = Column(String(255), nullable=False)
+    exporter_fnum = Column(String(64), index=True, nullable=False)
+    exporter_rank = Column(String(64), nullable=True)
+    exporter_name = Column(String(160), nullable=True)
+    exporter_station = Column(String(120), nullable=True)
+    exporter_region = Column(String(120), nullable=True)
+    export_module = Column(String(80), nullable=False)             # e.g. CASE_STATEMENTS
+    export_path = Column(String(255), nullable=False)              # e.g. /api/v1/statements/59/export
+    seal_hmac = Column(String(64), nullable=False)
+    exported_at = Column(DateTime, default=get_eat_time, nullable=False)
+

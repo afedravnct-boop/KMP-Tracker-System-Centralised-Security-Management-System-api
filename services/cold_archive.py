@@ -208,7 +208,7 @@ def resolve_cold_archive_access(user: models.Users) -> Dict[str, Any]:
     top_tier = has_top_tier_archive_base(user)
     reg_cleared = has_regional_command_clearance(user)
 
-    if not (top_tier or (explicit_grant and reg_cleared)):
+    if not (top_tier or explicit_grant):
         return {"allowed": False, "scope": "DENIED", "locked_by_super_admin": locked}
 
     if perms.get(COLD_ARCHIVE_PERM_KEY) is False and not top_tier:

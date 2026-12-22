@@ -183,6 +183,7 @@ def _normalize_station_key(name: Optional[str]) -> str:
         return "KIRA DIV"
     return raw
 
+
 def _assert_no_station_duplicate(
     db: Session,
     ModelClass,
@@ -248,6 +249,201 @@ def _resolve_period_bounds_eat(period: Optional[str], start_date: Optional[str],
     return None, None
 
 
+def _format_short_date_upper(d: date) -> str:
+    return d.strftime("%d %b %y").upper()
+
+
+def _parse_record_date(val) -> Optional[date]:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    raw = str(val).strip()
+    if not raw:
+        return None
+    iso_head = raw[:10]
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(iso_head, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _get_week_bounds_and_label(d: date) -> dict:
+    week_start = d - timedelta(days=d.weekday())  # Monday
+    week_end = week_start + timedelta(days=6)     # Sunday
+    span = f"{_format_short_date_upper(week_start)} TO {_format_short_date_upper(week_end)}"
+    return {
+        "week_start": week_start.isoformat(),
+        "week_end": week_end.isoformat(),
+        "week_range": span,
+        "week_banner_prefix": f"AS OF THE WEEK DATED {span}",
+    }
+
+
+def _days_ago_label(days: Optional[int]) -> str:
+    if days is None:
+        return "No submissions"
+    if days < 0:
+        return "Future-dated"
+    if days == 0:
+        return "Today"
+    if days == 1:
+        return "1 day ago"
+    return f"{days} days ago"
+
+
+def _compute_unfiltered_freshness(
+    db: Session,
+    ModelClass,
+    current_user,
+    region: Optional[str] = None,
+    station: Optional[str] = None,
+) -> dict:
+    """
+    Computes the latest submission date, weekly label, and last-updated officer
+    strictly ignoring the UI time filter (period / start_date / end_date),
+    while still respecting RBAC and region/station scope.
+    """
+    today_eat = now_eat().date()
+    current_week = _get_week_bounds_and_label(today_eat)
+
+    empty = {
+        "has_submissions": False,
+        "latest_date": None,
+        "latest_date_display": None,
+        "latest_week_start": None,
+        "latest_week_end": None,
+        "latest_week_range": None,
+        "week_banner_prefix": "NO SUBMISSIONS RECORDED",
+        "current_week_range": current_week["week_range"],
+        "is_current_week": False,
+        "days_since_update": None,
+        "age_label": "No submissions",
+        "last_updated_at": None,
+        "last_updated_by": None,
+        "last_updated_station": None,
+        "last_updated_region": None,
+    }
+    if not ModelClass or not hasattr(ModelClass, "date"):
+        return empty
+
+    cols = [
+        c for c in (
+            getattr(ModelClass, "date", None),
+            getattr(ModelClass, "created_at", None),
+            getattr(ModelClass, "last_updated_by", None),
+            getattr(ModelClass, "station", None),
+            getattr(ModelClass, "region", None),
+        )
+        if c is not None
+    ]
+    q = apply_scope_and_filters(
+        db.query(*cols), ModelClass, current_user, region, station, None, None
+    )
+    if hasattr(ModelClass, "date"):
+        q = q.order_by(ModelClass.date.desc())
+    if hasattr(ModelClass, "created_at"):
+        q = q.order_by(ModelClass.created_at.desc())
+
+    sample = q.limit(50).all()
+    if not sample:
+        return empty
+
+    col_names = [c.key for c in cols]
+    best_date: Optional[date] = None
+    best_created: Optional[datetime] = None
+    best_rec: dict = {}
+
+    for row_tuple in sample:
+        rec = dict(zip(col_names, row_tuple))
+        parsed_d = _parse_record_date(rec.get("date"))
+        created_dt = rec.get("created_at") if isinstance(rec.get("created_at"), datetime) else None
+        if parsed_d is None:
+            continue
+        if (
+            best_date is None
+            or parsed_d > best_date
+            or (parsed_d == best_date and created_dt and (best_created is None or created_dt > best_created))
+        ):
+            best_date = parsed_d
+            best_created = created_dt
+            best_rec = rec
+
+    if best_date is None:
+        return empty
+
+    latest_week = _get_week_bounds_and_label(best_date)
+    days_ago = (today_eat - best_date).days
+    is_current = latest_week["week_start"] == current_week["week_start"]
+
+    return {
+        "has_submissions": True,
+        "latest_date": best_date.isoformat(),
+        "latest_date_display": _format_short_date_upper(best_date),
+        "latest_week_start": latest_week["week_start"],
+        "latest_week_end": latest_week["week_end"],
+        "latest_week_range": latest_week["week_range"],
+        "week_banner_prefix": latest_week["week_banner_prefix"],
+        "current_week_range": current_week["week_range"],
+        "is_current_week": is_current,
+        "days_since_update": days_ago,
+        "age_label": _days_ago_label(days_ago),
+        "last_updated_at": best_created.strftime("%d %b %Y @ %H:%M EAT") if best_created else None,
+        "last_updated_by": best_rec.get("last_updated_by") or None,
+        "last_updated_station": _normalize_station_key(best_rec.get("station")) or None,
+        "last_updated_region": best_rec.get("region") or None,
+    }
+
+
+def _resolve_stats_model_by_domain(domain: str):
+    key = (domain or "STATS").strip().upper()
+    if key in ("AGRIC", "AGRIC_STATS", "AGRICULTURAL"):
+        return get_model_safe(
+            "AgricCrimeStatistics",
+            "Agric_Crimes_Statistics",
+            "agric_crimes_statistics",
+            "Agricultural_Statistics",
+            "AgriculturalStatistics",
+            "Agric_Stats",
+        )
+    if key in ("AGRIC_SUMMARY", "AGRICULTURAL_SUMMARY"):
+        return get_model_safe(
+            "Agricultural_Crime_Summary",
+            "AgriculturalCrimeSummary",
+            "agricultural_crime_summary",
+            "Agricultural_Summary",
+            "Agric_Summary",
+        )
+    if key in ("ACCIDENTS", "TRAFFIC"):
+        return get_model_safe(
+            "Accidents_Statistics",
+            "AccidentsStatistics",
+            "accidents_statistics",
+            "Accident_Statistics",
+            "Accidents",
+        )
+    if key in ("FIRES", "FIRE"):
+        return get_model_safe(
+            "Fire_Statistics",
+            "FireStatistics",
+            "fire_statistics",
+            "FiresStats",
+            "Fires",
+        )
+    return get_model_safe(
+        "Operational_Statistics",
+        "OperationalStatistics",
+        "OperationalStats",
+        "operational_stats",
+        "Stats",
+        "stats",
+    )
+
+
 def get_user_perms(user) -> dict:
     perms = getattr(user, "permissions", None) or {}
     if isinstance(perms, str):
@@ -300,7 +496,6 @@ def can_mutate_target(user, target_station: str) -> bool:
             return True
 
     return is_station_eq(user_stn, stn_clean)
-
 
 
 def apply_scope_and_filters(query, ModelClass, current_user, region, station, start_date, end_date):
@@ -519,7 +714,7 @@ def build_aes_zip_export(
     wb.save(excel_buf)
     wb.close()
     excel_buf.seek(0)
-    
+
     today_str = eat_now.strftime("%Y-%m-%d")
     xlsx_name = f"{fnum_clean}_{file_prefix}_{today_str}.xlsx"
     zip_name = f"{file_prefix}_SECURE_EXPORT_{today_str}.zip"
@@ -717,14 +912,14 @@ def get_disruptive_regional_summation(
     current_user: models.Users = Depends(get_current_user),
 ):
     """Fetches only columns required by the Regional Summation Table (REVISED REG TEMPLATE)
-    and sums taken_to_court_prev_lockup + taken_to_court_today_ops before grouping by station."""
+    and attaches per-station + unfiltered weekly freshness metadata for the table banner and dossier."""
     StatsModel = get_model_safe("Operational_Statistics", "OperationalStatistics", "OperationalStats", "operational_stats", "Stats", "stats")
     if not StatsModel:
-        return {"rows": [], "by_region": {}, "grand_total": {}}
-
-
+        return {"rows": [], "by_region": {}, "grand_total": {}, "week_banner_prefix": "NO SUBMISSIONS RECORDED", "freshness": None}
 
     eff_start, eff_end = _resolve_period_bounds_eat(period, start_date, end_date)
+    freshness = _compute_unfiltered_freshness(db, StatsModel, current_user, region, station)
+    today_eat = now_eat().date()
 
     selected_cols = [
         col for col in (
@@ -734,11 +929,15 @@ def get_disruptive_regional_summation(
             getattr(StatsModel, "arrested", None),
             getattr(StatsModel, "given_bond", None),
             getattr(StatsModel, "cautioned", None),
+            getattr(StatsModel, "pending_court_prev_ops", None),
+            getattr(StatsModel, "pending_court_today_ops", None),
             getattr(StatsModel, "taken_to_court_prev_lockup", None),
             getattr(StatsModel, "taken_to_court_today_ops", None),
             getattr(StatsModel, "released", None),
             getattr(StatsModel, "remanded", None),
             getattr(StatsModel, "convicted", None),
+            getattr(StatsModel, "last_updated_by", None),
+            getattr(StatsModel, "created_at", None),
         )
         if col is not None
     ]
@@ -747,13 +946,12 @@ def get_disruptive_regional_summation(
     q = apply_scope_and_filters(q, StatsModel, current_user, region, station, eff_start, eff_end)
     tuples_rows = q.all()
 
+    col_names = [c.key for c in selected_cols]
     metric_keys = ("arrested", "given_bond", "cautioned", "taken_to_court", "released", "remanded", "convicted")
     agg_by_station: dict[str, dict] = {}
 
     for row_tuple in tuples_rows:
-        col_names = [c.key for c in selected_cols]
         rec = dict(zip(col_names, row_tuple))
-
         stn_key = _normalize_station_key(rec.get("station"))
         if not stn_key:
             continue
@@ -765,6 +963,17 @@ def get_disruptive_regional_summation(
                 "station": stn_key,
                 "region": reg_key,
                 **{k: 0 for k in metric_keys},
+                "pending_court_prev_ops": 0,
+                "pending_court_today_ops": 0,
+                "taken_to_court_prev_lockup": 0,
+                "taken_to_court_today_ops": 0,
+                "record_count": 0,
+                "last_updated_date": None,
+                "last_updated_date_display": None,
+                "last_updated_at": None,
+                "last_updated_by": None,
+                "_best_date": None,
+                "_best_created": None,
             }
 
         bucket = agg_by_station[stn_key]
@@ -774,10 +983,36 @@ def get_disruptive_regional_summation(
         bucket["arrested"] += int(rec.get("arrested") or 0)
         bucket["given_bond"] += int(rec.get("given_bond") or 0)
         bucket["cautioned"] += int(rec.get("cautioned") or 0)
+        bucket["pending_court_prev_ops"] += int(rec.get("pending_court_prev_ops") or 0)
+        bucket["pending_court_today_ops"] += int(rec.get("pending_court_today_ops") or 0)
+        bucket["taken_to_court_prev_lockup"] += taken_prev
+        bucket["taken_to_court_today_ops"] += taken_today
         bucket["taken_to_court"] += taken_prev + taken_today
         bucket["released"] += int(rec.get("released") or 0)
         bucket["remanded"] += int(rec.get("remanded") or 0)
         bucket["convicted"] += int(rec.get("convicted") or 0)
+        bucket["record_count"] += 1
+
+        parsed_d = _parse_record_date(rec.get("date"))
+        created_dt = rec.get("created_at") if isinstance(rec.get("created_at"), datetime) else None
+        if parsed_d and (
+            bucket["_best_date"] is None
+            or parsed_d > bucket["_best_date"]
+            or (parsed_d == bucket["_best_date"] and created_dt and (bucket["_best_created"] is None or created_dt > bucket["_best_created"]))
+        ):
+            bucket["_best_date"] = parsed_d
+            bucket["_best_created"] = created_dt
+            bucket["last_updated_date"] = parsed_d.isoformat()
+            bucket["last_updated_date_display"] = _format_short_date_upper(parsed_d)
+            bucket["last_updated_at"] = created_dt.strftime("%d %b %Y @ %H:%M EAT") if created_dt else None
+            bucket["last_updated_by"] = rec.get("last_updated_by") or None
+
+    for bucket in agg_by_station.values():
+        bd = bucket.pop("_best_date", None)
+        bucket.pop("_best_created", None)
+        days_ago = (today_eat - bd).days if bd else None
+        bucket["days_since_update"] = days_ago
+        bucket["age_label"] = _days_ago_label(days_ago)
 
     ordered_rows = []
     seen_stations = set()
@@ -798,6 +1033,17 @@ def get_disruptive_regional_summation(
                     "station": stn_key,
                     "region": reg_name,
                     **{k: 0 for k in metric_keys},
+                    "pending_court_prev_ops": 0,
+                    "pending_court_today_ops": 0,
+                    "taken_to_court_prev_lockup": 0,
+                    "taken_to_court_today_ops": 0,
+                    "record_count": 0,
+                    "last_updated_date": None,
+                    "last_updated_date_display": None,
+                    "last_updated_at": None,
+                    "last_updated_by": None,
+                    "days_since_update": None,
+                    "age_label": "No submissions",
                 })
 
     for stn_key, bucket in agg_by_station.items():
@@ -836,13 +1082,97 @@ def get_disruptive_regional_summation(
         "period": (period or "ALL").upper(),
         "start_date": eff_start,
         "end_date": eff_end,
+        "week_banner_prefix": freshness["week_banner_prefix"],
+        "freshness": freshness,
         "rows": ordered_rows,
         "by_region": by_region,
         "grand_total": grand_total,
         "pending_action": pending_action,
         "pending_action_note": pending_note,
     }
-    
+
+
+@router.get("/stats/freshness")
+def get_stats_freshness(
+    domain: str = Query(default="STATS"),
+    region: Optional[str] = Query(default=None),
+    station: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    """Lightweight endpoint (ignores time filter) returning the latest weekly label & timestamp for any stats tab."""
+    ModelClass = _resolve_stats_model_by_domain(domain)
+    return _compute_unfiltered_freshness(db, ModelClass, current_user, region, station)
+
+
+@router.get("/stats/dossier")
+def get_station_stats_dossier(
+    station: str = Query(...),
+    region: Optional[str] = Query(default=None),
+    domain: str = Query(default="STATS"),
+    period: Optional[str] = Query(default="ALL"),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    """Returns full submission-by-submission dossier for a clicked division/station row."""
+    ModelClass = _resolve_stats_model_by_domain(domain)
+    if not ModelClass:
+        raise HTTPException(status_code=500, detail=f"Model for domain '{domain}' not configured.")
+
+    norm_stn = _normalize_station_key(station)
+    eff_start, eff_end = _resolve_period_bounds_eat(period, start_date, end_date)
+    today_eat = now_eat().date()
+
+    q = apply_scope_and_filters(db.query(ModelClass), ModelClass, current_user, region, None, eff_start, eff_end)
+    if hasattr(ModelClass, "date"):
+        q = q.order_by(ModelClass.date.desc())
+    if hasattr(ModelClass, "created_at"):
+        q = q.order_by(ModelClass.created_at.desc())
+
+    matched_records = []
+    for obj in q.all():
+        if _normalize_station_key(getattr(obj, "station", "")) != norm_stn:
+            continue
+        d = clean_row(obj)
+        parsed_d = _parse_record_date(d.get("date"))
+        days_ago = (today_eat - parsed_d).days if parsed_d else None
+        d["date_display"] = _format_short_date_upper(parsed_d) if parsed_d else str(d.get("date") or "")
+        d["days_since_update"] = days_ago
+        d["age_label"] = _days_ago_label(days_ago)
+
+        created_val = getattr(obj, "created_at", None)
+        d["logged_at_eat"] = created_val.strftime("%d %b %Y @ %H:%M EAT") if isinstance(created_val, datetime) else None
+
+        if domain.strip().upper() in ("STATS", "AGRIC", "AGRIC_STATS", "AGRICULTURAL"):
+            total_in = int(d.get("arrested") or 0) + int(d.get("pending_court_prev_ops") or 0)
+            total_out = (
+                int(d.get("given_bond") or 0)
+                + int(d.get("cautioned") or 0)
+                + int(d.get("taken_to_court_today_ops") or 0)
+                + int(d.get("taken_to_court_prev_lockup") or 0)
+                + int(d.get("pending_court_today_ops") or 0)
+            )
+            d["taken_to_court_total"] = int(d.get("taken_to_court_prev_lockup") or 0) + int(d.get("taken_to_court_today_ops") or 0)
+            d["balance_in"] = total_in
+            d["balance_out"] = total_out
+            d["balance_ok"] = (total_in == total_out)
+
+        matched_records.append(d)
+
+    freshness = _compute_unfiltered_freshness(db, ModelClass, current_user, region, norm_stn)
+    return {
+        "station": norm_stn,
+        "region": _resolve_region_for_station(norm_stn, region),
+        "domain": domain.strip().upper(),
+        "period": (period or "ALL").upper(),
+        "record_count": len(matched_records),
+        "freshness": freshness,
+        "records": matched_records,
+    }
+
+
 @router.post("/stats")
 def create_disruptive_stats(
     payload: SuspectStatsPayload,
@@ -1051,6 +1381,7 @@ def create_agric_summary(
         print(f"❌ [AGRICULTURAL_STATISTICS] Create error: {repr(e)}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Failed to save agricultural summary: {str(e)}")
+
 
 # ====================================================================
 # 4. TRAFFIC & ACCIDENTS STATISTICS (/api/v1/accidents)
@@ -1306,7 +1637,6 @@ def create_fire_stats(
         print(f"❌ [FIRE_STATISTICS] Create error: {repr(e)}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Failed to save fire statistics: {str(e)}")
-
 
 
 @router.put("/fires/{record_id}")

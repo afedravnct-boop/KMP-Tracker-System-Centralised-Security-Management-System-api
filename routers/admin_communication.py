@@ -557,20 +557,31 @@ def process_and_diagnose_client_glitch_bg(payload: GlitchTelemetryPayload, curre
         from routers.activity_logger import record_neon_activity
         record_neon_activity(
             logs_db=logs_db,
-            fnum=current_user_dict['fnum'],
+            fnum=current_user_dict.get("fnum") or "SYSTEM",
             action_type="DIAGNOSE_GLITCH",
             module="FRONTEND_TELEMETRY",
             target_id=payload.current_page,
-            changes_summary=f"Automated AI crash diagnostic generated for page [{payload.current_page}] and routed to High Command via database and email."
+            changes_summary=(
+                f"Automated AI crash diagnostic generated for page [{payload.current_page}] "
+                f"and routed to High Command via database and email."
+            ),
         )
 
     except Exception as e:
-        db.rollback()
-        logs_db.rollback()
+        for sess in (db, logs_db):
+            if sess is not None:
+                try:
+                    sess.rollback()
+                except Exception:
+                    pass
         print(f"🚨 Background Authenticated Glitch Processor Failed: {str(e)}")
     finally:
-        db.close()
-        logs_db.close()
+        for sess in (db, logs_db):
+            if sess is not None:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
 
 @router.post("/communications/diagnose-glitch")
 @router.post("/Admin_Communication/diagnose-glitch")

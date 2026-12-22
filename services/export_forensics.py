@@ -15,6 +15,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from openpyxl.packaging.core import DocumentProperties
 from openpyxl.xml.functions import fromstring, tostring
 
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+from app import models
 from app.core import security
 
 try:
@@ -252,6 +255,375 @@ def seal_and_lock_xlsx(
 
     os.replace(tmp_path, xlsx_path)
     return export_id, content_sha256, seal_hmac
+
+
+# ====================================================================
+# EXPORT PROVENANCE LEDGER, SIGNED ZIP COMMENT & AUTO-UNLOCK ENGINE
+# ====================================================================
+def _format_eat_timestamp(ts: Any) -> str:
+    if isinstance(ts, datetime):
+        return ts.strftime("%d %b %Y at %H:%M:%S EAT")
+    text_val = str(ts or "").strip()
+    if not text_val:
+        return "UNKNOWN DATE"
+    return text_val if "EAT" in text_val.upper() else f"{text_val} EAT"
+
+
+def _build_confirmatory_statement(
+    doc_name: str,
+    exporter_fnum: str,
+    exporter_name: str,
+    exporter_station: Optional[str],
+    exporter_region: Optional[str],
+    export_path: str,
+    exported_at: str,
+    source_tag: str = "CONFIRMED SYSTEM ORIGIN",
+) -> str:
+    unit_parts = [p for p in [exporter_station, exporter_region] if p]
+    unit_clause = f", {' / '.join(unit_parts)}" if unit_parts else ""
+    return (
+        f"{source_tag}: This document ({doc_name}) has been verified and found to have been "
+        f"downloaded from the KMP Centralised Security Data Management System through the "
+        f"account of {exporter_name} (F/No: {exporter_fnum}{unit_clause}) via {export_path} "
+        f"on {exported_at}."
+    )
+
+
+def build_signed_zip_comment(
+    current_user: models.Users,
+    inner_filename: str,
+    inner_sha256: str,
+    export_module: str,
+    export_path: str,
+    exported_at_eat: str,
+) -> bytes:
+    """
+    Produces a compact HMAC-signed ZIP archive comment (readable before decryption)
+    so authorized inspectors can auto-unlock and trace KMP AES-256 ZIP exports even
+    years later or after database archival.
+    """
+    claims = {
+        "system": "KMP-CSDMS",
+        "fnum": str(getattr(current_user, "fnum", "") or "").strip().upper(),
+        "rank": str(getattr(current_user, "rank", "") or "").strip().upper(),
+        "name": str(getattr(current_user, "name", "") or "").strip().upper(),
+        "station": str(getattr(current_user, "station", "") or "").strip().upper(),
+        "region": str(getattr(current_user, "region", "") or "").strip().upper(),
+        "inner_filename": inner_filename,
+        "inner_sha256": inner_sha256,
+        "export_module": export_module,
+        "export_path": export_path,
+        "exported_at_eat": exported_at_eat,
+    }
+    envelope = {"claims": claims, "hmac_sha256": _compute_hmac(claims)}
+    return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _extract_signed_zip_comment(file_bytes: bytes) -> Optional[Dict[str, Any]]:
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes), "r") as zf:
+            raw_comment = zf.comment
+        if not raw_comment:
+            return None
+        envelope = json.loads(raw_comment.decode("utf-8", errors="strict"))
+        claims = envelope.get("claims")
+        provided_hmac = str(envelope.get("hmac_sha256") or "").strip().lower()
+        if not isinstance(claims, dict) or not provided_hmac:
+            return None
+        expected_hmac = _compute_hmac(claims).lower()
+        if not hmac.compare_digest(provided_hmac, expected_hmac):
+            return None
+        return claims
+    except Exception:
+        return None
+
+
+def record_export_provenance(
+    db: Session,
+    current_user: models.Users,
+    inner_bytes: bytes,
+    inner_filename: str,
+    export_module: str,
+    export_path: str,
+    outer_bytes: Optional[bytes] = None,
+    archive_filename: Optional[str] = None,
+) -> Optional[Any]:
+    """
+    Persists a cryptographic export provenance record in `export_forensic_ledger`
+    so the Forensic Verifier can auto-unlock AES-256 ZIPs and trace downloads back
+    to the exact officer account, export route, date, and time.
+    """
+    LedgerModel = getattr(models, "ExportForensicLedger", None)
+    if LedgerModel is None or db is None:
+        return None
+
+    inner_sha = hashlib.sha256(inner_bytes).hexdigest()
+    outer_sha = hashlib.sha256(outer_bytes).hexdigest() if outer_bytes else None
+    fnum = str(getattr(current_user, "fnum", "") or "UNKNOWN").strip().upper()
+    seal_hmac = _compute_hmac({
+        "inner_sha256": inner_sha,
+        "outer_sha256": outer_sha or "",
+        "fnum": fnum,
+        "export_path": export_path,
+    })
+
+    try:
+        row = LedgerModel(
+            outer_sha256=outer_sha,
+            inner_sha256=inner_sha,
+            archive_filename=archive_filename,
+            inner_filename=inner_filename,
+            exporter_fnum=fnum,
+            exporter_rank=getattr(current_user, "rank", None),
+            exporter_name=getattr(current_user, "name", None),
+            exporter_station=getattr(current_user, "station", None),
+            exporter_region=getattr(current_user, "region", None),
+            export_module=export_module,
+            export_path=export_path,
+            seal_hmac=seal_hmac,
+        )
+        db.add(row)
+        db.commit()
+        return row
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        print(f"⚠️ Export Provenance Ledger write skipped: {exc}")
+        return None
+
+
+def _lookup_ledger_by_sha(db: Optional[Session], sha_hex: str) -> Optional[Any]:
+    LedgerModel = getattr(models, "ExportForensicLedger", None)
+    if LedgerModel is None or db is None or not sha_hex:
+        return None
+    try:
+        return (
+            db.query(LedgerModel)
+            .filter(
+                (LedgerModel.outer_sha256 == sha_hex)
+                | (LedgerModel.inner_sha256 == sha_hex)
+            )
+            .order_by(LedgerModel.id.desc())
+            .first()
+        )
+    except Exception:
+        return None
+
+
+def _provenance_from_ledger(ledger: Any, supplied_password: str, match_source: str) -> Dict[str, Any]:
+    ts_str = _format_eat_timestamp(getattr(ledger, "exported_at", None))
+    officer_sig = " ".join(
+        p for p in [getattr(ledger, "exporter_rank", None), getattr(ledger, "exporter_name", None)] if p
+    ).strip() or getattr(ledger, "exporter_fnum", "UNKNOWN")
+    fnum = str(getattr(ledger, "exporter_fnum", "") or "").strip().upper()
+    station = getattr(ledger, "exporter_station", None)
+    region = getattr(ledger, "exporter_region", None)
+    export_path = getattr(ledger, "export_path", None) or getattr(ledger, "export_module", "SYSTEM_EXPORT")
+    doc_name = getattr(ledger, "inner_filename", None) or getattr(ledger, "archive_filename", None) or "Document"
+
+    return {
+        "matched": True,
+        "match_source": match_source,
+        "auto_password": fnum,
+        "auto_unlocked": not bool(supplied_password),
+        "exporter_fnum": fnum,
+        "exporter_name": officer_sig,
+        "exporter_station": station,
+        "exporter_region": region,
+        "export_module": getattr(ledger, "export_module", None),
+        "export_path": export_path,
+        "exported_at": ts_str,
+        "confirmatory_statement": _build_confirmatory_statement(
+            doc_name=doc_name,
+            exporter_fnum=fnum,
+            exporter_name=officer_sig,
+            exporter_station=station,
+            exporter_region=region,
+            export_path=export_path,
+            exported_at=ts_str,
+            source_tag="CONFIRMED SYSTEM ORIGIN",
+        ),
+    }
+
+
+def _provenance_from_kmp_seal(seal: Dict[str, Any], doc_name: str, supplied_password: str) -> Optional[Dict[str, Any]]:
+    downloader = seal.get("original_downloader") or {}
+    fnum = str(downloader.get("fnum") or "").strip().upper()
+    if not fnum:
+        return None
+    officer_sig = " ".join(p for p in [downloader.get("rank"), downloader.get("name")] if p).strip() or fnum
+    station = downloader.get("station")
+    region = downloader.get("region")
+    ts_str = _format_eat_timestamp(seal.get("exported_at_eat"))
+    export_path = seal.get("export_name") or seal.get("export_id") or "KMP_CSDMS_SEALED_EXPORT"
+
+    return {
+        "matched": True,
+        "match_source": "CRYPTOGRAPHIC_KMP_SEAL",
+        "auto_password": fnum,
+        "auto_unlocked": not bool(supplied_password),
+        "exporter_fnum": fnum,
+        "exporter_name": officer_sig,
+        "exporter_station": station,
+        "exporter_region": region,
+        "export_module": "KMP_SEALED_EXPORT",
+        "export_path": export_path,
+        "exported_at": ts_str,
+        "confirmatory_statement": _build_confirmatory_statement(
+            doc_name=doc_name,
+            exporter_fnum=fnum,
+            exporter_name=officer_sig,
+            exporter_station=station,
+            exporter_region=region,
+            export_path=export_path,
+            exported_at=ts_str,
+            source_tag="CONFIRMED VIA KMP CRYPTOGRAPHIC SEAL",
+        ),
+    }
+
+
+def resolve_provenance_and_password(
+    db: Optional[Session],
+    logs_db: Optional[Session],
+    uploaded_bytes: bytes,
+    uploaded_filename: str,
+    supplied_password: str = "",
+) -> Dict[str, Any]:
+    """
+    Traces a .zip or raw document back to:
+      1. `ExportForensicLedger` (exact SHA-256 match on outer ZIP or inner document),
+      2. HMAC-signed ZIP archive comment (readable prior to AES-256 decryption),
+      3. `Activity_Logs` fallback (for historical exports created before the ledger).
+    Returns candidate password (`exporter_fnum`) and official confirmatory statement.
+    """
+    clean_pwd = (supplied_password or "").strip()
+    clean_name = os.path.basename((uploaded_filename or "").replace("\\", "/")).strip()
+    file_sha = hashlib.sha256(uploaded_bytes or b"").hexdigest()
+
+    # 1. Exact cryptographic match in ExportForensicLedger
+    ledger = _lookup_ledger_by_sha(db, file_sha)
+    if ledger:
+        return _provenance_from_ledger(ledger, clean_pwd, "EXPORT_FORENSIC_LEDGER")
+
+    # 2. HMAC-signed ZIP comment (works even if DB record was archived/pruned)
+    if uploaded_bytes and (uploaded_bytes[:4] in ZIP_MAGICS or zipfile.is_zipfile(io.BytesIO(uploaded_bytes))):
+        zip_claims = _extract_signed_zip_comment(uploaded_bytes)
+        if zip_claims and zip_claims.get("fnum"):
+            fnum = str(zip_claims["fnum"]).strip().upper()
+            officer_sig = " ".join(p for p in [zip_claims.get("rank"), zip_claims.get("name")] if p).strip() or fnum
+            station = zip_claims.get("station") or None
+            region = zip_claims.get("region") or None
+            export_path = zip_claims.get("export_path") or zip_claims.get("export_module") or "KMP_ZIP_EXPORT"
+            ts_str = _format_eat_timestamp(zip_claims.get("exported_at_eat"))
+            doc_name = zip_claims.get("inner_filename") or clean_name or "Archive"
+            return {
+                "matched": True,
+                "match_source": "SIGNED_ZIP_COMMENT",
+                "auto_password": fnum,
+                "auto_unlocked": not bool(clean_pwd),
+                "exporter_fnum": fnum,
+                "exporter_name": officer_sig,
+                "exporter_station": station,
+                "exporter_region": region,
+                "export_module": zip_claims.get("export_module"),
+                "export_path": export_path,
+                "exported_at": ts_str,
+                "confirmatory_statement": _build_confirmatory_statement(
+                    doc_name=doc_name,
+                    exporter_fnum=fnum,
+                    exporter_name=officer_sig,
+                    exporter_station=station,
+                    exporter_region=region,
+                    export_path=export_path,
+                    exported_at=ts_str,
+                    source_tag="CONFIRMED SYSTEM ORIGIN",
+                ),
+            }
+
+    # 3. Fallback for historical exports: match filename or SD Ref in Activity_Logs
+    if logs_db is not None and clean_name:
+        try:
+            stem = os.path.splitext(clean_name)[0]
+            sd_match = re.search(r"SD[_\s-]*REF[_\s-]*(\d+[_\s/-]+\d+[_\s/-]+\d+)", stem, flags=re.IGNORECASE)
+            search_tokens = [clean_name, stem]
+            if sd_match:
+                raw_sd = sd_match.group(1)
+                search_tokens.append(raw_sd.replace("_", "/"))
+                search_tokens.append(raw_sd)
+
+            log_match = None
+            for tok in search_tokens:
+                if not tok or len(tok) < 5:
+                    continue
+                log_match = (
+                    logs_db.query(models.Activity_Logs)
+                    .filter(
+                        models.Activity_Logs.details.ilike(f"%{tok}%"),
+                        models.Activity_Logs.fnum.isnot(None),
+                        func.upper(models.Activity_Logs.fnum).notin_(["SYSTEM", "SYSTEM_AUTO"]),
+                    )
+                    .order_by(models.Activity_Logs.id.desc())
+                    .first()
+                )
+                if log_match:
+                    break
+
+            if log_match and log_match.fnum:
+                fnum = str(log_match.fnum).strip().upper()
+                exporter = None
+                if db is not None:
+                    exporter = (
+                        db.query(models.Users)
+                        .filter(func.trim(func.upper(models.Users.fnum)) == fnum)
+                        .first()
+                    )
+                officer_sig = (
+                    f"{getattr(exporter, 'rank', '') or ''} {getattr(exporter, 'name', '') or ''}".strip()
+                    if exporter
+                    else fnum
+                )
+                station = getattr(exporter, "station", None)
+                region = getattr(exporter, "region", None)
+                ts_str = _format_eat_timestamp(log_match.created_at)
+
+                route_match = re.search(r"Route:\s*([^\s|]+)", str(log_match.details or ""))
+                export_path = route_match.group(1) if route_match else (log_match.module or "AUDIT_TRAIL_MATCH")
+
+                return {
+                    "matched": True,
+                    "match_source": "AUDIT_LOG_TRAIL",
+                    "auto_password": fnum,
+                    "auto_unlocked": not bool(clean_pwd),
+                    "exporter_fnum": fnum,
+                    "exporter_name": officer_sig,
+                    "exporter_station": station,
+                    "exporter_region": region,
+                    "export_module": log_match.module,
+                    "export_path": export_path,
+                    "exported_at": ts_str,
+                    "confirmatory_statement": _build_confirmatory_statement(
+                        doc_name=clean_name,
+                        exporter_fnum=fnum,
+                        exporter_name=officer_sig,
+                        exporter_station=station,
+                        exporter_region=region,
+                        export_path=export_path,
+                        exported_at=ts_str,
+                        source_tag="CONFIRMED VIA AUDIT TRAIL",
+                    ),
+                }
+        except Exception as exc:
+            print(f"⚠️ Provenance audit-log lookup warning: {exc}")
+
+    return {
+        "matched": False,
+        "match_source": None,
+        "auto_password": clean_pwd or None,
+        "auto_unlocked": False,
+        "confirmatory_statement": None,
+    }
 
 
 # ====================================================================
@@ -1097,15 +1469,18 @@ def verify_document_integrity(
     zip_password: str = "",
     _depth: int = 0,
     _archive_prefix: str = "",
+    db: Optional[Session] = None,
+    logs_db: Optional[Session] = None,
 ) -> Dict[str, Any]:
     """
     Universal KMP-CSDMS Forensic Verifier for ALL document versions and zipped folders:
       1. Identifies true format from raw bytes & container internals (ignoring spoofed extensions).
       2. Flags deliberate extension mismatches (e.g. PDF/PPTX/XLSX/ZIP renamed to .docx),
          double extensions, VBA macros, encryption, and disguised executables.
-      3. Runs KMP-CSDMS HMAC-SHA256 metadata & worksheet integrity verification on any Excel
-         OOXML workbook—whether uploaded directly, masqueraded under another extension, or
-         packed inside a plain or AES-256 encrypted ZIP archive.
+      3. Auto-unlocks KMP AES-256 encrypted ZIPs using the downloading officer's Force Number
+         resolved from ExportForensicLedger, signed ZIP comments, or Activity_Logs.
+      4. Runs KMP-CSDMS HMAC-SHA256 metadata & worksheet integrity verification and attaches
+         an official `provenance_trace` confirmatory statement tracing the export back to the system.
     """
     has_filename = bool(filename and filename.strip())
     clean_name = os.path.basename((filename or "").replace("\\", "/")) if has_filename else ""
@@ -1138,7 +1513,22 @@ def verify_document_integrity(
             "archive_summary": None,
             "archive_entries": [],
             "kmp_seal_report": None,
+            "provenance_trace": None,
         }
+
+    # Resolve export provenance & auto-unlock password on top-level call
+    provenance_trace: Optional[Dict[str, Any]] = None
+    effective_zip_password = (zip_password or "").strip()
+    if _depth == 0:
+        provenance_trace = resolve_provenance_and_password(
+            db=db,
+            logs_db=logs_db,
+            uploaded_bytes=file_bytes,
+            uploaded_filename=clean_name,
+            supplied_password=effective_zip_password,
+        )
+        if not effective_zip_password and provenance_trace.get("auto_password"):
+            effective_zip_password = str(provenance_trace["auto_password"]).strip()
 
     header = file_bytes[:1024]
 
@@ -1153,7 +1543,7 @@ def verify_document_integrity(
     elif header.startswith(ZIP_MAGICS) or zipfile.is_zipfile(io.BytesIO(file_bytes)):
         info = _inspect_zip_container(
             raw_bytes=file_bytes,
-            zip_password=zip_password,
+            zip_password=effective_zip_password,
             depth=_depth,
             archive_prefix=_archive_prefix,
         )
@@ -1244,6 +1634,31 @@ def verify_document_integrity(
     if det_fmt in EXCEL_OOXML_FORMATS:
         kmp_seal_report = _verify_kmp_xlsx_seal(file_bytes)
 
+    # 2b. Enrich provenance from KMP seal or inner archive members if top-level ledger didn't match
+    if _depth == 0 and (not provenance_trace or not provenance_trace.get("matched")):
+        if kmp_seal_report and kmp_seal_report.get("original_downloader"):
+            seal_prov = _provenance_from_kmp_seal(kmp_seal_report, clean_name or "Workbook", zip_password)
+            if seal_prov:
+                provenance_trace = seal_prov
+        elif archive_entries:
+            for entry in archive_entries:
+                inner_sha = entry.get("sha256")
+                if inner_sha:
+                    inner_ledger = _lookup_ledger_by_sha(db, inner_sha)
+                    if inner_ledger:
+                        provenance_trace = _provenance_from_ledger(
+                            inner_ledger, zip_password, "EXPORT_FORENSIC_LEDGER_INNER"
+                        )
+                        break
+                entry_seal = entry.get("kmp_seal_report")
+                if entry_seal and entry_seal.get("original_downloader"):
+                    seal_prov = _provenance_from_kmp_seal(
+                        entry_seal, entry.get("filename") or clean_name or "Document", zip_password
+                    )
+                    if seal_prov:
+                        provenance_trace = seal_prov
+                        break
+
     # 3. Synthesize top-level verdict & backward-compatible response fields
     is_authentic_export = False
     metadata_status = "INSPECTED_NON_KMP_DOCUMENT"
@@ -1257,7 +1672,6 @@ def verify_document_integrity(
 
         if kmp_seal_report.get("is_authentic_system_export"):
             if spoofing_detected:
-                # Authentic KMP export bytes, but someone renamed the file extension
                 is_authentic_export = False
                 verdict = "AUTHENTIC_EXPORT_EXTENSION_SPOOFED"
                 severity = _max_severity(severity, "HIGH")
@@ -1346,6 +1760,7 @@ def verify_document_integrity(
         "archive_summary": archive_summary,
         "archive_entries": archive_entries,
         "kmp_seal_report": kmp_seal_report,
+        "provenance_trace": provenance_trace,
     }
 
     # Merge KMP seal fields at top level for 100% backward compatibility with existing UI

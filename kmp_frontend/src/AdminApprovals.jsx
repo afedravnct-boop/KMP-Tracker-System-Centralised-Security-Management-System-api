@@ -437,7 +437,10 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
     ? (hasDefaultEru || Boolean(userPerms[key]))
     : key === 'interop_revoked'
       ? Boolean(userPerms[key])
-      : (userPerms[key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(user.role) || Boolean(userPerms[key])) : false);
+      : isColdArchiveCol
+        ? canAccessColdArchive(user)
+        : (userPerms[key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(user.role) || Boolean(userPerms[key])) : false);
+
 
   const lockInfo = clearanceLocks[key];
   const isLockedByApex = (lockInfo && lockInfo.revoked_by_fnum?.includes("A/2408")) || isColdArchiveLocked;
@@ -486,7 +489,17 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
                       <span className={isChecked ? 'text-emerald-700 font-bold' : 'text-slate-400 font-medium'}>
                         {hasDefaultEru ? 'EXPRESS DEFAULT' : isChecked ? 'GRANTED' : 'REVOKED'}
                       </span>
-                      {isLockedByApex && <Lock size={10} className="text-red-600" title="Locked by A/2408" />}
+                      {isLockedByApex && (
+                        <Lock
+                          size={10}
+                          className="text-red-600"
+                          title={
+                            isColdArchiveLocked
+                              ? "Locked by Super Admin — only Super Admin can reinstate"
+                              : "Locked by A/2408"
+                          }
+                        />
+                      )}
                     </div>
                   </div>
                 );
@@ -1316,9 +1329,10 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
     const canManageEru = canGrantEru999Clearance(currentUser);
     CLEARANCE_MATRIX_COLS.forEach(col => {
       if (col.key === 'acc_eru_999' && (!canManageEru || hasDefaultEru999Access(targetUser))) return;
-      if (col.interopOnly) return; // Never bulk-toggle Interop or interop_revoked via Check All
+      if (col.interopOnly || col.key === 'acc_cold_archive') return;
       newPermissions[col.key] = setAllToTrue;
     });
+
 
     setAllSystemUsers(prev => prev.map(u => u.fnum === cleanFnum ? { ...u, permissions: newPermissions } : u));
 
@@ -1336,14 +1350,16 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
       return alert("SECURITY RESTRICTION: Only Super Admin, KMP Commander, or KMP CID can manage Interoperability.");
     }
 
+    const isColdArchiveKey = permissionKey === 'acc_cold_archive';
     const eligibleFnums = allSystemUsers
       .filter((u) => {
         const uRole = (u.role || '').toUpperCase();
         if (uRole === 'SUPER_ADMIN' || uRole === 'ASSISTANT_SUPER_ADMIN') return false;
-        if (isInteropKey && isChargeOfficeAccount(u)) return false;
+        if ((isInteropKey || isColdArchiveKey) && isChargeOfficeAccount(u)) return false;
         return true;
       })
       .map((u) => u.fnum);
+
 
     if (eligibleFnums.length === 0) return;
 
@@ -1369,17 +1385,30 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
     const targetUser = allSystemUsers.find(u => u.fnum === cleanFnum);
     if (!targetUser || !canControlTargetUser(targetUser)) return;
 
-    let updatedPermissions = { ...(targetUser.permissions || {}) };
-    updatedPermissions[permissionKey] = value;
-    
-    targetUser.permissions = updatedPermissions;
-    setAllSystemUsers([...allSystemUsers]);
+    const updatedPermissions = { ...(targetUser.permissions || {}), [permissionKey]: value };
+
+    setAllSystemUsers(prev =>
+      prev.map(u => (u.fnum === cleanFnum ? { ...u, permissions: updatedPermissions } : u))
+    );
 
     try {
-      await authFetch(`/api/v1/admin/users/${encodeURIComponent(cleanFnum.trim())}/access`, {
-        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ role: targetUser.role, permissions: updatedPermissions })
+      const res = await authFetch(`/api/v1/admin/users/${encodeURIComponent(cleanFnum.trim())}/access`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role: targetUser.role, permissions: updatedPermissions })
       });
-    } catch (err) { alert(`Permission Update Failed: ${err.message}`); fetchAllSystemUsers(); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+
+      if (data.permissions) {
+        setAllSystemUsers(prev =>
+          prev.map(u => (u.fnum === cleanFnum ? { ...u, permissions: data.permissions } : u))
+        );
+      }
+    } catch (err) {
+      alert(`Permission Update Failed: ${err.message}`);
+      fetchAllSystemUsers();
+    }
   };
 
   const handleRoleTierChange = async (fnum, newRole) => {
@@ -2035,6 +2064,7 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                           const p = u.permissions || {};
                           if (col.key === 'acc_eru_999') return hasDefaultEru999Access(u) || Boolean(p[col.key]);
                           if (col.key === 'interop_revoked') return Boolean(p[col.key]);
+                          if (col.key === 'acc_cold_archive') return canAccessColdArchive(u);
                           return p[col.key] !== false && (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key]));
                         });
 
@@ -2153,13 +2183,15 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                               ? (hasDefaultEru || Boolean(p[col.key]))
                               : col.key === 'interop_revoked'
                                 ? Boolean(p[col.key])
-                                : (p[col.key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key])) : false);
+                                : isColdArchiveCol
+                                  ? canAccessColdArchive(u)
+                                  : (p[col.key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(u.role) || Boolean(p[col.key])) : false);
 
                             return (
                               <td key={idx} className="p-2 text-center border-l border-slate-100 dark:border-slate-800 w-20 min-w-[80px]">
-                                <input 
-                                  type="checkbox" 
-                                  checked={isColChecked} 
+                                <input
+                                  type="checkbox"
+                                  checked={isColChecked}
                                   disabled={isDisabled}
                                   title={
                                     isColdArchiveLocked
@@ -2168,8 +2200,8 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                                         ? 'Express Default 999 ERU Access'
                                         : col.label
                                   }
-                                  onChange={e => handleGranularPermissionChange(u.fnum, col.key, e.target.checked)} 
-                                  className={`w-3.5 h-3.5 rounded ${isDisabled ? 'opacity-30 cursor-not-allowed' : 'cursor-pointer'} accent-blue-600`} 
+                                  onChange={e => handleGranularPermissionChange(u.fnum, col.key, e.target.checked)}
+                                  className={`w-3.5 h-3.5 rounded ${isDisabled ? 'opacity-30 cursor-not-allowed' : 'cursor-pointer'} accent-blue-600`}
                                 />
                               </td>
                             );
