@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { 
   Shield, CheckCircle, AlertTriangle, X, Lock, Unlock, 
   Users, RefreshCw, KeyRound, UserCheck, FileText, Globe, CheckSquare, Square, Loader2, 
-  Eye, XCircle, UserPlus, Camera, Filter, ArrowRight, Power, Search, Award, Trash2, Clock, Send, History, Activity
+  Eye, XCircle, UserPlus, Camera, Filter, ArrowRight, Power, Search, Award, Trash2, Clock, Send, History, Activity, Archive
 } from 'lucide-react';
 import { stripHtmlTags } from "./helpers";
 import { authFetch, hasValidSession } from './api';
@@ -11,7 +11,7 @@ import { authFetch, hasValidSession } from './api';
 import AuditLogDossierModal from './AuditLogDossierModal';
 import AccountActivityHistoryTab from './AccountActivityHistoryTab';
 import ExportIntegrityVerifier from './components/ExportIntegrityVerifier';
-
+import ColdArchiveVault from './components/ColdArchiveVault';
 
 import { 
   HRModificationModal, LockdownMatrixModal, RevocationModal, ToggleSwitch 
@@ -112,6 +112,44 @@ const canAccessExportForensics = (user) => {
   return false;
 };
 
+const isColdArchiveLockedBySuperAdmin = (user) => {
+  if (!user) return false;
+  const p = user.permissions || {};
+  if (p.cold_archive_revoked_by_super_admin === true) return true;
+  const lockInfo = p._clearance_locks?.acc_cold_archive;
+  if (!lockInfo) return false;
+  const revokerRole = stripHtmlTags(lockInfo.revoked_by_role || '').trim().toUpperCase();
+  const revokerFnum = stripHtmlTags(lockInfo.revoked_by_fnum || '').trim().toUpperCase();
+  return revokerRole === 'SUPER_ADMIN' || revokerFnum.includes('A/2408');
+};
+
+const canAccessColdArchive = (user) => {
+  if (!user || isChargeOfficeAccount(user)) return false;
+  const role = stripHtmlTags(user.role || '').trim().toUpperCase();
+  const pos = stripHtmlTags(user.position || '').trim().toUpperCase();
+  const fnum = stripHtmlTags(user.fnum || '').trim().toUpperCase();
+  const p = user.permissions || {};
+
+  const isSA = role === 'SUPER_ADMIN' || pos.includes('SUPER ADMIN') || fnum.includes('A/2408');
+  if (isColdArchiveLockedBySuperAdmin(user) && !isSA) return false;
+  if (isSA || role === 'ASSISTANT_SUPER_ADMIN' || pos.includes('ASSISTANT SUPER ADMIN')) return true;
+
+  const topTierRoles = [
+    'REGIONAL_ADMIN', 'RPC', 'DEPUTY_RPC', 'ADMIN_KMP',
+    'KMP_ADMIN', 'KMP_COMMANDER', 'DEPUTY_KMP_COMMANDER'
+  ];
+  const topTierMarkers = [
+    'REGIONAL ADMIN', 'RPC', 'DEPUTY RPC', 'KMP ADMIN', 'ADMIN KMP',
+    'DEPUTY KMP COMMANDER', 'DRP KMP COMDR', 'KMP COMDR', 'KMP COMD',
+    'KMP COMMANDER', 'KMP CID', 'DATA OFFICER KMP CID'
+  ];
+
+  if (topTierRoles.includes(role) || topTierMarkers.some((m) => pos.includes(m))) {
+    return p.acc_cold_archive !== false;
+  }
+
+  return p.acc_cold_archive === true;
+};
 
 const SignupDossierModal = ({ user, onClose, isProcessingAction, handleRejectUser, handleApproveUser, handleRegrantAccess, handlePermanentDelete, isSuperAdmin, isReadOnlyObserver }) => {
   if (!user) return null;
@@ -313,9 +351,12 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
   const targetIsChargeOffice = isChargeOfficeAccount(user);
   const isInteropRevoked = Boolean(userPerms.interop_revoked);
 
-
   const handleToggleBox = (permKey, currentVal) => {
     const lockInfo = clearanceLocks[permKey];
+    if (permKey === 'acc_cold_archive' && isColdArchiveLockedBySuperAdmin(user) && !isPrincipalSuperAdmin) {
+      alert("Security Restriction: Cold Archive clearance was revoked by Super Admin. Only Super Admin can reinstate it.");
+      return;
+    }
     if (lockInfo && lockInfo.revoked_by_fnum?.includes("A/2408") && !isPrincipalSuperAdmin) {
       alert("Security Restriction: This clearance was revoked by Principal Super Admin A/2408. Only A/2408 can reinstate it.");
       return;
@@ -389,6 +430,8 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
   const isInteropCol = key === 'acc_interop' || key === 'interop_revoked';
   const hasDefaultEru = isEruCol && hasDefaultEru999Access(user);
   const canManageEru = canGrantEru999Clearance(currentUser);
+  const isColdArchiveCol = key === 'acc_cold_archive';
+  const isColdArchiveLocked = isColdArchiveCol && isColdArchiveLockedBySuperAdmin(user);
 
   const isChecked = isEruCol
     ? (hasDefaultEru || Boolean(userPerms[key]))
@@ -397,7 +440,7 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
       : (userPerms[key] !== false ? (['SUPER_ADMIN', 'ADMIN'].includes(user.role) || Boolean(userPerms[key])) : false);
 
   const lockInfo = clearanceLocks[key];
-  const isLockedByApex = lockInfo && lockInfo.revoked_by_fnum?.includes("A/2408");
+  const isLockedByApex = (lockInfo && lockInfo.revoked_by_fnum?.includes("A/2408")) || isColdArchiveLocked;
 
   const isSelf = user.fnum === currentUser?.fnum;
   const isObserverCol = key === 'global_observer';
@@ -411,7 +454,9 @@ const UserClearanceDossierModal = ({ user, onClose, currentUser, onUpdatePermiss
     (isOpenCol && !isPrincipalSuperAdmin) ||
     (isAiHrCol && !isHighCommandAiController) ||
     (isEruCol && !canManageEru) ||
-    (isInteropCol && (!canManageInterop || targetIsChargeOffice));
+    (isInteropCol && (!canManageInterop || targetIsChargeOffice)) ||
+    (isColdArchiveLocked && !isPrincipalSuperAdmin) ||
+    (isColdArchiveCol && targetIsChargeOffice);
 
                 return (
                   <div 
@@ -837,6 +882,11 @@ const AdminApprovals = ({ currentUser, canViewGlobal = false, setCurrentPage, in
 
   const canViewForensicVerifier = useMemo(
     () => canAccessExportForensics(currentUser),
+    [currentUser]
+  );
+
+  const canViewColdArchive = useMemo(
+    () => canAccessColdArchive(currentUser),
     [currentUser]
   );
 
@@ -1505,8 +1555,10 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
       'logs': 'System Audit Logs',
       'account-activity': 'Individual Account Activity Trail',
       'forensics': 'Universal Document & Export Forensic Verifier',
-      'resets': 'Password Reset Queue'
+      'cold-archive': 'Cold Archive & 5-Year Retrieval Vault',
+      'resets': 'Password Reset Queue',
     };
+
 
     authFetch('/api/v1/activity-logs', {
       method: 'POST',
@@ -1774,7 +1826,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
   </button>
 )}
 
-
           {isPrincipalSuperAdmin && !isReadOnlyObserver && (
             <button
               type="button"
@@ -1793,7 +1844,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
           )}
         </div>
       </div>
-
 
       <div className="flex border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 rounded-t-xl shadow-sm overflow-x-auto custom-scrollbar">
         <button
@@ -1879,6 +1929,20 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
             }`}
           >
             <Shield className="w-3.5 h-3.5 shrink-0" /> Forensic Verifier
+          </button>
+        )}
+
+        {canViewColdArchive && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('cold-archive')}
+            className={`flex-1 py-2.5 px-3 text-[11px] uppercase tracking-wide font-extrabold flex items-center justify-center gap-1.5 transition-all whitespace-nowrap cursor-pointer ${
+              activeTab === 'cold-archive'
+                ? 'bg-slate-50 dark:bg-slate-800 border-b-[3px] border-amber-500 text-amber-700 dark:text-amber-400 shadow-inner'
+                : 'text-slate-500 dark:text-slate-400 hover:bg-slate-50/50 dark:hover:bg-slate-800/50'
+            }`}
+          >
+            <Archive className="w-3.5 h-3.5 shrink-0" /> Cold Archive
           </button>
         )}
 
@@ -2068,6 +2132,8 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                             const isAiHrCol = col.key === 'ai_hr_access' || col.key === 'ai_hr_confidential';
                             const isEruCol = col.key === 'acc_eru_999';
                             const isInteropCol = Boolean(col.interopOnly);
+                            const isColdArchiveCol = col.key === 'acc_cold_archive';
+                            const isColdArchiveLocked = isColdArchiveCol && isColdArchiveLockedBySuperAdmin(u);
                             const hasDefaultEru = isEruCol && hasDefaultEru999Access(u);
                             const canManageEru = canGrantEru999Clearance(currentUser);
                             const isMutuallyDisabled = (isObserverCol && Boolean(p.global_open)) || (isOpenCol && Boolean(p.global_observer));
@@ -2080,7 +2146,9 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                               (isOpenCol && !isSuperAdmin) ||
                               (isAiHrCol && !isHighCommandAiController) ||
                               (isEruCol && !canManageEru) ||
-                              (isInteropCol && (!canManageInterop || isChargeOfficeAccount(u)));
+                              (isInteropCol && (!canManageInterop || isChargeOfficeAccount(u))) ||
+                              (isColdArchiveLocked && !isPrincipalSuperAdmin) ||
+                              (isColdArchiveCol && isChargeOfficeAccount(u));
                             const isColChecked = isEruCol
                               ? (hasDefaultEru || Boolean(p[col.key]))
                               : col.key === 'interop_revoked'
@@ -2093,7 +2161,13 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
                                   type="checkbox" 
                                   checked={isColChecked} 
                                   disabled={isDisabled}
-                                  title={hasDefaultEru ? 'Express Default 999 ERU Access' : col.label}
+                                  title={
+                                    isColdArchiveLocked
+                                      ? 'Locked by Super Admin — only Super Admin can reinstate'
+                                      : hasDefaultEru
+                                        ? 'Express Default 999 ERU Access'
+                                        : col.label
+                                  }
                                   onChange={e => handleGranularPermissionChange(u.fnum, col.key, e.target.checked)} 
                                   className={`w-3.5 h-3.5 rounded ${isDisabled ? 'opacity-30 cursor-not-allowed' : 'cursor-pointer'} accent-blue-600`} 
                                 />
@@ -2166,7 +2240,6 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
           )}
         </div>
       )}
-
 
       {activeTab === 'roster' && (
         <div className="bg-white dark:bg-slate-900 rounded-xl shadow-xs border border-slate-200 dark:border-slate-800 overflow-hidden w-full">
@@ -2317,6 +2390,10 @@ const handleRevokeInterop = useCallback(async (targetUser) => {
         <ExportIntegrityVerifier
           currentUser={currentUser}
         />
+      )}
+
+      {activeTab === 'cold-archive' && canViewColdArchive && (
+        <ColdArchiveVault currentUser={currentUser} />
       )}
 
       {activeTab === 'resets' && (

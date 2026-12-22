@@ -163,7 +163,8 @@ export const CLEARANCE_MATRIX_COLS = [
   { key: 'acc_exhibits', label: 'Impounded Fleet & Exhibits', color: 'emerald', bg: 'bg-emerald-50/50' },
   { key: 'acc_eru_999', label: '999 ERU' },
   { key: 'acc_interop', label: 'Interop Gateway', color: 'red', bg: 'bg-red-50/50', interopOnly: true },
-  { key: 'interop_revoked', label: 'Interop Revoked', color: 'red', bg: 'bg-red-100/60', interopOnly: true }
+  { key: 'interop_revoked', label: 'Interop Revoked', color: 'red', bg: 'bg-red-100/60', interopOnly: true },
+  { key: 'acc_cold_archive', label: 'Cold Archive' }
 ];
 
 // 🟢 Enforces Force/File Number first, followed by Rank and Name
