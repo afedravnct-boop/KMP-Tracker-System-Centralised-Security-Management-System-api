@@ -1,6 +1,7 @@
 # routers/activity_logger.py
 from contextvars import ContextVar
 from datetime import datetime
+from urllib.parse import unquote
 import asyncio
 import base64
 import json
@@ -21,8 +22,10 @@ _REQUEST_AUDIT_CTX: ContextVar[dict | None] = ContextVar("_REQUEST_AUDIT_CTX", d
 # Sensitive fields that must never appear in audit logs
 _REDACTED_KEYS = {
     "password", "new_password", "old_password", "confirm_password",
-    "hashed_password", "token", "access_token", "refresh_token",
-    "secret", "pin", "nin"
+    "hashed_password", "temporary_password", "archive_password",
+    "zip_password", "passphrase", "token", "access_token",
+    "refresh_token", "api_key", "authorization", "secret",
+    "pin", "otp", "nin"
 }
 
 # Operational fields automatically extracted into pipe-delimited forensic segments
@@ -36,6 +39,18 @@ _FORENSIC_ID_KEYS = [
     ("case_ref", "Case Ref"),
     ("exhibit_no", "Exhibit No"),
     ("serial_no", "Serial No"),
+    ("archive_id", "Archive ID"),
+    ("module", "Target Module"),
+    ("domain", "Domain"),
+    ("period_start", "Period Start"),
+    ("period_end", "Period End"),
+    ("delete_after_verify", "Prune Hot Rows"),
+    ("date", "Record Date"),
+    ("nature_of_accident", "Accident Nature"),
+    ("nature_of_fire", "Fire Nature"),
+    ("agric_crime_report", "Agric Item"),
+    ("perm_key", "Clearance Key"),
+    ("scope", "Control Scope"),
     ("suspect_name", "Suspect"),
     ("name", "Name"),
     ("rank", "Rank"),
@@ -171,9 +186,13 @@ def record_neon_activity(
         upper_module = str(module or "GENERAL").strip().upper().replace("-", "_")
         clean_fnum = str(fnum or "SYSTEM").strip().upper()
 
-        # Filter out noisy background polls
+        # Filter out noisy background polls and passive status probes
         target_str = str(target_id or "").lower()
-        if any(noise in target_str for noise in ["/ping", "/poll", "/notifications", "/unread", "/favicon.ico", "/users/online"]):
+        if any(noise in target_str for noise in [
+            "/ping", "/poll", "/notifications", "/unread", "/favicon.ico",
+            "/users/online", "/heartbeat", "/stats/freshness",
+            "/archive/access", "/kill-switch/status", "/db-query-status", "/lockdown/status"
+        ]):
             return
 
         details = changes_summary or f"Officer [{clean_fnum}] performed action '{upper_action}' on module '{upper_module}'."
@@ -198,18 +217,40 @@ def record_neon_activity(
 
 def _resolve_module_label(path_lower: str):
     """Maps API paths to clean (MODULE_CODE, human_label) pairs."""
+    if "verify-export" in path_lower or "forensic" in path_lower:
+        return "SECURITY_VAULT", "Export Forensic Verifier"
+    if "general-documents" in path_lower or "general-docs" in path_lower or "document-archive" in path_lower or "document_archive" in path_lower or "document" in path_lower or "reports_hub" in path_lower:
+        return "GENERAL_DOCUMENTS", "Documents & Reports"
+    if "nominal-roll" in path_lower or "nominal_roll" in path_lower or "/hr" in path_lower:
+        return "NOMINAL_ROLL", "Nominal Roll / HR"
+    if "/archive/" in path_lower or path_lower.endswith("/archive") or "cold-archive" in path_lower or "cold_archive" in path_lower:
+        return "COLD_ARCHIVE", "Cold Archive Vault"
+    if "case-statements" in path_lower or "case_statements" in path_lower:
+        return "CASE_STATEMENTS", "Case Statements"
     if "crime-reports" in path_lower or "crime" in path_lower or path_lower.endswith("/reports"):
         return "CRIME_REGISTRY", "Crime Registry"
-    if "general-documents" in path_lower or "general-docs" in path_lower or "document" in path_lower or "reports_hub" in path_lower:
-        return "GENERAL_DOCUMENTS", "Documents & Reports"
-    if "statistics" in path_lower or "stats" in path_lower or "agric" in path_lower:
+    if "accidents" in path_lower:
+        return "ACCIDENT_STATISTICS", "Traffic & Accidents Statistics"
+    if "/fires" in path_lower or "fire-stats" in path_lower or "fire_statistics" in path_lower:
+        return "FIRE_STATISTICS", "Fire & Rescue Statistics"
+    if "agric" in path_lower:
+        return "AGRICULTURAL_STATISTICS", "Agricultural Crimes Statistics"
+    if "statistics" in path_lower or "/stats" in path_lower:
         return "OPERATIONAL_STATISTICS", "Operational Statistics"
+    if "suspect-lockup" in path_lower or "suspect_lockup" in path_lower:
+        return "SUSPECT_LOCKUP", "Case-Embedded Suspect Lock-up"
     if "lockup" in path_lower:
-        return "SUSPECT_LOCKUP", "Daily Lock-up Matrix"
+        return "LOCKUP_MATRIX", "Daily Lock-up Matrix (Cell Census)"
+    if "prisoner-property" in path_lower or "prisoner_property" in path_lower:
+        return "PRISONER_PROPERTY", "Prisoner Property"
     if "exhibit" in path_lower:
         return "IMPOUNDED_EXHIBITS", "Impounded Exhibits"
-    if "nominal-roll" in path_lower or "hr" in path_lower:
-        return "NOMINAL_ROLL", "Nominal Roll / HR"
+    if "eru" in path_lower or "/999" in path_lower:
+        return "ERU_999", "999 Emergency Response Unit"
+    if "interop" in path_lower:
+        return "INTEROPERABILITY", "Interoperability Hub"
+    if "/ai/" in path_lower:
+        return "AI_COMMAND_CONSOLE", "AI Command Console"
     if "establishment" in path_lower:
         return "ESTABLISHMENTS", "Establishments"
     if "stories" in path_lower or "success" in path_lower:
@@ -255,15 +296,16 @@ def _extract_forensic_segments(path: str, query_params: dict, payload: dict) -> 
     if len(path_parts) >= 2:
         action_suffixes = {
             "access", "revoke", "permanent-delete", "force-password",
-            "approve", "reject", "export", "download"
+            "approve", "reject", "export", "download", "toggle", "run", "query"
         }
         candidate = path_parts[-2] if path_parts[-1].lower() in action_suffixes else path_parts[-1]
+        candidate = unquote(candidate).strip()
         if candidate and not candidate.isdigit() and len(candidate) <= 45:
             segments.append(f"Target Ref: {candidate}")
             seen_labels.add("Target Ref")
 
     for key, label in _FORENSIC_ID_KEYS:
-        if key in _REDACTED_KEYS or label in seen_labels:
+        if key.lower() in _REDACTED_KEYS or label in seen_labels:
             continue
         val = combined.get(key)
         if val is None or val == "" or isinstance(val, (dict, list)):
@@ -274,6 +316,11 @@ def _extract_forensic_segments(path: str, query_params: dict, payload: dict) -> 
                 clean_val = clean_val[:140] + "..."
             segments.append(f"{label}: {clean_val}")
             seen_labels.add(label)
+
+    # Summarize bulk clearance target counts when bulk-access is invoked
+    fnums_list = combined.get("fnums")
+    if isinstance(fnums_list, list) and fnums_list:
+        segments.append(f"Affected Officers: {len(fnums_list)}")
 
     # Summarize granted/revoked clearance keys if permissions matrix was updated
     perms = combined.get("permissions")
@@ -370,13 +417,24 @@ def _write_middleware_audit_sync(
         action_type = "LOGIN"
         narrative = f"Officer [{officer_signature}] signed in to the system."
 
-    # 2. Exports & Downloads
+    # 2. Forensic Verification & Cold Archive Sealing
+    elif "verify-export" in path_lower:
+        module_name = "SECURITY_VAULT"
+        action_type = "VERIFY_EXPORT_INTEGRITY"
+        file_part = f" file '{file_detail}'" if file_detail else ""
+        narrative = f"Officer [{officer_signature}] ran forensic export verification on{file_part} ({path})."
+    elif "/archive/run" in path_lower:
+        module_name = "SECURITY_VAULT"
+        action_type = "COLD_ARCHIVE_SEALED"
+        narrative = f"Officer [{officer_signature}] sealed a Cold Archive snapshot to S3 ({path})."
+
+    # 3. Exports & Downloads
     elif "export" in path_lower or "download" in path_lower:
         action_type = "EXPORT"
         file_part = f" file '{file_detail}'" if file_detail else " data"
         narrative = f"Officer [{officer_signature}] exported/downloaded{file_part} from {module_label} ({path})."
 
-    # 3. Deletions & Revocations
+    # 4. Deletions & Revocations
     elif method == "DELETE" or "revoke" in path_lower or "delete" in path_lower:
         action_type = "REVOKE" if "revoke" in path_lower else "DELETE"
         if "permanent-delete" in path_lower:
@@ -386,7 +444,7 @@ def _write_middleware_audit_sync(
         else:
             narrative = f"Officer [{officer_signature}] deleted a record in {module_label} ({path})."
 
-    # 4. Approvals, Password Changes, & Updates
+    # 5. Approvals, Password Changes, & Updates
     elif method in ["PUT", "PATCH"]:
         if "force-password" in path_lower:
             module_name = "PASSWORD_RESETS"
@@ -399,6 +457,9 @@ def _write_middleware_audit_sync(
         elif "approve" in path_lower:
             action_type = "APPROVE"
             narrative = f"Officer [{officer_signature}] approved a pending request in {module_label} ({path})."
+        elif "bulk-access" in path_lower:
+            action_type = "BULK_UPDATE_CLEARANCE"
+            narrative = f"Officer [{officer_signature}] executed a bulk clearance column update ({path})."
         elif "/access" in path_lower:
             action_type = "UPDATE_CLEARANCE"
             narrative = f"Officer [{officer_signature}] modified role tier or clearance permissions ({path})."
@@ -406,7 +467,7 @@ def _write_middleware_audit_sync(
             action_type = "UPDATE"
             narrative = f"Officer [{officer_signature}] updated a record in {module_label} ({path})."
 
-    # 5. Creations, Uploads, & Dispatches
+    # 6. Creations, Uploads, Kill Switches, & Dispatches
     elif method == "POST":
         if "upload" in path_lower:
             action_type = "UPLOAD"
@@ -424,6 +485,10 @@ def _write_middleware_audit_sync(
         elif "toggle-db-query" in path_lower:
             action_type = "AI_KILL_SWITCH"
             narrative = f"Officer [{officer_signature}] toggled AI database query kill switch ({path})."
+        elif "interop" in path_lower and "kill-switch" in path_lower:
+            module_name = "INTEROPERABILITY"
+            action_type = "INTEROP_KILL_SWITCH"
+            narrative = f"Officer [{officer_signature}] toggled the universal Interoperability kill switch ({path})."
         elif "communication" in path_lower:
             action_type = "DISPATCH"
             narrative = f"Officer [{officer_signature}] dispatched a command communication ({path})."
@@ -540,7 +605,9 @@ class SystemActivityMiddleware(BaseHTTPMiddleware):
             or not path.startswith("/api/")
             or any(skip in path_lower for skip in [
                 "/static/", "/favicon.ico", "/docs", "/openapi.json",
-                "/heartbeat", "/ping", "/users/online"
+                "/heartbeat", "/ping", "/users/online",
+                "/stats/freshness", "/archive/access",
+                "/kill-switch/status", "/db-query-status", "/lockdown/status"
             ])
         ):
             return response

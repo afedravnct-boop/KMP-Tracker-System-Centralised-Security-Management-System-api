@@ -282,16 +282,19 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
           headers['Authorization'] = `Bearer ${activeToken}`;
           return fetch(url, { ...options, headers, credentials: 'include', signal: options.signal || activeSessionController.signal });
         }
+
+        // Non-401 server hiccup (e.g. 502/503/504) — do NOT wipe the session
+        isRefreshing = false;
+        processQueue(new Error("Heartbeat unavailable"));
+        return response;
       } catch (e) {
-        // Network failure during heartbeat check
+        // Network drop / tab sleep — do NOT wipe the session
+        isRefreshing = false;
+        processQueue(e);
+        return new Response(JSON.stringify({ detail: "Network interrupted" }), { status: 503 });
       }
-      isRefreshing = false;
-      processQueue(new Error("Session refresh failed"));
     }
 
-    console.warn("Verified Session Expiration. Routing to secure lock.");
-    clearAuthSession();
-    window.dispatchEvent(new CustomEvent('industrial-auth-expired', { detail: { endpoint: url, reason: 'EXPIRED' } }));
     return response;
   }
 

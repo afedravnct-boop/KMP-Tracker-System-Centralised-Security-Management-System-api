@@ -146,6 +146,26 @@ const matchesStationOrSubPost = (msgStation, userStation) => {
   return new RegExp(`(^|\\s)${shorter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`).test(longer);
 };
 
+const extractEventAssignmentTarget = (msg) => {
+  if (!msg) return null;
+  const routeStr = String(msg.action_route || '');
+  const bodyStr = `${msg.subject || ''} ${msg.message || ''}`;
+
+  const routeMatch =
+    routeStr.match(/\/events-management\?highlight=([A-Z0-9-]+)/i) ||
+    bodyStr.match(/\/events-management\?highlight=([A-Z0-9-]+)/i);
+
+  if (routeMatch && routeMatch[1]) {
+    return { highlightAuthNo: routeMatch[1].toUpperCase() };
+  }
+
+  const authMatch = bodyStr.match(/\b(KMP-EVT-\d{4}-[A-Z0-9-]+)\b/i);
+  if (authMatch && authMatch[1]) {
+    return { highlightAuthNo: authMatch[1].toUpperCase() };
+  }
+  return null;
+};
+
 
 const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledgeComm, initialTab, onMarkAllRead }) => {
   const canBroadcast = ['ADMIN', 'SUPER_ADMIN', 'RPC', 'Deputy Commander', 'DEPUTY COMMANDER'].includes((currentUser?.role || '').toUpperCase()) ||
@@ -697,18 +717,18 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
         collectReplyIds(msg.replies);
 
         if (idsToAcknowledge.length > 0) {
-           await fetch(`${API_URL}/api/v1/communications/acknowledge-bulk`, { 
-              method: 'POST', 
-              headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-              body: JSON.stringify({ comm_ids: idsToAcknowledge })
-           });
+          await fetch(`${API_URL}/api/v1/communications/acknowledge-bulk`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+            body: JSON.stringify({ comm_ids: idsToAcknowledge })
+          });
         }
-        
+
         const markAllReadRecursive = (item) => {
-           if (idsToAcknowledge.includes(item.id) || item.id === msg.id) {
-              return { ...item, acknowledged: true, replies: (item.replies || []).map(markAllReadRecursive) };
-           }
-           return { ...item, replies: (item.replies || []).map(markAllReadRecursive) };
+          if (idsToAcknowledge.includes(item.id) || item.id === msg.id) {
+            return { ...item, acknowledged: true, replies: (item.replies || []).map(markAllReadRecursive) };
+          }
+          return { ...item, replies: (item.replies || []).map(markAllReadRecursive) };
         };
 
         setInboxMessages(prev => prev.map(m => m.id === msg.id ? markAllReadRecursive(m) : m));
@@ -717,10 +737,27 @@ const Admin_Communication = ({ currentUser, users, setCurrentPage, onAcknowledge
         if (typeof onAcknowledgeComm === 'function') {
           idsToAcknowledge.forEach(id => onAcknowledgeComm(id));
         }
-
       } catch (err) {
         console.error("Automatic thread read-detection error:", err);
       }
+    }
+
+    const eventTarget = extractEventAssignmentTarget(msg);
+    if (eventTarget && activeTab === 'inbox') {
+      try {
+        sessionStorage.setItem('kmp_event_highlight_auth_no', eventTarget.highlightAuthNo);
+        window.dispatchEvent(
+          new CustomEvent('kmp:open-event-assignment', {
+            detail: { highlightAuthNo: eventTarget.highlightAuthNo },
+          })
+        );
+      } catch {
+        // ignore storage errors
+      }
+      if (typeof setCurrentPage === 'function') {
+        setCurrentPage('events_management');
+      }
+      return;
     }
   };
 
@@ -849,7 +886,7 @@ const isMessageForCurrentChargeOfficeStation = (msg, user) => {
   };
 
   const normalizeMessageCategory = (msg) => {
-    const rawType = String(msg?.message_type || '').trim().toUpperCase();
+    const rawType = String(msg?.message_type || msg?.category || '').trim().toUpperCase();
     const rawSubj = String(msg?.subject || '').trim().toUpperCase();
 
     if (
@@ -1474,6 +1511,7 @@ const isMessageForCurrentChargeOfficeStation = (msg, user) => {
                       const isExpanded = expandedMsgs[msg.id];
                       const isSender = msg.sender_fnum === currentUser?.fnum;
                       const isUnread = isUnreadCheck(msg);
+                      const eventTarget = extractEventAssignmentTarget(msg);
 
                       return (
                         <div key={msg.id} className={`border rounded-xl transition-all overflow-hidden ${
@@ -1513,7 +1551,10 @@ const isMessageForCurrentChargeOfficeStation = (msg, user) => {
                             
                             {!isExpanded && (
                               <p className="text-xs text-blue-600 font-bold mt-2 flex items-center">
-                                <Eye size={14} className="mr-1"/> Click to open and read full message thread...
+                                <Eye size={14} className="mr-1"/>
+                                {eventTarget && activeTab === 'inbox'
+                                  ? `Click to open Event Clearance ${eventTarget.highlightAuthNo} in Events Management →`
+                                  : 'Click to open and read full message thread...'}
                               </p>
                             )}
 

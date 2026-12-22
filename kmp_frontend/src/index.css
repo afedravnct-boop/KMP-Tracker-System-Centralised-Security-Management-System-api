@@ -698,3 +698,91 @@ body.readonly-observer-mode main .ql-container {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Uniform 4-column Home Dashboard module grid (excludes Welcome banner) */
+.kmp-module-grid {
+  display: grid;
+  grid-template-columns: repeat(1, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+@media (min-width: 640px) {
+  .kmp-module-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1024px) {
+  .kmp-module-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* Force every card to exact uniform size & override legacy dark/wide tiles */
+.kmp-module-grid > * {
+  grid-column: span 1 / span 1 !important;
+  min-height: 78px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  backdrop-filter: blur(4px);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.kmp-module-grid > *:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px -4px rgba(15, 23, 42, 0.12);
+}
+
+/* Column 1: Very Light Black (Neutral Charcoal Tint) */
+.kmp-module-grid > *:nth-child(4n + 1) {
+  background-color: rgba(238, 240, 243, 0.93) !important;
+  border-color: rgba(30, 41, 59, 0.22) !important;
+  color: #0f172a !important;
+}
+.kmp-module-grid > *:nth-child(4n + 1):hover {
+  background-color: rgba(226, 230, 236, 0.97) !important;
+}
+
+/* Column 2: Very Light Yellow */
+.kmp-module-grid > *:nth-child(4n + 2) {
+  background-color: rgba(254, 249, 219, 0.93) !important;
+  border-color: rgba(202, 138, 4, 0.28) !important;
+  color: #0f172a !important;
+}
+.kmp-module-grid > *:nth-child(4n + 2):hover {
+  background-color: rgba(254, 243, 199, 0.97) !important;
+}
+
+/* Column 3: Very Light Red */
+.kmp-module-grid > *:nth-child(4n + 3) {
+  background-color: rgba(254, 236, 236, 0.93) !important;
+  border-color: rgba(220, 38, 38, 0.24) !important;
+  color: #0f172a !important;
+}
+.kmp-module-grid > *:nth-child(4n + 3):hover {
+  background-color: rgba(254, 226, 226, 0.97) !important;
+}
+
+/* Column 4: Very Light Blue */
+.kmp-module-grid > *:nth-child(4n + 4) {
+  background-color: rgba(235, 244, 255, 0.93) !important;
+  border-color: rgba(37, 99, 235, 0.25) !important;
+  color: #0f172a !important;
+}
+.kmp-module-grid > *:nth-child(4n + 4):hover {
+  background-color: rgba(219, 234, 254, 0.97) !important;
+}
+
+/* Keep titles & subtitles readable on the light tints (fixes formerly dark cards) */
+.kmp-module-grid > * h3,
+.kmp-module-grid > * h4,
+.kmp-module-grid > * .font-bold,
+.kmp-module-grid > * .font-extrabold {
+  color: #0f172a !important;
+}
+
+.kmp-module-grid > * p {
+  color: #475569 !important;
+}
+

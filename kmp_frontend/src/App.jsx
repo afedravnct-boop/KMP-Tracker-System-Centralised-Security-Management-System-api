@@ -41,10 +41,10 @@ import DeskConfirmationGate from './DeskConfirmationGate';
 import Eru999 from './Eru999';
 import InteropGateway from './components/InteropCasePanel';
 import InteropHubPage from './components/InteropHubPage';
-
+import EventsManagement from './components/EventsManagement';
+import CanineOperationsTab from './components/CanineOperationsTab';
 
 import { isStationEquivalent, checkClearance, isChargeOfficeAccount, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
-
 
 // ====================================================================
 // 1. CONSTANTS & CONFIGURATION
@@ -1263,6 +1263,21 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
     return () => clearInterval(countdownInterval);
   }, [showIdleWarning, isTimedOut]);
 
+  useEffect(() => {
+    const onExternalExpire = (e) => {
+      if (e?.detail?.reason === 'REVOKED') return;
+      setShowIdleWarning(false);
+      setIsWorkspaceIdle(true);
+      setIsTimedOut(true);
+    };
+    window.addEventListener('industrial-auth-expired', onExternalExpire);
+    window.addEventListener('auth-expired', onExternalExpire);
+    return () => {
+      window.removeEventListener('industrial-auth-expired', onExternalExpire);
+      window.removeEventListener('auth-expired', onExternalExpire);
+    };
+  }, []);
+
   const handleForceLogout = async () => {
     try {
       await authFetch('/api/v1/auth/log-timeout', { method: 'POST' });
@@ -1271,6 +1286,7 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
     clearAuthSession();
     window.location.replace('/');
   };
+
 
 
   if (!isWorkspaceIdle && !showIdleWarning && !isTimedOut) {
@@ -2162,6 +2178,8 @@ const App = () => {
   const [consolidatedData, setConsolidatedData] = useState(null);
   const [adminCommsData, setAdminCommsData] = useState([]);  
   const [sessionReloadTick, setSessionReloadTick] = useState(0);
+  const [sessionExpiredLock, setSessionExpiredLock] = useState(false);
+
 
 
   const [filterRegion, setFilterRegion] = useState('ALL REGIONS');
@@ -2434,9 +2452,13 @@ const App = () => {
   }, [setCurrentUser]);
 
   useEffect(() => {
-    const handleSessionExpired = () => {
-      clearAuthSession();
-      setCurrentUser(null);
+    const handleSessionExpired = (e) => {
+      if (e?.detail?.reason === 'REVOKED') {
+        clearAuthSession();
+        setCurrentUser(null);
+        return;
+      }
+      setSessionExpiredLock(true);
     };
 
     window.addEventListener('industrial-auth-expired', handleSessionExpired);
@@ -2447,6 +2469,7 @@ const App = () => {
       window.removeEventListener('auth-expired', handleSessionExpired);
     };
   }, [setCurrentUser]);
+
 
   useEffect(() => {
     const markActive = () => {
@@ -3187,9 +3210,9 @@ if (forceReload) {
     );
   }
 
-  if (!currentUser || !hasValidSession()) {
+  if ((!currentUser || !hasValidSession()) && !sessionExpiredLock) {
     return (
-      <LoginScreen 
+      <LoginScreen  
         onLogin={(user) => {
           setCurrentPage(isChargeOfficeAccount(user) ? 'charge_office_handover' : 'home');
           setCurrentUser(user);
@@ -3205,7 +3228,6 @@ if (forceReload) {
       />
     );
   }
-
 
   if (isChargeOfficeAccount(currentUser) && !currentUser?.is_desk_verified) {
     return (

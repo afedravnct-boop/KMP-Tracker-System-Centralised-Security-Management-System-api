@@ -23,24 +23,30 @@ const SessionExpiredModal = ({ onContinue, onLogout }) => {
     return () => clearInterval(timer);
   }, [phase]);
 
-  const handleContinueClick = async (e) => {
-    if (e) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    if (isRenewing) return;
+const handleContinueClick = async (e) => {
+  if (e) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  if (isRenewing) return;
 
-    setIsRenewing(true);
-    try {
-      if (typeof onContinue === 'function') {
-        await onContinue();
+  setIsRenewing(true);
+  try {
+    if (typeof onContinue === 'function') {
+      const ok = await onContinue();
+      if (ok === false) {
+        setPhase('FINAL_LOGOUT');
+        return;
       }
-      setTimeLeft(60);
-      setPhase('WARNING');
-    } finally {
-      setIsRenewing(false);
     }
-  };
+    setTimeLeft(60);
+    setPhase('WARNING');
+  } catch {
+    setPhase('FINAL_LOGOUT');
+  } finally {
+    setIsRenewing(false);
+  }
+};
 
   const handleForceLogout = (e) => {
     if (e) {

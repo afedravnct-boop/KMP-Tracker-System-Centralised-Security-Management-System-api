@@ -1025,3 +1025,76 @@ class ExportForensicLedger(Base):
     seal_hmac = Column(String(64), nullable=False)
     exported_at = Column(DateTime, default=get_eat_time, nullable=False)
 
+# ==========================================
+# 21. EVENTS MANAGEMENT & CANINE OPERATIONS
+# ==========================================
+class EventManagement(Base):
+    __tablename__ = "events_management"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    sn = Column(Integer, unique=True, index=True, nullable=True)
+
+    date_created = Column(Date, server_default=func.current_date(), nullable=False)
+    time_created = Column(String(20), nullable=False)
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+
+    clearance_request_no = Column(String(100), unique=True, index=True, nullable=False)
+    nature_of_event = Column(String(120), nullable=False, index=True)
+    nature_of_event_custom = Column(String(200), nullable=True)
+
+    planned_date = Column(Date, nullable=False, index=True)
+    agreed_date = Column(Date, nullable=True, index=True)
+
+    region = Column(String(100), nullable=False, index=True)
+    station = Column(String(120), nullable=False, index=True)
+    exact_address = Column(Text, nullable=False)
+
+    organiser_name = Column(String(150), nullable=True)
+    organiser_phone = Column(String(40), nullable=True)
+
+    event_auth_no = Column(String(64), unique=True, index=True, nullable=False)
+
+    commander_status = Column(String(60), default="PENDING_COMMANDER_REMARKS", nullable=False, index=True)
+    incident_details = Column(Text, nullable=True)
+    improvement_suggestions = Column(Text, nullable=True)
+    postpone_cancel_reason = Column(Text, nullable=True)
+    commander_remarks_by = Column(String(150), nullable=True)
+    commander_remarks_at = Column(DateTime, nullable=True)
+
+    created_by_fnum = Column(String(64), nullable=False, index=True)
+    created_by_name = Column(String(150), nullable=True)
+    notification_sent = Column(Boolean, default=False, nullable=False)
+
+
+class CanineOperation(Base):
+    __tablename__ = "canine_operations"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    sn = Column(Integer, unique=True, index=True, nullable=True)
+
+    date_created = Column(Date, server_default=func.current_date(), nullable=False)
+    time_created = Column(String(20), nullable=False)
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+
+    f_num = Column(String(64), nullable=False, index=True)
+    rank = Column(String(64), nullable=False)
+    handler_name = Column(String(150), nullable=False)
+    dog_name = Column(String(100), nullable=False, index=True)
+
+    region = Column(String(100), nullable=True, index=True)
+    station = Column(String(120), nullable=True, index=True)
+
+    nature_of_incident = Column(String(120), nullable=False, index=True)
+    nature_of_incident_custom = Column(String(200), nullable=True)
+    incident_reference = Column(String(120), nullable=True, index=True)
+
+    book_out_ref = Column(String(120), nullable=False)
+    book_back_ref = Column(String(120), nullable=True)
+    book_back_time = Column(String(20), nullable=True)
+    deployment_outcome = Column(String(60), default="DISPATCHED", nullable=False, index=True)
+
+    handler_remarks = Column(Text, nullable=True)
+    logged_by_fnum = Column(String(64), nullable=False, index=True)
+

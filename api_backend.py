@@ -86,7 +86,9 @@ from routers import (
     account_activity_history,
     eru_999,
     interop_router, 
-    cold_archive, 
+    cold_archive,
+    events_management,
+    canine_operations, 
 )
 
 # ==========================================
@@ -115,6 +117,8 @@ app.include_router(account_activity_history.router)
 app.include_router(eru_999.router)
 app.include_router(interop_router.router)
 app.include_router(cold_archive.router)
+app.include_router(events_management.router)
+app.include_router(canine_operations.router)
 
 # ==========================================
 # GLOBAL EXCEPTION HANDLER

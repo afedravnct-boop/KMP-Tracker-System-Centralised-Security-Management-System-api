@@ -1,3 +1,4 @@
+# routers/cold_archive.py
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -10,6 +11,7 @@ from auth import get_current_user
 from routers.activity_logger import record_neon_activity
 from services.cold_archive import (
     ARCHIVE_MODULES,
+    _resolve_module_key,
     ensure_archive_manifest_table,
     is_assistant_super_admin_actor,
     is_super_admin_actor,
@@ -22,7 +24,7 @@ router = APIRouter(prefix="/api/v1/archive", tags=["Cold Archive"])
 
 
 class ArchiveRunRequest(BaseModel):
-    module: str = Field(..., description="e.g. activity_logs, crime_reports, lockups, charge_office_handovers")
+    module: str = Field(..., description="e.g. crime_reports, lockup_matrix, charge_office_handovers, activity_logs")
     period_start: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     period_end: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     delete_after_verify: bool = False
@@ -56,6 +58,7 @@ def get_cold_archive_access(current_user: models.Users = Depends(get_current_use
         "scope": access["scope"],
         "locked_by_super_admin": access["locked_by_super_admin"],
         "can_archive_audit_logs": is_super_admin_actor(current_user) or is_assistant_super_admin_actor(current_user),
+        "modules": access.get("modules", []),
     }
 
 
@@ -69,17 +72,27 @@ def list_manifests(
     _require_cold_archive_access(current_user, logs_db, "LIST_MANIFESTS")
     ensure_archive_manifest_table(db)
 
+    is_apex = is_super_admin_actor(current_user) or is_assistant_super_admin_actor(current_user)
     sql = "SELECT * FROM archive_manifests"
     params = {}
+
     if module:
-        if module not in ARCHIVE_MODULES:
-            raise HTTPException(status_code=400, detail="Unknown archive module.")
+        module_key, cfg = _resolve_module_key(module)
+        if cfg.get("admin_only") and not is_apex:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Super Admin / Assistant Super Admin clearance required to view '{cfg.get('label', module_key)}' manifests.",
+            )
         sql += " WHERE module = :module"
-        params["module"] = module
+        params["module"] = module_key
+
     sql += " ORDER BY period_start DESC, id DESC LIMIT 200"
     rows = [dict(r) for r in db.execute(text(sql), params).mappings().all()]
-    if not (is_super_admin_actor(current_user) or is_assistant_super_admin_actor(current_user)):
-        rows = [r for r in rows if r.get("module") != "activity_logs"]
+    if not is_apex:
+        rows = [
+            r for r in rows
+            if not ARCHIVE_MODULES.get(str(r.get("module") or "").lower(), {}).get("admin_only", False)
+        ]
     return {"manifests": rows}
 
 
@@ -100,6 +113,15 @@ def trigger_archive(
         period_end=req.period_end,
         delete_after_verify=req.delete_after_verify,
     )
+
+    bundled_counts = result.get("bundled_children_counts") or {}
+    bundled_pruned = result.get("bundled_children_pruned") or {}
+    bundle_note = ""
+    if bundled_counts:
+        bundle_note += f" (bundled: {', '.join(f'{k}={v}' for k, v in bundled_counts.items())})"
+    if bundled_pruned:
+        bundle_note += f" (bundled pruned: {', '.join(f'{k}={v}' for k, v in bundled_pruned.items())})"
+
     record_neon_activity(
         logs_db=logs_db,
         fnum=current_user.fnum,
@@ -107,8 +129,9 @@ def trigger_archive(
         module="SECURITY_VAULT",
         target_id=result["archive_id"],
         changes_summary=(
-            f"Sealed {result['record_count']} {req.module} records ({req.period_start}..{req.period_end}) "
-            f"to S3; pruned {result['hot_rows_pruned']} hot rows."
+            f"Sealed {result['record_count']} {result.get('module', req.module)} records "
+            f"({req.period_start}..{req.period_end}){bundle_note} to S3; "
+            f"pruned {result['hot_rows_pruned']} hot rows."
         ),
     )
     return result
@@ -137,14 +160,15 @@ def query_archive(
         station=station,
         limit=limit,
     )
+    resolved_module = result.get("module", module)
     record_neon_activity(
         logs_db=logs_db,
         fnum=current_user.fnum,
         action_type="COLD_ARCHIVE_QUERY",
         module="SECURITY_VAULT",
-        target_id=module,
+        target_id=resolved_module,
         changes_summary=(
-            f"Queried Cold Archive [{module}] ({date_from or 'ALL'}..{date_to or 'ALL'}, "
+            f"Queried Cold Archive [{resolved_module}] ({date_from or 'ALL'}..{date_to or 'ALL'}, "
             f"station={station or 'ALL'}, search={search or 'NONE'}) -> {result['count']} record(s), "
             f"manifests={result['manifests_scanned']}."
         ),
