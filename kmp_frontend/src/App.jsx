@@ -317,6 +317,16 @@ const canAccessInterop = (user) => {
   );
 };
 
+const canAccessEvents = (user) => {
+  if (!user || isChargeOfficeAccount(user)) return false;
+  const role = String(user?.role || '').toUpperCase();
+  const pos = String(user?.position || '').toUpperCase();
+  const isSenior =
+    user?.fnum === 'A/2408' ||
+    ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'RPC', 'DEPUTY_RPC', 'D_RPC', 'REGIONAL_ADMIN', 'DIVISION_ADMIN'].includes(role) ||
+    ['KMP COMMANDER', 'DEPUTY KMP COMMANDER', 'KMP ADMIN', 'RPC', 'DEPUTY RPC', 'REGIONAL ADMIN', 'DPC', 'DIVISION COMMANDER', 'EVENT CLEARANCE'].some((m) => pos.includes(m));
+  return checkClearance(user, 'acc_events_management', isSenior);
+};
 
 const CHARGE_OFFICE_ALLOWED_PAGES = new Set([
   'charge_office_handover',
@@ -566,6 +576,19 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
           </div>
         )}
 
+{canAccessEvents(currentUser) && (
+  <div onClick={() => setCurrentPage('events_management')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
+    <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-600 group-hover:text-white transition-all shrink-0">
+      <Shield size={15} />
+    </div>
+    <div className="min-w-0">
+      <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Events Management</h3>
+      <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Clearance desk &amp; AOR remarks.</p>
+    </div>
+  </div>
+)}
+
+
         {canViewApprovals && (
           <div onClick={() => setCurrentPage('approvals')} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
             <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
@@ -577,7 +600,6 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
             </div>
           </div>
         )}
-        
 
         {canViewConsolidated && (
           <div onClick={onViewConsolidated} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
@@ -1694,6 +1716,11 @@ const DashboardLayout = ({
       id: 'charge_office_handover',
       icon: <Shield size={20} className="text-amber-400" />
     } : null,
+    !isCOUser && canAccessEvents(currentUser) ? {
+      name: 'Events Management',
+      id: 'events_management',
+      icon: <Shield size={20} className="text-amber-400" />
+    } : null,
     !isCOUser && canAccessInterop(currentUser) ? {
       name: 'Interoperability',
       id: 'interop',
@@ -1701,40 +1728,6 @@ const DashboardLayout = ({
     } : null
   ].filter(Boolean).filter((item) => !isCOUser || CHARGE_OFFICE_ALLOWED_PAGES.has(item.id));
 
-
-  const handleExportLogs = async () => {
-    try {
-      const response = await authFetch('/api/v1/audit-logs/export', {
-        method: 'GET'
-      });
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.detail || "Security Clearance Denied or Export Failed");
-      }
-
-      const blob = await response.blob();
-      const downloadUrl = window.URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.style.display = 'none';
-      link.href = downloadUrl;
-      
-      const today = new Date().toISOString().split('T')[0];
-      link.download = `SECURE_AUDIT_LOGS_${today}.zip`; 
-      
-      document.body.appendChild(link);
-      link.click();
-      
-      setTimeout(() => {
-         document.body.removeChild(link);
-         window.URL.revokeObjectURL(downloadUrl);
-      }, 2000);
-      
-    } catch (error) {
-      console.error("Export failed:", error);
-      alert(`Failed to export Audit Logs: ${error.message}`);
-    }
-  };
 
   const canOpenProfile = checkClearance(currentUser, 'acc_profile', true);
 
@@ -3145,6 +3138,36 @@ if (forceReload) {
             onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
           />
         );
+
+      case 'events_management':
+        return canAccessEvents(currentUser) ? (
+          <ErrorBoundary>
+            <EventsManagement currentUser={currentUser} />
+          </ErrorBoundary>
+        ) : (
+          <HomeDashboard
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
+            onMasterExport={handleMasterExport}
+            onViewConsolidated={handleViewConsolidated}
+            adminCommsData={adminCommsData}
+            onAcknowledgeComm={handleAcknowledgeComm}
+            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
+          />
+        );
+
+      case 'canine':
+        return (
+          <ErrorBoundary>
+            <div className="p-4 md:p-6 max-w-[1600px] mx-auto">
+              <CanineOperationsTab
+                currentUser={currentUser}
+                canCreate={!isReadOnlyObserver}
+              />
+            </div>
+          </ErrorBoundary>
+        );
+
 
       default:  
         return (

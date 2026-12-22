@@ -1599,10 +1599,13 @@ MAX_FORENSIC_BYTES = 75 * 1024 * 1024  # 75 MB
 @app.post("/api/v1/exports/verify-integrity")
 async def verify_exported_workbook_integrity(
     file: UploadFile = File(...),
-    zip_password: str = Form(""),
-    logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(require_admin_or_observer),
+    archive_password: Optional[str] = Form(default=""),
+    password: Optional[str] = Form(default=""),
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
 ):
+    resolved_zip_password = (archive_password or password or "").strip()
+
     if not file or not file.filename:
         raise HTTPException(status_code=400, detail="Please upload a valid document or ZIP archive.")
 
@@ -1619,7 +1622,7 @@ async def verify_exported_workbook_integrity(
         file_bytes=raw_bytes,
         filename=file.filename or "",
         declared_mime=file.content_type or "",
-        zip_password=archive_password or "",
+        zip_password=resolved_zip_password,
         db=db,
         logs_db=logs_db,
     )

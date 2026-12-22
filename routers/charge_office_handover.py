@@ -74,16 +74,16 @@ ALL_SD_ACTIONS: List[str] = [
     "DUTY HANDOVER",
     "DUTY TAKEOVER",
     "EXHIBIT HANDOVER",
+    "BOOK OUT",
+    "BOOK BACK",
     "GENERAL SD ENTRY",
     "CLOSE SD",
     "OPEN SD",
 ]
 
-
 def _is_red_ink_shift_label(shift_label: Optional[str]) -> bool:
     lbl = str(shift_label or "").strip().upper()
     return ("DUTY HANDOVER" in lbl) or ("EXHIBIT" in lbl)
-
 
 def _current_user_dep(
     request: Request,
@@ -1212,6 +1212,12 @@ def create_charge_office_handover(
 
     entry_type = str(payload.shift_label or "DUTY HANDOVER").strip().upper()
     clean_date = str(payload.date_recorded or get_eat_now_naive().strftime("%d/%m/%Y")).strip()
+
+    if entry_type not in ALL_SD_ACTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid SD action '{entry_type}'. Allowed actions: {', '.join(ALL_SD_ACTIONS)}.",
+        )
 
     # Enforce CLOSE SD -> OPEN SD and DUTY HANDOVER -> DUTY TAKEOVER sequential locks
     lifecycle = _compute_sd_lifecycle_state(db, HandoverModel, final_station, clean_date)
