@@ -130,14 +130,21 @@ export default function CanineOperationsTab({
     const action = String(activeHandoff.action || '').trim().toUpperCase();
     const sdRef = String(activeHandoff.sd_ref || '').trim().toUpperCase();
     const timeRec = String(activeHandoff.time_recorded || '').trim();
+    const isReturnAction = action === 'BOOK BACK' || action === 'BOOK OFF / OUT OF DUTY';
+    const isDispatchOrGeneral = [
+      'BOOK OUT',
+      'BOOK ON DUTY',
+      'GENERAL SD ENTRY',
+      'GENERAL ENTRY',
+    ].includes(action);
 
     setForm((prev) => ({
       ...prev,
       region: (activeHandoff.region || prev.region || 'KMP HEADQUARTERS').toUpperCase(),
       station: (activeHandoff.station || prev.station || '').toUpperCase(),
-      book_out_ref: action === 'BOOK OUT' && sdRef ? sdRef : prev.book_out_ref,
-      book_back_ref: action === 'BOOK BACK' && sdRef ? sdRef : prev.book_back_ref,
-      book_back_time: action === 'BOOK BACK' && timeRec ? timeRec : prev.book_back_time,
+      book_out_ref: isDispatchOrGeneral && sdRef ? sdRef : prev.book_out_ref,
+      book_back_ref: isReturnAction && sdRef ? sdRef : prev.book_back_ref,
+      book_back_time: isReturnAction && timeRec ? timeRec : prev.book_back_time,
     }));
   }, [activeHandoff]);
 
@@ -230,8 +237,11 @@ export default function CanineOperationsTab({
     }
   };
 
+  const isBookBackHandoff = ['BOOK BACK', 'BOOK OFF / OUT OF DUTY'].includes(
+    String(activeHandoff?.action || '').trim().toUpperCase()
+  );
+
   const openBookBackModal = (op) => {
-    const isBookBackHandoff = String(activeHandoff?.action || '').toUpperCase() === 'BOOK BACK';
     setBookBackTarget(op);
     setBookBackForm({
       book_back_ref: isBookBackHandoff ? String(activeHandoff.sd_ref || '').toUpperCase() : '',
@@ -249,8 +259,6 @@ export default function CanineOperationsTab({
         .some((v) => String(v || '').toLowerCase().includes(q))
     );
   }, [ops, search]);
-
-  const isBookBackHandoff = String(activeHandoff?.action || '').toUpperCase() === 'BOOK BACK';
 
   return (
     <div className="space-y-5 font-[Tahoma] text-slate-900 dark:text-slate-100">

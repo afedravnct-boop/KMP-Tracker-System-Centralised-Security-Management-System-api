@@ -13,6 +13,7 @@ const ACTION_NATURE_OPTIONS = [
   { value: 'BOOK OFF / OUT OF DUTY', label: 'BOOK OFF / OUT OF DUTY', timeGated: false },
   { value: 'BOOK OUT', label: 'BOOK OUT', timeGated: false },
   { value: 'BOOK BACK', label: 'BOOK BACK', timeGated: false },
+  { value: 'GENERAL SD ENTRY', label: 'GENERAL ENTRY (ANY OTHER SD RECORD / OUTSOURCED UNIT)', timeGated: false },
   { value: 'PROPERTY/ITEM HANDOVER', label: 'PROPERTY/ITEM HANDOVER', timeGated: false },
   { value: 'EXHIBIT HANDOVER', label: 'EXHIBIT HANDOVER (LOG FACTS FIRST THEN OPEN EXHIBITS)', timeGated: false },
   { value: 'CLOSE SD', label: 'CLOSE SD (23:59 HRS)', timeGated: true },
@@ -62,7 +63,14 @@ const isRedInkLabel = (lbl = '') =>
 
 const isMovementLabel = (lbl = '') => {
   const u = String(lbl || '').trim().toUpperCase();
-  return u === 'BOOK OUT' || u === 'BOOK BACK';
+  return [
+    'BOOK OUT',
+    'BOOK BACK',
+    'BOOK ON DUTY',
+    'BOOK OFF / OUT OF DUTY',
+    'GENERAL SD ENTRY',
+    'GENERAL ENTRY',
+  ].includes(u);
 };
 
 const getEatClockMinutes = () => {
@@ -397,6 +405,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       val === 'BOOK OFF / OUT OF DUTY' ||
       val === 'BOOK OUT' ||
       val === 'BOOK BACK' ||
+      val === 'GENERAL SD ENTRY' ||
       val === 'CLOSE SD' ||
       val === 'OPEN SD'
     ) {

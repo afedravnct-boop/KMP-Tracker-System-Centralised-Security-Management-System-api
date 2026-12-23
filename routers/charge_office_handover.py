@@ -73,13 +73,31 @@ REGIONAL_HIERARCHY: Dict[str, List[str]] = {
 ALL_SD_ACTIONS: List[str] = [
     "DUTY HANDOVER",
     "DUTY TAKEOVER",
-    "EXHIBIT HANDOVER",
+    "BOOK ON DUTY",
+    "BOOK OFF / OUT OF DUTY",
     "BOOK OUT",
     "BOOK BACK",
+    "PROPERTY/ITEM HANDOVER",
+    "EXHIBIT HANDOVER",
     "GENERAL SD ENTRY",
     "CLOSE SD",
     "OPEN SD",
 ]
+
+SD_ACTION_ALIASES = {
+    "GENERAL ENTRY": "GENERAL SD ENTRY",
+    "GENERAL": "GENERAL SD ENTRY",
+    "BOOK OFF": "BOOK OFF / OUT OF DUTY",
+    "OUT OF DUTY": "BOOK OFF / OUT OF DUTY",
+}
+
+CANINE_HANDOFF_ACTIONS = {
+    "BOOK OUT",
+    "BOOK BACK",
+    "BOOK ON DUTY",
+    "BOOK OFF / OUT OF DUTY",
+    "GENERAL SD ENTRY",
+}
 
 def _is_red_ink_shift_label(shift_label: Optional[str]) -> bool:
     lbl = str(shift_label or "").strip().upper()
@@ -1214,6 +1232,16 @@ def create_charge_office_handover(
     entry_type = str(payload.shift_label or "DUTY HANDOVER").strip().upper()
     clean_date = str(payload.date_recorded or get_eat_now_naive().strftime("%d/%m/%Y")).strip()
 
+    entry_type = str(payload.shift_label or "DUTY HANDOVER").strip().upper()
+    entry_type = SD_ACTION_ALIASES.get(entry_type, entry_type)
+    clean_date = str(payload.date_recorded or get_eat_now_naive().strftime("%d/%m/%Y")).strip()
+
+    if entry_type not in ALL_SD_ACTIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid SD action '{entry_type}'. Allowed actions: {', '.join(ALL_SD_ACTIONS)}.",
+        )
+
     if entry_type not in ALL_SD_ACTIONS:
         raise HTTPException(
             status_code=400,
@@ -1323,7 +1351,10 @@ def create_charge_office_handover(
         is_movement_action = entry_type in ("BOOK OUT", "BOOK BACK")
         is_canine_redirect = bool(getattr(payload, "open_canine_after_save", False) and is_movement_action)
         is_exhibit_redirect = bool(payload.open_exhibits_after_save or "EXHIBIT" in entry_type)
+        is_movement_action = entry_type in CANINE_HANDOFF_ACTIONS
+        is_canine_redirect = bool(getattr(payload, "open_canine_after_save", False) and is_movement_action)
         updated_lifecycle = _compute_sd_lifecycle_state(db, HandoverModel, final_station, clean_date)
+
 
         return {
             "status": "success",
