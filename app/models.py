@@ -1052,9 +1052,32 @@ class EventManagement(Base):
 
     organiser_name = Column(String(150), nullable=True)
     organiser_phone = Column(String(40), nullable=True)
+    organiser_email = Column(String(160), nullable=True)
 
-    event_auth_no = Column(String(64), unique=True, index=True, nullable=False)
+    # Stage 2: URA Revenue / Terms Confirmation
+    ura_receipt_no = Column(String(120), nullable=True)
+    ura_confirmed_at = Column(DateTime, nullable=True)
 
+    # Stage 3 & 4: Clearance Status & Auto-Generated Authorisation Number
+    request_status = Column(String(40), default="PENDING_ACTION", nullable=False, index=True)
+    decision_notes = Column(Text, nullable=True)
+    event_auth_no = Column(String(64), unique=True, index=True, nullable=True)
+    cleared_at = Column(DateTime, nullable=True)
+
+    # Tier-Gated Ground Command Cascade
+    kmp_commander_remarks = Column(Text, nullable=True)
+    kmp_commander_signed_by = Column(String(160), nullable=True)
+    kmp_commander_at = Column(DateTime, nullable=True)
+
+    rpc_remarks = Column(Text, nullable=True)
+    rpc_signed_by = Column(String(160), nullable=True)
+    rpc_at = Column(DateTime, nullable=True)
+
+    dpc_acknowledgment = Column(Text, nullable=True)
+    dpc_signed_by = Column(String(160), nullable=True)
+    dpc_at = Column(DateTime, nullable=True)
+
+    # Post-Event AOR Commander Remarks
     commander_status = Column(String(60), default="PENDING_COMMANDER_REMARKS", nullable=False, index=True)
     incident_details = Column(Text, nullable=True)
     improvement_suggestions = Column(Text, nullable=True)
@@ -1065,7 +1088,6 @@ class EventManagement(Base):
     created_by_fnum = Column(String(64), nullable=False, index=True)
     created_by_name = Column(String(150), nullable=True)
     notification_sent = Column(Boolean, default=False, nullable=False)
-
 
 class CanineOperation(Base):
     __tablename__ = "canine_operations"
