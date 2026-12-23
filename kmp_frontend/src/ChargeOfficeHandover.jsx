@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 
 import {
   Shield, FileText, RadioReceiver, RefreshCw,
-  Send, CheckCircle, AlertTriangle, Lock, Unlock, Home, Plus, X
+  Send, CheckCircle, AlertTriangle, Lock, Unlock, Home, Plus, X, Dog
 } from 'lucide-react';
 import { authFetch, clearAuthSession } from './api';
 
@@ -11,15 +11,19 @@ const ACTION_NATURE_OPTIONS = [
   { value: 'DUTY TAKEOVER', label: 'DUTY TAKEOVER', timeGated: false },
   { value: 'BOOK ON DUTY', label: 'BOOK ON DUTY', timeGated: false },
   { value: 'BOOK OFF / OUT OF DUTY', label: 'BOOK OFF / OUT OF DUTY', timeGated: false },
+  { value: 'BOOK OUT', label: 'BOOK OUT', timeGated: false },
+  { value: 'BOOK BACK', label: 'BOOK BACK', timeGated: false },
   { value: 'PROPERTY/ITEM HANDOVER', label: 'PROPERTY/ITEM HANDOVER', timeGated: false },
   { value: 'EXHIBIT HANDOVER', label: 'EXHIBIT HANDOVER (LOG FACTS FIRST THEN OPEN EXHIBITS)', timeGated: false },
   { value: 'CLOSE SD', label: 'CLOSE SD (23:59 HRS)', timeGated: true },
   { value: 'OPEN SD', label: 'OPEN SD (00:00 HRS)', timeGated: true },
   { value: 'FILE_CASE_REPORT', label: 'FILE A CASE / REPORT / ENTRY (OPEN CRIME REGISTRY)', timeGated: false },
   { value: 'FILE_EXHIBIT', label: 'HANDOVER EXHIBIT / FILE EXHIBIT (OPEN EXHIBITS)', timeGated: false },
+  { value: 'OPEN_CANINE', label: 'CANINE OPERATIONS (OPEN CANINE MODULE)', timeGated: false },
   { value: 'LOG_STATISTICS', label: 'LOG OPS STATISTICS (OPEN STATISTICS)', timeGated: false },
   { value: 'LOG_LOCKUP', label: 'DAILY LOCK-UP CENSUS (OPEN LOCK-UP MATRIX)', timeGated: false }
 ];
+
 
 const ALL_ACTION_VALUES = ACTION_NATURE_OPTIONS.map((o) => o.value);
 
@@ -56,6 +60,11 @@ const isExhibitLabel = (lbl = '') => {
 const isRedInkLabel = (lbl = '') =>
   isDutyHandoverLabel(lbl) || isExhibitLabel(lbl);
 
+const isMovementLabel = (lbl = '') => {
+  const u = String(lbl || '').trim().toUpperCase();
+  return u === 'BOOK OUT' || u === 'BOOK BACK';
+};
+
 const getEatClockMinutes = () => {
   try {
     const parts = new Intl.DateTimeFormat('en-GB', {
@@ -73,7 +82,7 @@ const getEatClockMinutes = () => {
   }
 };
 
-const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver = false }) => {
+const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver = false, onOpenCanine }) => {
   const role = String(currentUser?.role || '').trim().toUpperCase();
   const pos = String(currentUser?.position || '').trim().toUpperCase();
   const isGodMode =
@@ -159,6 +168,23 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
   // Pre-navigation exhibit handover state ("Who Brought What")
   const [pendingExhibitRedirect, setPendingExhibitRedirect] = useState(false);
   const [exhibitPromptActive, setExhibitPromptActive] = useState(false);
+  const [openCanineAfterSave, setOpenCanineAfterSave] = useState(false);
+
+  const triggerCanineDoor = (handoff = null) => {
+    if (handoff) {
+      try {
+        sessionStorage.setItem('kmp_canine_handoff', JSON.stringify(handoff));
+      } catch {
+        // ignore storage errors
+      }
+      window.dispatchEvent(new CustomEvent('kmp:open-canine-handoff', { detail: handoff }));
+    }
+    if (typeof onOpenCanine === 'function') {
+      onOpenCanine(handoff);
+    } else if (typeof setCurrentPage === 'function') {
+      setCurrentPage('canine');
+    }
+  };
 
   const [filterRegion, setFilterRegion] = useState('ALL REGIONS');
   const [filterStation, setFilterStation] = useState('ALL STATIONS');
@@ -331,6 +357,15 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     setPendingExhibitRedirect(false);
     setExhibitPromptActive(false);
 
+    if (val === 'OPEN_CANINE') {
+      triggerCanineDoor(null);
+      return;
+    }
+
+    if (!isMovementLabel(val)) {
+      setOpenCanineAfterSave(false);
+    }
+
     if (val === 'LOG_STATISTICS') {
       if (typeof setCurrentPage === 'function') {
         setCurrentPage('statistics');
@@ -360,6 +395,8 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     if (
       val === 'BOOK ON DUTY' ||
       val === 'BOOK OFF / OUT OF DUTY' ||
+      val === 'BOOK OUT' ||
+      val === 'BOOK BACK' ||
       val === 'CLOSE SD' ||
       val === 'OPEN SD'
     ) {
@@ -890,6 +927,7 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
           : onDutyPersonnelOptions.find((p) => p.key === selectedLoggerKey) || null;
 
       const shouldOpenExhibits = pendingExhibitRedirect || isExhibitLabel(formData.shift_label);
+      const shouldOpenCanine = openCanineAfterSave && isMovementLabel(formData.shift_label);
 
       const payload = {
         sd_ref: derivedRef,
@@ -906,7 +944,8 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         entered_by_name: pickedOfficer?.name || undefined,
         entered_by_phone: pickedOfficer?.phone || undefined,
         entered_by_email: pickedOfficer?.email || undefined,
-        open_exhibits_after_save: shouldOpenExhibits
+        open_exhibits_after_save: shouldOpenExhibits,
+        open_canine_after_save: shouldOpenCanine
       };
 
       const res = await authFetch('/api/v1/charge-office/handovers', {
@@ -963,10 +1002,28 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
         return;
       }
 
+      if (data.next_action === 'OPEN_CANINE' || shouldOpenCanine) {
+        setOpenCanineAfterSave(false);
+        const handoffState = data.movement_handoff || {
+          action: payload.shift_label,
+          sd_ref: payload.sd_ref,
+          station: finalStation,
+          region: finalRegion,
+          date_recorded: payload.date_recorded,
+          time_recorded: payload.time_recorded,
+          desk_officer: actorSignature,
+          charge_office_entry_id: data.id,
+          narrative: composedNarrative,
+        };
+        triggerCanineDoor(handoffState);
+        return;
+      }
+
       setFeedback({
         type: 'success',
         text: `SD Ref ${payload.sd_ref} (${payload.shift_label}) recorded cleanly for ${payload.station}.`
       });
+
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     } finally {
@@ -1043,7 +1100,14 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => triggerCanineDoor(null)}
+            className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold border border-indigo-400/50 flex items-center gap-1.5 cursor-pointer"
+          >
+            <Dog size={14} /> Canine Ops
+          </button>
           <button
             type="button"
             onClick={() => loadHandoverData(timePeriod)}
@@ -1757,6 +1821,20 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
               </div>
             )}
 
+            {isMovementLabel(formData.shift_label) && (
+              <label className="flex items-center gap-2 p-2.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30 text-xs font-bold text-indigo-900 dark:text-indigo-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={openCanineAfterSave}
+                  onChange={(e) => setOpenCanineAfterSave(e.target.checked)}
+                  className="w-4 h-4 accent-indigo-600 cursor-pointer"
+                />
+                <span>
+                  Open Canine Operations after saving to auto-fill this {formData.shift_label} SD Ref
+                </span>
+              </label>
+            )}
+
             <button
               type="submit"
               disabled={submitting || isReadOnlyObserver || !isLoggerUnlocked}
@@ -1769,6 +1847,8 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
                 ? 'Recording...'
                 : pendingExhibitRedirect || isExhibitLabel(formData.shift_label)
                 ? 'Save Charge Office Entry & Open Exhibits'
+                : openCanineAfterSave && isMovementLabel(formData.shift_label)
+                ? 'Save Charge Office Entry & Open Canine'
                 : `Record ${formData.shift_label}`}
             </button>
           </form>
@@ -1921,8 +2001,33 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200/80 dark:border-slate-700 text-[10px] font-bold text-slate-500 dark:text-slate-400">
                         <span>Signed By / Desk: {item.created_by_account || 'CHARGE_OFFICE'}</span>
-                        {item.division && <span>Division: {item.division}</span>}
+                        <div className="flex items-center gap-2">
+                          {item.division && <span>Division: {item.division}</span>}
+                          {isMovementLabel(lbl) && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                triggerCanineDoor({
+                                  action: lbl,
+                                  sd_ref: item.sd_ref,
+                                  station: item.station,
+                                  region: item.region,
+                                  date_recorded: item.date_recorded,
+                                  time_recorded: item.time_recorded,
+                                  desk_officer: item.created_by_account || 'CHARGE_OFFICE',
+                                  charge_office_entry_id: item.id,
+                                  narrative: item.handover_narrative,
+                                });
+                              }}
+                              className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-black uppercase flex items-center gap-1 cursor-pointer"
+                            >
+                              <Dog size={11} /> Use in Canine
+                            </button>
+                          )}
+                        </div>
                       </div>
+
                     </div>
                   );
                 })

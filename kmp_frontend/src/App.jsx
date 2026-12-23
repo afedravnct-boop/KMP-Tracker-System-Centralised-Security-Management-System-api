@@ -6,7 +6,7 @@ import {
   AlertTriangle, RadioReceiver, Eye, X, Building, Image, 
   Camera, Users, Home, Unlock, Send, Archive, PieChart,
   Bell, MessageSquare, Upload, ArrowLeft, ArrowRight, Globe, WifiOff, Wifi, FileText, Sparkles,
-  Truck, HelpCircle, Siren // 🟢 Add Truck here
+  Truck, HelpCircle, Siren, Dog // 🟢 Add Truck here
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import ReactQuill from 'react-quill-new';
@@ -323,9 +323,14 @@ const canAccessEvents = (user) => {
   const pos = String(user?.position || '').toUpperCase();
   const isSenior =
     user?.fnum === 'A/2408' ||
-    ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'RPC', 'DEPUTY_RPC', 'D_RPC', 'REGIONAL_ADMIN', 'DIVISION_ADMIN'].includes(role) ||
-    ['KMP COMMANDER', 'DEPUTY KMP COMMANDER', 'KMP ADMIN', 'RPC', 'DEPUTY RPC', 'REGIONAL ADMIN', 'DPC', 'DIVISION COMMANDER', 'EVENT CLEARANCE'].some((m) => pos.includes(m));
+    ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'RPC', 'DEPUTY_RPC', 'D_RPC', 'REGIONAL_ADMIN', 'DIVISION_ADMIN', 'DPC'].includes(role) ||
+    ['DIRECTOR OPS', 'DIRECTOR OPERATIONS', 'KMP COMMANDER', 'DEPUTY KMP COMMANDER', 'KMP ADMIN', 'RPC', 'DEPUTY RPC', 'REGIONAL ADMIN', 'DPC', 'DIVISION COMMANDER', 'EVENT CLEARANCE'].some((m) => pos.includes(m));
   return checkClearance(user, 'acc_events_management', isSenior);
+};
+
+const canAccessCanine = (user) => {
+  if (!user) return false;
+  return checkClearance(user, 'acc_canine', true);
 };
 
 const CHARGE_OFFICE_ALLOWED_PAGES = new Set([
@@ -335,6 +340,7 @@ const CHARGE_OFFICE_ALLOWED_PAGES = new Set([
   'lockup-matrix',
   'statistics',
   'exhibits',
+  'canine',
 ]);
 
 const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], onMasterExport, onViewConsolidated, adminCommsData, onAcknowledgeComm, onOpenInbox }) => {
@@ -588,6 +594,17 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
   </div>
 )}
 
+{canAccessCanine(currentUser) && (
+  <div onClick={() => setCurrentPage('canine')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-indigo-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-indigo-400 dark:hover:border-indigo-500 dark:hover:bg-slate-800 group">
+    <div className="w-8 h-8 rounded-full bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mr-2.5 group-hover:bg-indigo-600 group-hover:text-white transition-all shrink-0">
+      <Dog size={15} />
+    </div>
+    <div className="min-w-0">
+      <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Canine Operations</h3>
+      <p className="text-[10px] text-slate-500 dark:text-indigo-200/70 font-medium mt-0.5 leading-snug truncate">K9 book out, book back &amp; outcomes.</p>
+    </div>
+  </div>
+)}
 
         {canViewApprovals && (
           <div onClick={() => setCurrentPage('approvals')} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
@@ -1721,6 +1738,11 @@ const DashboardLayout = ({
       id: 'events_management',
       icon: <Shield size={20} className="text-amber-400" />
     } : null,
+    canAccessCanine(currentUser) ? {
+      name: 'Canine Operations',
+      id: 'canine',
+      icon: <Dog size={20} className="text-indigo-400" />
+    } : null,
     !isCOUser && canAccessInterop(currentUser) ? {
       name: 'Interoperability',
       id: 'interop',
@@ -2204,8 +2226,7 @@ const App = () => {
   const [adminCommsData, setAdminCommsData] = useState([]);  
   const [sessionReloadTick, setSessionReloadTick] = useState(0);
   const [sessionExpiredLock, setSessionExpiredLock] = useState(false);
-
-
+  const [canineHandoff, setCanineHandoff] = useState(null);
 
   const [filterRegion, setFilterRegion] = useState('ALL REGIONS');
   const [filterStation, setFilterStation] = useState('ALL STATIONS');
@@ -2794,6 +2815,10 @@ if (forceReload) {
             currentUser={currentUser}
             setCurrentPage={handlePageChange}
             isReadOnlyObserver={isReadOnlyObserver}
+            onOpenCanine={(handoff = null) => {
+              setCanineHandoff(handoff);
+              handlePageChange('canine');
+            }}
           />
         </ErrorBoundary>
       );
@@ -3110,11 +3135,15 @@ if (forceReload) {
       case 'charge_office_handover':
         return canAccessChargeOfficeHandover(currentUser) ? (
           <ErrorBoundary>
-            <ChargeOfficeHandover
-              currentUser={currentUser}
-              setCurrentPage={handlePageChange}
-              isReadOnlyObserver={isReadOnlyObserver}
-            />
+          <ChargeOfficeHandover
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
+            isReadOnlyObserver={isReadOnlyObserver}
+            onOpenCanine={(handoff = null) => {
+              setCanineHandoff(handoff);
+              handlePageChange('canine');
+            }}
+          />
           </ErrorBoundary>
         ) : (
           <HomeDashboard
@@ -3189,17 +3218,29 @@ if (forceReload) {
         );
 
       case 'canine':
-        return (
+        return canAccessCanine(currentUser) ? (
           <ErrorBoundary>
             <div className="p-4 md:p-6 max-w-[1600px] mx-auto">
               <CanineOperationsTab
                 currentUser={currentUser}
                 canCreate={!isReadOnlyObserver}
+                setCurrentPage={handlePageChange}
+                chargeOfficeHandoff={canineHandoff}
+                onClearHandoff={() => setCanineHandoff(null)}
               />
             </div>
           </ErrorBoundary>
+        ) : (
+          <HomeDashboard
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
+            onMasterExport={handleMasterExport}
+            onViewConsolidated={handleViewConsolidated}
+            adminCommsData={adminCommsData}
+            onAcknowledgeComm={handleAcknowledgeComm}
+            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
+          />
         );
-
 
       default:  
         return (

@@ -19,7 +19,7 @@ from app.database import get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
 
-router = APIRouter(prefix="/api/v1", tags=["Events Management & Canine"])
+router = APIRouter(prefix="/api/v1", tags=["Events Management"])
 
 EAT_TZ = pytz.timezone("Africa/Nairobi")
 _AUTH_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # omits ambiguous 0/O/1/I
@@ -432,28 +432,6 @@ class EventCommanderRemarksPayload(BaseModel):
     postpone_cancel_reason: Optional[str] = None
 
 
-class CanineCreatePayload(BaseModel):
-    f_num: str
-    rank: str
-    handler_name: str
-    dog_name: str
-    region: Optional[str] = None
-    station: Optional[str] = None
-    nature_of_incident: str
-    nature_of_incident_custom: Optional[str] = None
-    incident_reference: Optional[str] = None
-    book_out_ref: str
-    book_back_ref: Optional[str] = None
-    deployment_outcome: Optional[str] = "DISPATCHED"
-    handler_remarks: Optional[str] = None
-
-
-class CanineBookBackPayload(BaseModel):
-    book_back_ref: str
-    deployment_outcome: Optional[str] = "NO_TRACE"
-    handler_remarks: Optional[str] = None
-
-
 # ===================== EVENTS MANAGEMENT ENDPOINTS =====================
 @router.get("/events/my-capabilities")
 def get_my_events_capabilities(
@@ -816,6 +794,14 @@ def submit_commander_remarks(
     if not _is_senior_events_officer(current_user):
         raise HTTPException(status_code=403, detail="Clearance Denied: Only AOR Senior Officers can submit event remarks.")
 
+    caps = _resolve_command_capabilities(current_user)
+    if caps["tier"] == "DIRECTOR_OPS" and not caps["can_edit_ground_command_remarks"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Clearance Denied: Post-event ground commander remarks are restricted to ground commanders (KMP Commander, RPC, DPC).",
+        )
+    _ensure_events_schema(db)
+
     obj = db.query(models.EventManagement).filter(models.EventManagement.id == event_id).first()
     if not obj:
         raise HTTPException(status_code=404, detail="Event not found.")
@@ -844,99 +830,5 @@ def submit_commander_remarks(
         module="EVENTS_MANAGEMENT",
         target_id=obj.event_auth_no or obj.clearance_request_no,
         changes_summary=f"Submitted AOR Commander remarks on {obj.event_auth_no or obj.clearance_request_no} -> Status: {st}.",
-    )
-    return _serialize(obj)
-
-
-# ===================== CANINE OPERATIONS ENDPOINTS =====================
-@router.get("/canine")
-def list_canine_ops(
-    region: Optional[str] = Query(default=None),
-    station: Optional[str] = Query(default=None),
-    db: Session = Depends(get_db),
-    current_user: models.Users = Depends(get_current_user),
-):
-    q = db.query(models.CanineOperation)
-    if region and region.strip().upper() not in ("", "ALL", "ALL REGIONS"):
-        q = q.filter(func.upper(models.CanineOperation.region) == region.strip().upper())
-    if station and station.strip().upper() not in ("", "ALL", "ALL STATIONS"):
-        q = q.filter(func.upper(models.CanineOperation.station) == station.strip().upper())
-    rows = q.order_by(models.CanineOperation.id.desc()).all()
-    return [_serialize(r) for r in rows]
-
-
-@router.post("/canine")
-def create_canine_op(
-    payload: CanineCreatePayload,
-    db: Session = Depends(get_db),
-    logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user),
-):
-    eat_now = now_eat()
-    obj = models.CanineOperation(
-        date_created=eat_now.date(),
-        time_created=eat_now.strftime("%H:%M:%S EAT"),
-        created_at=eat_now,
-        f_num=payload.f_num.strip().upper(),
-        rank=payload.rank.strip().upper(),
-        handler_name=payload.handler_name.strip().upper(),
-        dog_name=payload.dog_name.strip().upper(),
-        region=(payload.region or getattr(current_user, "region", "") or "KMP HEADQUARTERS").strip().upper(),
-        station=(payload.station or getattr(current_user, "station", "") or "").strip().upper(),
-        nature_of_incident=payload.nature_of_incident.strip().upper(),
-        nature_of_incident_custom=(payload.nature_of_incident_custom or "").strip().upper() or None,
-        incident_reference=(payload.incident_reference or "").strip().upper() or None,
-        book_out_ref=payload.book_out_ref.strip().upper(),
-        book_back_ref=(payload.book_back_ref or "").strip().upper() or None,
-        book_back_time=eat_now.strftime("%H:%M:%S EAT") if payload.book_back_ref else None,
-        deployment_outcome=(payload.deployment_outcome or "DISPATCHED").strip().upper(),
-        handler_remarks=(payload.handler_remarks or "").strip() or None,
-        logged_by_fnum=str(current_user.fnum or "").strip().upper(),
-    )
-    db.add(obj)
-    db.flush()
-    obj.sn = obj.id
-    db.commit()
-    db.refresh(obj)
-
-    record_neon_activity(
-        logs_db=logs_db,
-        fnum=current_user.fnum,
-        action_type="CREATE",
-        module="CANINE_OPERATIONS",
-        target_id=str(obj.sn),
-        changes_summary=f"Logged Canine deployment #{obj.sn} — Dog: {obj.dog_name}, Handler: {obj.f_num} {obj.rank} {obj.handler_name}, Book Out: {obj.book_out_ref}.",
-    )
-    return _serialize(obj)
-
-
-@router.put("/canine/{op_id}/book-back")
-def update_canine_book_back(
-    op_id: int,
-    payload: CanineBookBackPayload,
-    db: Session = Depends(get_db),
-    logs_db: Session = Depends(get_logs_db),
-    current_user: models.Users = Depends(get_current_user),
-):
-    obj = db.query(models.CanineOperation).filter(models.CanineOperation.id == op_id).first()
-    if not obj:
-        raise HTTPException(status_code=404, detail="Canine operation record not found.")
-
-    eat_now = now_eat()
-    obj.book_back_ref = payload.book_back_ref.strip().upper()
-    obj.book_back_time = eat_now.strftime("%H:%M:%S EAT")
-    obj.deployment_outcome = (payload.deployment_outcome or "NO_TRACE").strip().upper()
-    if payload.handler_remarks is not None:
-        obj.handler_remarks = payload.handler_remarks.strip() or obj.handler_remarks
-    db.commit()
-    db.refresh(obj)
-
-    record_neon_activity(
-        logs_db=logs_db,
-        fnum=current_user.fnum,
-        action_type="UPDATE",
-        module="CANINE_OPERATIONS",
-        target_id=str(obj.sn),
-        changes_summary=f"Booked back Canine #{obj.sn} ({obj.dog_name}) — Ref: {obj.book_back_ref}, Outcome: {obj.deployment_outcome}.",
     )
     return _serialize(obj)

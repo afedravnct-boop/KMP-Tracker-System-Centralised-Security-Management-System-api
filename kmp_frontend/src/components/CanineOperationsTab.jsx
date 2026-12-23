@@ -1,6 +1,6 @@
 // src/components/CanineOperationsTab.jsx
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { Shield, PlusCircle, CheckCircle, Search, Eye } from 'lucide-react';
+import { Shield, PlusCircle, CheckCircle, Search, Eye, Home, X, ArrowRightCircle } from 'lucide-react';
 import { authFetch } from '../api';
 
 const COMMON_INCIDENTS = [
@@ -42,7 +42,13 @@ function getCommandScopeLabel(user) {
   return `CHARGE OFFICE DESK (${user?.station || 'STATION'})`;
 }
 
-export default function CanineOperationsTab({ currentUser, canCreate = true }) {
+export default function CanineOperationsTab({
+  currentUser,
+  canCreate = true,
+  setCurrentPage,
+  chargeOfficeHandoff = null,
+  onClearHandoff,
+}) {
   const [ops, setOps] = useState([]);
   const [chargeRefs, setChargeRefs] = useState([]);
   const [msg, setMsg] = useState(null);
@@ -53,6 +59,20 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
     book_back_time: '',
     deployment_outcome: 'NO_TRACE',
     handler_remarks: '',
+  });
+
+  const [activeHandoff, setActiveHandoff] = useState(() => {
+    if (chargeOfficeHandoff) return chargeOfficeHandoff;
+    try {
+      const saved = sessionStorage.getItem('kmp_canine_handoff');
+      if (saved) {
+        sessionStorage.removeItem('kmp_canine_handoff');
+        return JSON.parse(saved);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return null;
   });
 
   const [form, setForm] = useState({
@@ -73,6 +93,53 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
   });
 
   const scopeBadge = useMemo(() => getCommandScopeLabel(currentUser), [currentUser]);
+
+  const dismissHandoff = useCallback(() => {
+    setActiveHandoff(null);
+    try {
+      sessionStorage.removeItem('kmp_canine_handoff');
+    } catch {
+      // ignore storage errors
+    }
+    if (typeof onClearHandoff === 'function') {
+      onClearHandoff();
+    }
+  }, [onClearHandoff]);
+
+  // Sync incoming handoff from App.jsx prop
+  useEffect(() => {
+    if (chargeOfficeHandoff) {
+      setActiveHandoff(chargeOfficeHandoff);
+    }
+  }, [chargeOfficeHandoff]);
+
+  // Listen for live handoff events dispatched from ChargeOfficeHandover.jsx
+  useEffect(() => {
+    const onHandoffEvent = (e) => {
+      if (e?.detail) {
+        setActiveHandoff(e.detail);
+      }
+    };
+    window.addEventListener('kmp:open-canine-handoff', onHandoffEvent);
+    return () => window.removeEventListener('kmp:open-canine-handoff', onHandoffEvent);
+  }, []);
+
+  // Pre-fill form fields automatically whenever a Charge Office handoff is active
+  useEffect(() => {
+    if (!activeHandoff) return;
+    const action = String(activeHandoff.action || '').trim().toUpperCase();
+    const sdRef = String(activeHandoff.sd_ref || '').trim().toUpperCase();
+    const timeRec = String(activeHandoff.time_recorded || '').trim();
+
+    setForm((prev) => ({
+      ...prev,
+      region: (activeHandoff.region || prev.region || 'KMP HEADQUARTERS').toUpperCase(),
+      station: (activeHandoff.station || prev.station || '').toUpperCase(),
+      book_out_ref: action === 'BOOK OUT' && sdRef ? sdRef : prev.book_out_ref,
+      book_back_ref: action === 'BOOK BACK' && sdRef ? sdRef : prev.book_back_ref,
+      book_back_time: action === 'BOOK BACK' && timeRec ? timeRec : prev.book_back_time,
+    }));
+  }, [activeHandoff]);
 
   const fetchData = useCallback(async () => {
     try {
@@ -123,6 +190,7 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || 'Failed to save Canine entry.');
       setMsg({ type: 'ok', text: `Canine Deployment #${data.sn} recorded under Charge Office (${data.book_out_ref}).` });
+      dismissHandoff();
       setForm({
         ...form,
         f_num: '',
@@ -151,13 +219,26 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bookBackForm),
       });
-      if (!res.ok) throw new Error('Failed to record Book Back.');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Failed to record Book Back.');
       setBookBackTarget(null);
-      setMsg({ type: 'ok', text: `Book Back recorded at ${bookBackForm.book_back_time || 'EAT'}.` });
+      dismissHandoff();
+      setMsg({ type: 'ok', text: `Book Back recorded (${bookBackForm.book_back_ref}) at ${bookBackForm.book_back_time || 'EAT'}.` });
       fetchData();
     } catch (err) {
       setMsg({ type: 'error', text: err.message });
     }
+  };
+
+  const openBookBackModal = (op) => {
+    const isBookBackHandoff = String(activeHandoff?.action || '').toUpperCase() === 'BOOK BACK';
+    setBookBackTarget(op);
+    setBookBackForm({
+      book_back_ref: isBookBackHandoff ? String(activeHandoff.sd_ref || '').toUpperCase() : '',
+      book_back_time: isBookBackHandoff ? String(activeHandoff.time_recorded || '') : '',
+      deployment_outcome: 'NO_TRACE',
+      handler_remarks: op.handler_remarks || '',
+    });
   };
 
   const visibleOps = useMemo(() => {
@@ -169,21 +250,74 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
     );
   }, [ops, search]);
 
+  const isBookBackHandoff = String(activeHandoff?.action || '').toUpperCase() === 'BOOK BACK';
+
   return (
     <div className="space-y-5 font-[Tahoma] text-slate-900 dark:text-slate-100">
       <div className="bg-slate-900 text-white px-5 py-3.5 rounded-xl flex flex-wrap items-center justify-between gap-2 border border-slate-800">
         <div>
           <h2 className="text-sm font-black uppercase tracking-wider flex items-center gap-2">
-            <Shield size={16} className="text-amber-400" /> Charge Office — Canine Operations Module
+            <Shield size={16} className="text-amber-400" /> Canine Operations Module
           </h2>
           <p className="text-[11px] text-slate-400">
-            Independent Charge Office ledger linked to station SD/handover references
+            Independent K9 deployment ledger linked to Charge Office BOOK OUT / BOOK BACK SD references
           </p>
         </div>
-        <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1.5">
-          <Eye size={12} /> {scopeBadge}
-        </span>
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1.5">
+            <Eye size={12} /> {scopeBadge}
+          </span>
+          {typeof setCurrentPage === 'function' && (
+            <>
+              <button
+                type="button"
+                onClick={() => setCurrentPage('charge_office_handover')}
+                className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-[10px] font-black uppercase cursor-pointer"
+              >
+                Charge Office Door
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrentPage('home')}
+                className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-black uppercase flex items-center gap-1 cursor-pointer"
+              >
+                <Home size={12} /> Dashboard
+              </button>
+            </>
+          )}
+        </div>
       </div>
+
+      {/* Active Charge Office Handoff Banner */}
+      {activeHandoff && (
+        <div className="p-3.5 rounded-xl border border-indigo-400 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-950 dark:text-indigo-100 flex flex-wrap items-start justify-between gap-3 text-xs">
+          <div className="space-y-1">
+            <div className="font-black uppercase flex items-center gap-1.5 text-indigo-700 dark:text-indigo-300">
+              <ArrowRightCircle size={14} />
+              Charge Office {activeHandoff.action || 'MOVEMENT'} Handoff Active — SD Ref: {activeHandoff.sd_ref}
+              {activeHandoff.time_recorded ? ` (${activeHandoff.time_recorded})` : ''}
+            </div>
+            <p className="text-[11px]">
+              {isBookBackHandoff
+                ? 'Click "+ Record Book Back" on the returning K9 deployment in the ledger below to auto-fill this Book Back SD Ref and time.'
+                : 'Book Out SD Ref, Region, and Station have been pre-filled in the Canine entry form below.'}
+            </p>
+            {activeHandoff.narrative && (
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 italic line-clamp-2">
+                SD Note: {activeHandoff.narrative}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={dismissHandoff}
+            className="p-1 rounded-lg hover:bg-indigo-200 dark:hover:bg-indigo-900 cursor-pointer"
+            title="Dismiss Handoff"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      )}
 
       {msg && (
         <div className={`p-3 rounded-xl text-xs font-bold border flex items-center gap-2 ${msg.type === 'error' ? 'bg-red-50 border-red-300 text-red-800' : 'bg-emerald-50 border-emerald-300 text-emerald-800'}`}>
@@ -194,9 +328,9 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
 
       <div className={`grid grid-cols-1 ${canCreate ? 'lg:grid-cols-12' : 'lg:grid-cols-1'} gap-5`}>
         {canCreate && (
-          <form onSubmit={handleCreate} className="lg:col-span-4 bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+          <form onSubmit={handleCreate} className="lg:col-span-4 bg-white dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 text-xs h-fit">
             <h3 className="font-black uppercase border-b pb-2 flex items-center gap-1.5">
-              <PlusCircle size={14} className="text-blue-600" /> Charge Office Canine Entry
+              <PlusCircle size={14} className="text-blue-600" /> Canine Deployment Entry
             </h3>
 
             <div className="grid grid-cols-2 gap-2">
@@ -237,7 +371,7 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
                   ))}
                 </select>
               )}
-              <input required value={form.book_out_ref} onChange={(e) => setForm({ ...form, book_out_ref: e.target.value.toUpperCase() })} placeholder="e.g. SD/04/12/2026" className="w-full p-2 rounded border bg-white dark:bg-slate-950 font-mono font-bold" />
+              <input required value={form.book_out_ref} onChange={(e) => setForm({ ...form, book_out_ref: e.target.value.toUpperCase() })} placeholder="e.g. 04/23/12/2026" className="w-full p-2 rounded border bg-white dark:bg-slate-950 font-mono font-bold" />
             </div>
 
             <div className="grid grid-cols-2 gap-2">
@@ -260,7 +394,7 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
             <div><label className="block text-[10px] font-black uppercase mb-1">Handler Remarks</label><textarea rows={2} value={form.handler_remarks} onChange={(e) => setForm({ ...form, handler_remarks: e.target.value })} className="w-full p-2 rounded border bg-white dark:bg-slate-950" /></div>
 
             <button type="submit" className="w-full py-2.5 bg-blue-700 hover:bg-blue-800 text-white font-black rounded-lg uppercase cursor-pointer">
-              Save Charge Office Canine Entry
+              Save Canine Deployment Entry
             </button>
           </form>
         )}
@@ -300,13 +434,12 @@ export default function CanineOperationsTab({ currentUser, canCreate = true }) {
                       ) : canCreate ? (
                         <button
                           type="button"
-                          onClick={() => {
-                            setBookBackTarget(op);
-                            setBookBackForm({ book_back_ref: '', book_back_time: '', deployment_outcome: 'NO_TRACE', handler_remarks: op.handler_remarks || '' });
-                          }}
-                          className="text-blue-600 underline font-bold cursor-pointer"
+                          onClick={() => openBookBackModal(op)}
+                          className={`underline font-bold cursor-pointer ${
+                            isBookBackHandoff ? 'text-indigo-600 dark:text-indigo-400 animate-pulse' : 'text-blue-600'
+                          }`}
                         >
-                          + Record Book Back
+                          {isBookBackHandoff ? `+ Apply ${activeHandoff.sd_ref} (Book Back)` : '+ Record Book Back'}
                         </button>
                       ) : (
                         <span className="text-amber-500">Pending Book Back</span>

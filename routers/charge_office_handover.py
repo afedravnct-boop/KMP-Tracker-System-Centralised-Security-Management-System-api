@@ -739,6 +739,7 @@ class ChargeOfficeHandoverCreate(BaseModel):
     entered_by_phone: Optional[str] = None
     entered_by_email: Optional[str] = None
     open_exhibits_after_save: Optional[bool] = False
+    open_canine_after_save: Optional[bool] = False
 
 
 def _is_god_mode_user(user: models.Users) -> bool:
@@ -1319,6 +1320,8 @@ def create_charge_office_handover(
             ),
         )
 
+        is_movement_action = entry_type in ("BOOK OUT", "BOOK BACK")
+        is_canine_redirect = bool(getattr(payload, "open_canine_after_save", False) and is_movement_action)
         is_exhibit_redirect = bool(payload.open_exhibits_after_save or "EXHIBIT" in entry_type)
         updated_lifecycle = _compute_sd_lifecycle_state(db, HandoverModel, final_station, clean_date)
 
@@ -1341,7 +1344,10 @@ def create_charge_office_handover(
             "officer_rank": getattr(new_entry, "officer_rank", None),
             "officer_name": getattr(new_entry, "officer_name", None),
             "sd_lifecycle": updated_lifecycle,
-            "next_action": "OPEN_EXHIBITS" if is_exhibit_redirect else None,
+            "next_action": (
+                "OPEN_EXHIBITS" if is_exhibit_redirect
+                else ("OPEN_CANINE" if is_canine_redirect else None)
+            ),
             "exhibits_handoff": {
                 "sd_ref": new_entry.sd_ref,
                 "station": new_entry.station,
@@ -1350,6 +1356,17 @@ def create_charge_office_handover(
                 "charge_office_entry_id": new_entry.id,
                 "handover_facts": new_entry.handover_narrative,
             } if is_exhibit_redirect else None,
+            "movement_handoff": {
+                "action": entry_type,
+                "sd_ref": new_entry.sd_ref,
+                "station": new_entry.station,
+                "region": new_entry.region,
+                "date_recorded": new_entry.date_recorded,
+                "time_recorded": new_entry.time_recorded,
+                "desk_officer": created_account,
+                "charge_office_entry_id": new_entry.id,
+                "narrative": new_entry.handover_narrative,
+            } if is_movement_action else None,
         }
     except Exception as exc:
         db.rollback()
@@ -1357,7 +1374,6 @@ def create_charge_office_handover(
             status_code=500,
             detail=f"Failed to save Charge Office handover record: {str(exc)}",
         )
-
 
 @router.get("/lockup-metrics")
 def get_charge_office_lockup_metrics(

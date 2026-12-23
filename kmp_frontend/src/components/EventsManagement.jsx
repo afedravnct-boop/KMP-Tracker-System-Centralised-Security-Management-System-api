@@ -53,6 +53,14 @@ const reqStatusBadgeClass = (st) => {
   }
 };
 
+const getExistingCascadeRemark = (ev, actionType) => {
+  if (!ev) return '';
+  if (actionType === 'KMP_COMMANDER_REMARKS') return ev.kmp_commander_remarks || '';
+  if (actionType === 'RPC_REMARKS') return ev.rpc_remarks || '';
+  if (actionType === 'DPC_ACKNOWLEDGED') return ev.dpc_acknowledgment || '';
+  return '';
+};
+
 export default function EventsManagement({ currentUser, highlightAuthNo = '' }) {
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -61,7 +69,7 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
 
   const [capabilities, setCapabilities] = useState({
     tier: 'SENIOR_OFFICER',
-    can_manage_intake_and_decision: true,
+    can_manage_intake_and_decision: false,
     can_edit_ground_command_remarks: false,
     allowed_command_actions: [],
   });
@@ -131,7 +139,7 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
         setCapabilities(data);
       }
     } catch {
-      // keep defaults
+      // keep safe read-only defaults
     }
   }, []);
 
@@ -292,7 +300,7 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
         </div>
         <div className="flex items-center gap-2">
           <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[10px] font-black uppercase text-amber-300">
-            Tier: {capabilities.tier.replace(/_/g, ' ')}
+            Tier: {String(capabilities.tier || 'SENIOR_OFFICER').replace(/_/g, ' ')}
           </span>
           <div className="flex items-center gap-1.5 bg-slate-800 border border-slate-700 rounded-lg px-2 py-1">
             <Filter size={12} className="text-slate-400" />
@@ -405,7 +413,8 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
           ) : (
             events.map((ev) => {
               const reqStatus = String(ev.request_status || (ev.event_auth_no ? 'CLEARED' : 'PENDING_ACTION')).toUpperCase();
-              const isPendingRemarks = ev.commander_status === 'PENDING_COMMANDER_REMARKS';
+              const cmdStatus = String(ev.commander_status || 'PENDING_COMMANDER_REMARKS').toUpperCase();
+              const isPendingRemarks = cmdStatus === 'PENDING_COMMANDER_REMARKS';
               const isHighlighted = activeHighlight && (ev.event_auth_no === activeHighlight || ev.clearance_request_no === activeHighlight);
 
               return (
@@ -435,11 +444,11 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
                       </span>
                       <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
                         isPendingRemarks ? 'bg-amber-100 text-amber-800' :
-                        ev.commander_status === 'SUCCESSFULLY_DONE' ? 'bg-emerald-100 text-emerald-800' :
-                        ev.commander_status === 'CONDUCTED_WITH_INCIDENTS' ? 'bg-orange-100 text-orange-800' :
+                        cmdStatus === 'SUCCESSFULLY_DONE' ? 'bg-emerald-100 text-emerald-800' :
+                        cmdStatus === 'CONDUCTED_WITH_INCIDENTS' ? 'bg-orange-100 text-orange-800' :
                         'bg-red-100 text-red-800'
                       }`}>
-                        {ev.commander_status.replace(/_/g, ' ')}
+                        {cmdStatus.replace(/_/g, ' ')}
                       </span>
                     </div>
                   </div>
@@ -489,6 +498,24 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
                     </div>
                   )}
 
+                  {/* Post-Event Outcome Details (Read-Only Visibility for All Tiers) */}
+                  {!isPendingRemarks && (ev.incident_details || ev.improvement_suggestions || ev.postpone_cancel_reason || ev.commander_remarks_by) && (
+                    <div className="mt-2 p-2.5 rounded-lg bg-amber-50/60 dark:bg-slate-950 border border-amber-200/80 dark:border-slate-800 space-y-1 text-[11px]">
+                      <div className="text-[9px] font-black uppercase text-amber-700 dark:text-amber-400 tracking-wider">
+                        Post-Event AOR Commander Outcome {ev.commander_remarks_by ? `— ${ev.commander_remarks_by}` : ''}
+                      </div>
+                      {ev.incident_details && (
+                        <div><strong className="text-orange-700 dark:text-orange-400">Incident(s):</strong> {ev.incident_details}</div>
+                      )}
+                      {ev.improvement_suggestions && (
+                        <div><strong className="text-blue-700 dark:text-blue-400">Recommendations:</strong> {ev.improvement_suggestions}</div>
+                      )}
+                      {ev.postpone_cancel_reason && (
+                        <div><strong className="text-red-700 dark:text-red-400">Reason:</strong> {ev.postpone_cancel_reason}</div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Action Footer */}
                   <div className="mt-3 pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap justify-between items-center gap-2">
                     <span className="text-[10px] text-slate-400 font-mono"><Clock size={11} className="inline mr-1" />{ev.date_created} {ev.time_created}</span>
@@ -523,10 +550,11 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
                         <button
                           type="button"
                           onClick={() => {
+                            const defaultAction = capabilities.allowed_command_actions[0].value;
                             setActiveCascadeEvent(ev);
                             setCascadeForm({
-                              action_type: capabilities.allowed_command_actions[0].value,
-                              remarks: '',
+                              action_type: defaultAction,
+                              remarks: getExistingCascadeRemark(ev, defaultAction),
                             });
                           }}
                           className="px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase bg-amber-500 hover:bg-amber-600 text-slate-950 cursor-pointer flex items-center gap-1"
@@ -535,21 +563,23 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveRemarksEvent(ev);
-                          setRemarksForm({
-                            commander_status: isPendingRemarks ? 'SUCCESSFULLY_DONE' : ev.commander_status,
-                            incident_details: ev.incident_details || '',
-                            improvement_suggestions: ev.improvement_suggestions || '',
-                            postpone_cancel_reason: ev.postpone_cancel_reason || '',
-                          });
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase bg-slate-800 hover:bg-slate-700 text-white cursor-pointer"
-                      >
-                        {isPendingRemarks ? 'Post-Event Remarks' : 'Update Outcome'}
-                      </button>
+                      {capabilities.can_edit_ground_command_remarks && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveRemarksEvent(ev);
+                            setRemarksForm({
+                              commander_status: isPendingRemarks ? 'SUCCESSFULLY_DONE' : cmdStatus,
+                              incident_details: ev.incident_details || '',
+                              improvement_suggestions: ev.improvement_suggestions || '',
+                              postpone_cancel_reason: ev.postpone_cancel_reason || '',
+                            });
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg text-[10px] font-black uppercase bg-slate-800 hover:bg-slate-700 text-white cursor-pointer"
+                        >
+                          {isPendingRemarks ? 'Post-Event Remarks' : 'Update Outcome'}
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -606,6 +636,11 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
                 ))}
               </select>
             </div>
+            {decisionForm.request_status === 'CLEARED' && !activeDecisionEvent.ura_receipt_no && (
+              <div className="p-2.5 rounded-lg bg-amber-950/60 border border-amber-500/50 text-amber-200 text-[11px]">
+                Note: No URA receipt is logged on this request yet. Confirm whether this event is revenue-exempt before issuing final clearance.
+              </div>
+            )}
             <div>
               <label className="block text-[10px] font-bold uppercase text-slate-300 mb-1">Decision Notes / Conditions</label>
               <textarea
@@ -635,7 +670,13 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
               <label className="block text-[10px] font-bold uppercase text-slate-300 mb-1">Command Action (Scoped to Your Tier) *</label>
               <select
                 value={cascadeForm.action_type}
-                onChange={(e) => setCascadeForm({ ...cascadeForm, action_type: e.target.value })}
+                onChange={(e) => {
+                  const nextAction = e.target.value;
+                  setCascadeForm({
+                    action_type: nextAction,
+                    remarks: getExistingCascadeRemark(activeCascadeEvent, nextAction),
+                  });
+                }}
                 className="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 font-bold"
               >
                 {capabilities.allowed_command_actions.map((a) => (
@@ -666,8 +707,8 @@ export default function EventsManagement({ currentUser, highlightAuthNo = '' }) 
         </div>
       )}
 
-      {/* Existing Post-Event AOR Commander Remarks Modal */}
-      {activeRemarksEvent && (
+      {/* Post-Event AOR Commander Remarks Modal */}
+      {activeRemarksEvent && capabilities.can_edit_ground_command_remarks && (
         <div className="fixed inset-0 bg-black/80 z-[9999] flex items-center justify-center p-4">
           <form onSubmit={handleSaveRemarks} className="bg-slate-900 text-white border border-slate-700 rounded-2xl w-full max-w-lg p-6 space-y-4 text-xs">
             <h3 className="text-sm font-black uppercase text-amber-400">
