@@ -43,6 +43,8 @@ import InteropGateway from './components/InteropCasePanel';
 import InteropHubPage from './components/InteropHubPage';
 import EventsManagement from './components/EventsManagement';
 import CanineOperationsTab from './components/CanineOperationsTab';
+import DisciplinaryRecords from './components/DisciplinaryRecords';
+
 
 import { isStationEquivalent, checkClearance, isChargeOfficeAccount, calculateGrandTotals, stripHtmlTags, canViewGlobalJurisdiction, formatEATDateTime } from './helpers';
 
@@ -357,10 +359,10 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
   const canViewAnalytics = checkClearance(currentUser, 'acc_analytics', true);
   const canViewHR = checkClearance(currentUser, 'acc_hr', true);
   const canViewExhibits = checkClearance(currentUser, 'acc_exhibits', true);
-  
-  // 🟢 Clearance check for Daily Lock-up Matrix module
+
+  // Clearance check for Daily Lock-up Matrix module
   const canViewLockup = checkClearance(currentUser, 'acc_lockup', true);
-  
+
   const canViewApprovals = checkClearance(currentUser, 'acc_approvals', isAdmin || ['RPC', 'ASSISTANT_SUPER_ADMIN'].includes(currentUser?.role));
   const canViewConsolidated = checkClearance(currentUser, 'acc_consolidated', isAdmin || currentUser?.permissions?.consolidated);
   const canExportData = checkClearance(currentUser, 'export_data', isRPC || currentUser?.permissions?.export_data);
@@ -368,12 +370,11 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
   const canViewChargeOffice = canAccessChargeOfficeHandover(currentUser);
   const canViewEru999 = checkClearance(currentUser, 'acc_eru_999', true);
 
-
   const hasUnread = adminCommsData?.hasUnread === true;
 
   return (
     <div className="px-3 py-2 md:px-4 md:py-2.5 max-w-[1400px] mx-auto space-y-2.5 relative z-10 animate-in fade-in duration-300">
-      
+
       {/* Compact Header & Badge */}
       <div className="text-center flex flex-col items-center">
         <img src="/upf_badge.png" alt="UPF Logo" className="w-11 h-11 mb-0.5 object-contain drop-shadow-md contrast-200 brightness-75 dark:contrast-100" />
@@ -388,13 +389,13 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
       <div className="w-full">
         <h3 className="text-center text-[11px] font-bold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 py-1.5 px-3 rounded-lg border border-slate-200 dark:border-slate-700 shadow-sm">
           Welcome, <span className="text-blue-700 dark:text-blue-400">{currentUser.rank} {currentUser.name}</span>. Select an operational module.
-        </h3>   
+        </h3>
       </div>
 
       {/* Compact Command Dispatches & Alerts Banner */}
       <div onClick={onOpenInbox} className={`rounded-xl px-3 py-2 flex items-center cursor-pointer transition-all group relative overflow-hidden ${
-        hasUnread 
-          ? "bg-blue-50 dark:bg-blue-900/40 border border-blue-400 dark:border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.3)] animate-pulse ring-1 ring-blue-400" 
+        hasUnread
+          ? "bg-blue-50 dark:bg-blue-900/40 border border-blue-400 dark:border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.3)] animate-pulse ring-1 ring-blue-400"
           : "bg-white dark:bg-slate-900 shadow-sm border border-slate-200 dark:border-slate-700 hover:shadow-md hover:-translate-y-0.5 hover:border-green-400 dark:hover:border-green-500"
       }`}>
         {hasUnread && (
@@ -404,15 +405,15 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
           </>
         )}
         <div className={`w-8 h-8 rounded-full flex items-center justify-center mr-2.5 transition-colors shrink-0 ${
-          hasUnread 
-            ? "bg-blue-100 dark:bg-blue-800 text-blue-600 dark:text-blue-300" 
+          hasUnread
+            ? "bg-blue-100 dark:bg-blue-800 text-blue-600 dark:text-blue-300"
             : "bg-slate-900 dark:bg-slate-800 text-white group-hover:bg-slate-800 dark:group-hover:bg-slate-700"
         }`}>
           <RadioReceiver size={15} className={hasUnread ? "animate-bounce" : ""} />
         </div>
         <div className="flex-1 min-w-0">
           <h3 className={`text-xs leading-tight ${hasUnread ? "font-black text-blue-900 dark:text-blue-300" : "font-extrabold text-slate-900 dark:text-white"}`}>
-            Command Dispatches & Alerts
+            Command Dispatches &amp; Alerts
           </h3>
           <p className="text-[10px] font-medium mt-0.5 truncate transition-colors duration-300">
             {hasUnread ? (
@@ -424,220 +425,184 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
         </div>
       </div>
 
-      {/* Compact Module Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 w-full">
+      {/* Uniform Module Grid — Column Colors via .kmp-module-grid in src/index.css (Black | Yellow | Red | Blue) */}
+      <div className="kmp-module-grid">
         {canViewCrime && (
-          <div onClick={() => setCurrentPage('reports')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-blue-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-blue-300 dark:hover:border-blue-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center mr-2.5 group-hover:bg-blue-600 group-hover:text-white dark:group-hover:bg-blue-500 transition-all shrink-0">
-              <LayoutDashboard size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('reports')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><LayoutDashboard size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Crime Registry</h3>
-              <p className="text-[10px] text-slate-500 dark:text-blue-200/70 font-medium mt-0.5 leading-snug truncate">Log and track daily incidents.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Log and track daily incidents.</p>
             </div>
           </div>
         )}
 
         {canViewEru999 && (
-          <div onClick={() => setCurrentPage('eru_999')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-red-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-red-400 dark:hover:border-red-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-red-50 dark:bg-red-500/20 text-red-600 dark:text-red-400 flex items-center justify-center mr-2.5 group-hover:bg-red-600 group-hover:text-white dark:group-hover:bg-red-500 transition-all shrink-0">
-              <Siren size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('eru_999')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Siren size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">999 ERU</h3>
-              <p className="text-[10px] text-slate-500 dark:text-red-200/70 font-medium mt-0.5 leading-snug truncate">Emergency calls &amp; patrol response.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Emergency calls &amp; patrol response.</p>
             </div>
           </div>
         )}
 
         {canViewLockup && (
-          <div onClick={() => setCurrentPage('lockup-matrix')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-500 group-hover:text-white transition-all shrink-0">
-              <Lock size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('lockup-matrix')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Lock size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Daily Lock-up Matrix</h3>
-              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Cell census &amp; detention durations.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Cell census &amp; detention durations.</p>
             </div>
           </div>
         )}
-        
+
         {canViewOps && (
-          <div onClick={() => setCurrentPage('statistics')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-indigo-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-indigo-300 dark:hover:border-indigo-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mr-2.5 group-hover:bg-indigo-600 group-hover:text-white dark:group-hover:bg-indigo-500 transition-all shrink-0">
-              <BarChart3 size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('statistics')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><BarChart3 size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">OPS Statistics</h3>
-              <p className="text-[10px] text-slate-500 dark:text-indigo-200/70 font-medium mt-0.5 leading-snug truncate">Weekly numerical aggregates.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Weekly numerical aggregates.</p>
             </div>
           </div>
         )}
 
         {canViewStories && (
-          <div onClick={() => setCurrentPage('success')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-500 group-hover:text-white transition-all shrink-0">
-              <Trophy size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('success')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Trophy size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Success Stories</h3>
-              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Document tactical milestones.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Document tactical milestones.</p>
             </div>
           </div>
         )}
 
         {canViewEst && (
-          <div onClick={() => setCurrentPage('establishments')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-emerald-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-emerald-300 dark:hover:border-emerald-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-emerald-50 dark:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mr-2.5 group-hover:bg-emerald-600 group-hover:text-white dark:group-hover:bg-emerald-500 transition-all shrink-0">
-              <Building size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('establishments')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Building size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Establishments</h3>
-              <p className="text-[10px] text-slate-500 dark:text-emerald-200/70 font-medium mt-0.5 leading-snug truncate">Map divisions, stations, posts.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Map divisions, stations, posts.</p>
             </div>
           </div>
         )}
 
         {canViewExhibits && (
-          <div onClick={() => setCurrentPage('exhibits')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-teal-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-teal-400 dark:hover:border-teal-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-teal-50 dark:bg-teal-500/20 text-teal-600 dark:text-teal-400 flex items-center justify-center mr-2.5 group-hover:bg-teal-600 group-hover:text-white dark:group-hover:bg-teal-500 transition-all shrink-0">
-              <Truck size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('exhibits')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Truck size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Impounded Exhibits</h3>
-              <p className="text-[10px] text-slate-500 dark:text-teal-200/70 font-medium mt-0.5 leading-snug truncate">Fleet &amp; property registry.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Fleet &amp; property registry.</p>
             </div>
           </div>
         )}
 
         {canViewAnalytics && (
-          <div onClick={() => setCurrentPage('analytics')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-cyan-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-cyan-400 dark:hover:border-cyan-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-cyan-50 dark:bg-cyan-500/20 text-cyan-600 dark:text-cyan-400 flex items-center justify-center mr-2.5 group-hover:bg-cyan-600 group-hover:text-white dark:group-hover:bg-cyan-500 transition-all shrink-0">
-              <PieChart size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('analytics')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><PieChart size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Analytics Dashboard</h3>
-              <p className="text-[10px] text-slate-500 dark:text-cyan-200/70 font-medium mt-0.5 leading-snug truncate">Graphs, cross-tabs &amp; reports.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Graphs, cross-tabs &amp; reports.</p>
             </div>
           </div>
         )}
 
         {canViewHR && (
-          <div onClick={() => setCurrentPage('nominal-roll')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-purple-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-purple-300 dark:hover:border-purple-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-purple-50 dark:bg-purple-500/20 text-purple-600 dark:text-purple-400 flex items-center justify-center mr-2.5 group-hover:bg-purple-600 group-hover:text-white dark:group-hover:bg-purple-500 transition-all shrink-0">
-              <Users size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('nominal-roll')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Users size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Nominal Roll</h3>
-              <p className="text-[10px] text-slate-500 dark:text-purple-200/70 font-medium mt-0.5 leading-snug truncate">Personnel deployment registry.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Personnel deployment registry.</p>
             </div>
           </div>
         )}
 
         {checkClearance(currentUser, 'acc_documents', true) && (
-          <div onClick={() => setCurrentPage('reports_hub')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-blue-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-blue-400 dark:hover:border-blue-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center mr-2.5 group-hover:bg-blue-600 group-hover:text-white dark:group-hover:bg-blue-500 transition-all shrink-0">
-              <FileText size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('reports_hub')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><FileText size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Documents &amp; Reports</h3>
-              <p className="text-[10px] text-slate-500 dark:text-blue-200/70 font-medium mt-0.5 leading-snug truncate">Universal file intake hub.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Universal file intake hub.</p>
             </div>
           </div>
         )}
 
         {checkClearance(currentUser, 'acc_ai', true) && (
-          <div onClick={() => setCurrentPage('ai_console')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-500 group-hover:text-white transition-all shrink-0">
-              <Sparkles size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('ai_console')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Sparkles size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">AI Command Console</h3>
-              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Natural language intelligence queries.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Natural language intelligence queries.</p>
             </div>
           </div>
         )}
 
         {canViewChargeOffice && (
-          <div onClick={() => setCurrentPage('charge_office_handover')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-600 group-hover:text-white transition-all shrink-0">
-              <Shield size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('charge_office_handover')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Shield size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Charge Office Handover</h3>
-              <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">SD shift handover &amp; takeover log.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">SD shift handover &amp; takeover log.</p>
             </div>
           </div>
         )}
 
         {canAccessInterop(currentUser) && (
-          <div onClick={() => setCurrentPage('interop')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-sky-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-sky-400 dark:hover:border-sky-500 dark:hover:bg-slate-800 group">
-            <div className="w-8 h-8 rounded-full bg-sky-50 dark:bg-sky-500/20 text-sky-600 dark:text-sky-400 flex items-center justify-center mr-2.5 group-hover:bg-sky-600 group-hover:text-white transition-all shrink-0">
-              <Globe size={12} />
-            </div>
+          <div onClick={() => setCurrentPage('interop')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Globe size={15} /></div>
             <div className="min-w-0">
               <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Interoperability</h3>
-              <p className="text-[10px] text-slate-500 dark:text-sky-200/70 font-medium mt-0.5 leading-snug truncate">CRMS, CID, ODPP &amp; ECCMIS routing.</p>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">CRMS, CID, ODPP &amp; ECCMIS routing.</p>
             </div>
           </div>
         )}
 
-{canAccessEvents(currentUser) && (
-  <div onClick={() => setCurrentPage('events_management')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-amber-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-amber-400 dark:hover:border-amber-500 dark:hover:bg-slate-800 group">
-    <div className="w-8 h-8 rounded-full bg-amber-50 dark:bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mr-2.5 group-hover:bg-amber-600 group-hover:text-white transition-all shrink-0">
-      <Shield size={15} />
-    </div>
-    <div className="min-w-0">
-      <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Events Management</h3>
-      <p className="text-[10px] text-slate-500 dark:text-amber-200/70 font-medium mt-0.5 leading-snug truncate">Clearance desk &amp; AOR remarks.</p>
-    </div>
-  </div>
-)}
+        {canAccessEvents(currentUser) && (
+          <div onClick={() => setCurrentPage('events_management')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Shield size={15} /></div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Events Management</h3>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Clearance desk &amp; AOR remarks.</p>
+            </div>
+          </div>
+        )}
 
-{canAccessCanine(currentUser) && (
-  <div onClick={() => setCurrentPage('canine')} className="bg-white dark:bg-slate-900/80 rounded-xl shadow-sm border border-slate-200 dark:border-indigo-900/50 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-indigo-400 dark:hover:border-indigo-500 dark:hover:bg-slate-800 group">
-    <div className="w-8 h-8 rounded-full bg-indigo-50 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mr-2.5 group-hover:bg-indigo-600 group-hover:text-white transition-all shrink-0">
-      <Dog size={15} />
-    </div>
-    <div className="min-w-0">
-      <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Canine Operations</h3>
-      <p className="text-[10px] text-slate-500 dark:text-indigo-200/70 font-medium mt-0.5 leading-snug truncate">K9 book out, book back &amp; outcomes.</p>
-    </div>
-  </div>
-)}
+        {canAccessCanine(currentUser) && (
+          <div onClick={() => setCurrentPage('canine')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Dog size={15} /></div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Canine Operations</h3>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">K9 book out, book back &amp; outcomes.</p>
+            </div>
+          </div>
+        )}
 
         {canViewApprovals && (
-          <div onClick={() => setCurrentPage('approvals')} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
-            <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
-              <UserPlus size={15} />
-            </div>
+          <div onClick={() => setCurrentPage('approvals')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><UserPlus size={15} /></div>
             <div className="min-w-0">
-              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Access Approvals</h3>
-              <p className="text-[10px] text-slate-400 font-medium mt-0.5 leading-snug truncate">Review system logs and pending signups.</p>
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Access Approvals</h3>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Review system logs and pending signups.</p>
             </div>
           </div>
         )}
 
         {canViewConsolidated && (
-          <div onClick={onViewConsolidated} className="bg-slate-900 dark:bg-slate-950 rounded-xl shadow-sm border border-slate-700 dark:border-slate-800 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-slate-500 dark:hover:border-slate-600 group lg:col-span-2">
-            <div className="w-8 h-8 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center mr-2.5 group-hover:bg-slate-700 group-hover:text-white transition-colors shrink-0">
-              <Eye size={15} />
-            </div>
+          <div onClick={onViewConsolidated} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Eye size={15} /></div>
             <div className="min-w-0">
-              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Consolidated Entries</h3>
-              <p className="text-[10px] text-slate-400 font-medium mt-0.5 leading-snug truncate">Cross-domain master visualization.</p>
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Consolidated Entries</h3>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Cross-domain master visualization.</p>
             </div>
           </div>
         )}
 
         {canExportData && (
-          <div onClick={() => onMasterExport('all', 'all')} className="bg-blue-900 dark:bg-blue-950 rounded-xl shadow-sm border border-blue-800 dark:border-blue-900 p-2.5 flex items-center cursor-pointer transition-all hover:shadow-md hover:-translate-y-0.5 hover:border-blue-400 dark:hover:border-blue-700 group lg:col-span-4">
-            <div className="w-8 h-8 rounded-full bg-blue-800 dark:bg-blue-900 text-blue-200 flex items-center justify-center mr-2.5 group-hover:bg-blue-700 group-hover:text-white transition-colors shrink-0">
-              <Download size={15} />
-            </div>
+          <div onClick={() => onMasterExport('all', 'all')} className="kmp-module-card group">
+            <div className="kmp-module-icon"><Download size={15} /></div>
             <div className="min-w-0">
-              <h3 className="text-xs font-extrabold text-white leading-tight truncate">Download Master Database</h3>
-              <p className="text-[10px] text-blue-200 dark:text-blue-300/70 font-medium mt-0.5 leading-snug truncate">Export full encrypted .xlsx ledger.</p>
+              <h3 className="text-xs font-extrabold text-slate-900 dark:text-slate-100 leading-tight truncate">Download Master Database</h3>
+              <p className="text-[10px] text-slate-600 dark:text-slate-300 font-medium mt-0.5 leading-snug truncate">Export full encrypted .xlsx ledger.</p>
             </div>
           </div>
         )}
@@ -645,6 +610,7 @@ const HomeDashboard = ({ currentUser, setCurrentPage, reports = [], stats = [], 
     </div>
   );
 };
+
 
 const RANK_SENIORITY = {
   "IGP": 1,
@@ -1537,6 +1503,16 @@ const DashboardLayout = ({
   lastActivityRef
 }) => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [nominalMenuOpen, setNominalMenuOpen] = useState(
+    currentPage === 'nominal-roll' || currentPage === 'disciplinary-records'
+  );
+
+  useEffect(() => {
+    if (currentPage === 'nominal-roll' || currentPage === 'disciplinary-records') {
+      setNominalMenuOpen(true);
+    }
+  }, [currentPage]);
+
   const [showOnline, setShowOnline] = useState(false);
   const [selectedUserDetail, setSelectedUserDetail] = useState(null);
   const [viewingProfileImage, setViewingProfileImage] = useState(null);
@@ -1810,33 +1786,101 @@ const DashboardLayout = ({
             {sidebarOpen && <div className="px-6 mb-2 text-xs font-bold text-orange-500 uppercase tracking-wider min-w-max">📋 Select Domain Category</div>}
             
             <nav className="space-y-0.5 mb-3">
-              {navItems.map((item) => (
-                <button 
-                  key={item.id} 
-                  onClick={() => setCurrentPage(item.id)}
-                  className={`w-full flex items-center py-1.5 transition-all duration-200 text-left ${sidebarOpen ? 'px-4' : 'px-0 justify-center'} ${
-                    item.id === 'Admin_Communication' && hasUnreadComms && currentPage !== item.id
-                      ? 'bg-blue-900/60 border-l-4 border-green-500 text-green-400 animate-pulse shadow-[inset_0_0_15px_rgba(34,197,94,0.15)]'
-                      : currentPage === item.id 
-                        ? 'bg-blue-600 border-l-4 border-yellow-400 text-white' 
-                        : 'text-slate-300 hover:bg-slate-800 hover:text-white border-l-4 border-transparent'
-                  }`}
-                >
-                  <div className="min-w-[20px] flex justify-center shrink-0">{item.icon}</div>
-                  {sidebarOpen && (
-                    <span className={`ml-2.5 font-medium text-xs flex items-center justify-between flex-1 min-w-max ${
-                      item.id === 'Admin_Communication' && hasUnreadComms ? 'text-green-300 font-extrabold tracking-wide' : ''
-                    }`}>
-                      {item.name}
-                      {item.id === 'Admin_Communication' && hasUnreadComms && (
-                        <span className="text-[9px] bg-green-500/20 text-green-300 border border-green-400/50 px-1.5 py-0.5 rounded uppercase tracking-wider ml-2">
-                          New Dispatch
-                        </span>
+              {navItems.map((item) => {
+                if (item.id === 'nominal-roll') {
+                  const isNominalGroupActive =
+                    currentPage === 'nominal-roll' || currentPage === 'disciplinary-records';
+
+                  return (
+                    <div key={item.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!sidebarOpen) {
+                            setSidebarOpen(true);
+                            setNominalMenuOpen(true);
+                          } else {
+                            setNominalMenuOpen((prev) => !prev);
+                          }
+                        }}
+                        className={`w-full flex items-center py-1.5 transition-all duration-200 text-left cursor-pointer ${
+                          sidebarOpen ? 'px-4' : 'px-0 justify-center'
+                        } ${
+                          isNominalGroupActive
+                            ? 'bg-blue-600 border-l-4 border-yellow-400 text-white'
+                            : 'text-slate-300 hover:bg-slate-800 hover:text-white border-l-4 border-transparent'
+                        }`}
+                      >
+                        <div className="min-w-[20px] flex justify-center shrink-0">{item.icon}</div>
+                        {sidebarOpen && (
+                          <span className="ml-2.5 font-medium text-xs flex items-center justify-between flex-1 min-w-max">
+                            <span>{item.name}</span>
+                            {nominalMenuOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                          </span>
+                        )}
+                      </button>
+
+                      {sidebarOpen && nominalMenuOpen && (
+                        <div className="bg-slate-950/70 border-l-2 border-purple-500/60 ml-6 mr-2 my-1 rounded-r-lg overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => setCurrentPage('nominal-roll')}
+                            className={`w-full flex items-center px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                              currentPage === 'nominal-roll'
+                                ? 'bg-purple-600/40 text-white font-bold'
+                                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                            }`}
+                          >
+                            <Users size={14} className="mr-2 text-purple-400 shrink-0" />
+                            <span>Nominal Roll</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => setCurrentPage('disciplinary-records')}
+                            className={`w-full flex items-center px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
+                              currentPage === 'disciplinary-records'
+                                ? 'bg-amber-600/40 text-amber-200 font-bold'
+                                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                            }`}
+                          >
+                            <Scale size={14} className="mr-2 text-amber-400 shrink-0" />
+                            <span>Disciplinary Records</span>
+                          </button>
+                        </div>
                       )}
-                    </span>
-                  )}
-                </button>
-              ))}
+                    </div>
+                  );
+                }
+
+                return (
+                  <button
+                    key={item.id}
+                    onClick={() => setCurrentPage(item.id)}
+                    className={`w-full flex items-center py-1.5 transition-all duration-200 text-left ${sidebarOpen ? 'px-4' : 'px-0 justify-center'} ${
+                      item.id === 'Admin_Communication' && hasUnreadComms && currentPage !== item.id
+                        ? 'bg-blue-900/60 border-l-4 border-green-500 text-green-400 animate-pulse shadow-[inset_0_0_15px_rgba(34,197,94,0.15)]'
+                        : currentPage === item.id
+                          ? 'bg-blue-600 border-l-4 border-yellow-400 text-white'
+                          : 'text-slate-300 hover:bg-slate-800 hover:text-white border-l-4 border-transparent'
+                    }`}
+                  >
+                    <div className="min-w-[20px] flex justify-center shrink-0">{item.icon}</div>
+                    {sidebarOpen && (
+                      <span className={`ml-2.5 font-medium text-xs flex items-center justify-between flex-1 min-w-max ${
+                        item.id === 'Admin_Communication' && hasUnreadComms ? 'text-green-300 font-extrabold tracking-wide' : ''
+                      }`}>
+                        {item.name}
+                        {item.id === 'Admin_Communication' && hasUnreadComms && (
+                          <span className="text-[9px] bg-green-500/20 text-green-300 border border-green-400/50 px-1.5 py-0.5 rounded uppercase tracking-wider ml-2">
+                            New Dispatch
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </nav>
 
 {sidebarOpen &&
@@ -2977,6 +3021,28 @@ if (forceReload) {
             adminCommsData={adminCommsData} 
             onAcknowledgeComm={handleAcknowledgeComm} 
             onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }} 
+          />
+        );
+
+      case 'disciplinary-records':
+        return checkClearance(currentUser, 'acc_hr', true) ? (
+          <ErrorBoundary>
+            <DisciplinaryRecords
+              currentUser={currentUser}
+              canViewGlobal={canViewGlobal}
+              isReadOnlyObserver={isReadOnlyObserver}
+              setCurrentPage={handlePageChange}
+            />
+          </ErrorBoundary>
+        ) : (
+          <HomeDashboard
+            currentUser={currentUser}
+            setCurrentPage={handlePageChange}
+            onMasterExport={handleMasterExport}
+            onViewConsolidated={handleViewConsolidated}
+            adminCommsData={adminCommsData}
+            onAcknowledgeComm={handleAcknowledgeComm}
+            onOpenInbox={() => { setCommDefaultTab('INBOX'); handlePageChange('Admin_Communication'); }}
           />
         );
 
