@@ -1728,6 +1728,38 @@ const DashboardLayout = ({
     } : null
   ].filter(Boolean).filter((item) => !isCOUser || CHARGE_OFFICE_ALLOWED_PAGES.has(item.id));
 
+  const handleExportLogs = async () => {
+    try {
+      const response = await authFetch('/api/v1/audit-logs/export', {
+        method: 'GET'
+      });
+
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.detail || "Security Clearance Denied or Export Failed");
+      }
+
+      const blob = await response.blob();
+      const downloadUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.style.display = 'none';
+      link.href = downloadUrl;
+
+      const today = new Date().toISOString().split('T')[0];
+      link.download = `SECURE_AUDIT_LOGS_${today}.zip`;
+
+      document.body.appendChild(link);
+      link.click();
+
+      setTimeout(() => {
+        document.body.removeChild(link);
+        window.URL.revokeObjectURL(downloadUrl);
+      }, 2000);
+    } catch (error) {
+      console.error("Export failed:", error);
+      alert(`Failed to export Audit Logs: ${error.message}`);
+    }
+  };
 
   const canOpenProfile = checkClearance(currentUser, 'acc_profile', true);
 
