@@ -3,6 +3,7 @@ import json
 import csv
 import io
 import re
+import html  # NEW
 import os
 import tempfile
 import zipfile
@@ -94,6 +95,15 @@ def normalize_station_key(station_name: Optional[str]) -> str:
     if raw in ("KIRA", "KIRA DIV", "KIRA DIVISION"):
         return "KIRA DIV"
     return raw
+
+
+# NEW: Plain-text sanitizer to strip HTML tags and decode entities
+def _sanitize_plain_text(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    cleaned = re.sub(r"<[^>]+>", " ", str(value))
+    cleaned = html.unescape(cleaned)
+    return " ".join(cleaned.split()).strip()
 
 
 def _infer_station_from_co_fnum(fnum: Optional[str]) -> str:
@@ -835,6 +845,12 @@ def update_lockup_entry(
     user_station = (current_user.station or "").strip().upper()
     user_reg = str(current_user.region or "").strip().upper()
     perms = current_user.permissions or {}
+    # NEW: Safely parse string-serialized JSON permissions
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
 
     valid_master_roles = ["SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN", "ADMIN"]
     valid_master_positions = [
@@ -957,6 +973,9 @@ def get_suspects_by_station_and_reference(
         row["sd_ref"] = rec_ref
         row["station"] = rec_stn
         row["composite_key"] = comp_key
+        # NEW: Ensure plain-text detention reason on lookup
+        if "reason_for_detention" in row:
+            row["reason_for_detention"] = _sanitize_plain_text(row.get("reason_for_detention")) or ""
         matches.append(row)
 
     return matches
@@ -1027,6 +1046,8 @@ def get_suspect_register(
         row_dict["sd_ref"] = row_ref
         row_dict["station"] = row_stn
         row_dict["composite_key"] = comp_key
+        # UPDATED: Strip any legacy HTML tags from reason_for_detention
+        row_dict["reason_for_detention"] = _sanitize_plain_text(row_dict.get("reason_for_detention")) or ""
         row_dict.setdefault("source", "BOOK_MANUAL")
         merged_records.append(row_dict)
 
@@ -1086,6 +1107,15 @@ def get_suspect_register(
                 if status and status.upper() not in ["ALL"] and s_status != status.strip().upper():
                     continue
 
+                # NEW: Plain-text detention reason / offence fallback from CrimeReport
+                raw_reason = (
+                    s.get("reason_for_detention")
+                    or getattr(rep, "offence", None)
+                    or getattr(rep, "crime_type", None)
+                    or getattr(rep, "summary", None)
+                    or ""
+                )
+
                 merged_records.append({
                     "id": s.get("id") or f"cr-{getattr(rep, 'sn', getattr(rep, 'id', ''))}-{s_name}",
                     "name": s_name,
@@ -1095,6 +1125,8 @@ def get_suspect_register(
                     "nationality": s.get("nationality", ""),
                     "residence": s.get("residence", ""),
                     "contact": s.get("contact", ""),
+                    "next_of_kin": s.get("next_of_kin", ""),
+                    "reason_for_detention": _sanitize_plain_text(raw_reason) or "",
                     "mental_health_status": s.get("mental_health_status", "NORMAL"),
                     "reference": s_ref,
                     "sd_ref": s_ref,
@@ -1205,7 +1237,7 @@ def match_suspect_identity_kmp_wide(
     in_nok = _normalize_suspect_name(payload.get("next_of_kin"))
     in_ref = _canonical_suspect_ref(payload.get("current_reference") or "")
     in_station = normalize_station_key(payload.get("current_station") or "")
-    in_offence = _normalize_suspect_name(payload.get("current_offence") or "")
+    in_offence = _normalize_suspect_name(_sanitize_plain_text(payload.get("current_offence") or ""))
     in_gravity = _score_offence_gravity(in_offence)
 
     SuspectRegModel = get_model_safe('Daily_Suspect_Register', 'DailySuspectRegister', 'suspect_register')
@@ -1299,7 +1331,8 @@ def match_suspect_identity_kmp_wide(
         if len(corroborating) < 1 and len(matched_fields) < 3:
             continue
 
-        existing_offence = _normalize_suspect_name(getattr(rec, "reason_for_detention", ""))
+        # UPDATED: Strip any HTML tags from existing offence before scoring
+        existing_offence = _normalize_suspect_name(_sanitize_plain_text(getattr(rec, "reason_for_detention", "")))
         existing_gravity = _score_offence_gravity(existing_offence)
 
         if is_station_equivalent(rec_station, in_station):
@@ -1396,6 +1429,10 @@ def create_suspect_register_entry(
         if hasattr(SuspectRegModel, "sd_ref"):
             data["sd_ref"] = clean_ref
 
+        # NEW: Strip HTML tags and entities from reason_for_detention before saving
+        if "reason_for_detention" in data:
+            data["reason_for_detention"] = _sanitize_plain_text(data.get("reason_for_detention"))
+
         # Composite-key deduplication: station + reference + suspect_name
         incoming_composite = f"{norm_stn}::{clean_ref}::{clean_name}"
 
@@ -1457,7 +1494,6 @@ def create_suspect_register_entry(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-
 @router.put("/suspect-register/{record_id}")
 def update_suspect_register_entry(
     record_id: int,
@@ -1483,6 +1519,10 @@ def update_suspect_register_entry(
         if user_role not in ["SUPER_ADMIN", "RPC"]:
             data.pop("region", None)
             data.pop("station", None)
+
+        # NEW: Strip HTML tags and entities from reason_for_detention before saving
+        if "reason_for_detention" in data:
+            data["reason_for_detention"] = _sanitize_plain_text(data.get("reason_for_detention"))
 
         for key, value in data.items():
             if hasattr(record, key):
@@ -1553,7 +1593,8 @@ def export_suspect_register_secure(
             "Residence": getattr(r, 'residence', ''),
             "Contact": getattr(r, 'contact', ''),
             "Next of Kin": getattr(r, 'next_of_kin', ''),
-            "Reason for Detention": getattr(r, 'reason_for_detention', ''),
+            # UPDATED: Plain-text Reason for Detention in exported Excel
+            "Reason for Detention": _sanitize_plain_text(getattr(r, 'reason_for_detention', '')) or '',
             "Reference": getattr(r, 'reference', ''),
             "Date In": getattr(r, 'date_in', ''),
             "Date Out": getattr(r, 'date_out', ''),
@@ -1697,7 +1738,8 @@ def update_stat(
         data.pop('sn', None)
         data.pop('id', None)
 
-        if current_user.role not in ["SUPER_ADMIN", "RPC"]:
+        # UPDATED: Normalize role casing/whitespace consistently with create_stat
+        if str(current_user.role or "").strip().upper() not in ["SUPER_ADMIN", "RPC"]:
             data.pop("region", None)
             data.pop("station", None)
 

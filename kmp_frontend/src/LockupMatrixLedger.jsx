@@ -550,6 +550,19 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
     }, { suspects: 0, male: 0, male_juvenile: 0, female: 0, female_juvenile: 0, d1: 0, d2: 0, d3: 0 });
   }, [filteredLockupEntries, ledgerViewType]);
 
+  const [selectedSuspect, setSelectedSuspect] = useState(null);
+
+  const formatDetentionReason = (value) => {
+    if (!value) return 'NIL';
+    const cleaned = stripHtmlTags(String(value));
+    if (typeof document !== 'undefined') {
+      const holder = document.createElement('div');
+      holder.innerHTML = cleaned;
+      return (holder.textContent || holder.innerText || '').replace(/\s+/g, ' ').trim() || 'NIL';
+    }
+    return cleaned.replace(/\s+/g, ' ').trim() || 'NIL';
+  };
+
   const [expandedDefaulter, setExpandedDefaulter] = useState(null);
 
   const complianceData = useMemo(() => {
@@ -1235,28 +1248,51 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
                 </thead>
                 <tbody className="divide-y divide-blue-50 dark:divide-slate-800 bg-white dark:bg-slate-900">
                   {suspectRecords.length > 0 ? (
-                    suspectRecords.map((row, idx) => (
-                      <tr key={idx} className="hover:bg-blue-50/50 dark:hover:bg-slate-800/50 transition-colors">
-                        <td className="px-3 py-3 text-center border-r border-slate-100 dark:border-slate-800">
-                           <button onClick={() => populateSuspectEdit(row)} className="text-blue-400 hover:text-blue-300 p-1 bg-blue-950/60 rounded border border-blue-800 cursor-pointer"><Edit size={14} /></button>
-                        </td>
-                        <td className="px-3 py-3 text-[10px] font-bold text-slate-400 uppercase">{stripHtmlTags(row.station)}</td>
-                        <td className="px-3 py-3 text-xs font-black text-slate-800 dark:text-slate-100 uppercase">{stripHtmlTags(row.name)}</td>
-                        <td className="px-2 py-3 text-xs font-bold text-slate-600 dark:text-slate-300 text-center">{stripHtmlTags(row.sex?.charAt(0))} / {row.age || '-'}</td>
-                        <td className="px-3 py-3 text-[10px] text-slate-600 dark:text-slate-400">
-                          <span className="font-bold text-slate-800 dark:text-slate-200">{stripHtmlTags(row.nationality)}</span> ({stripHtmlTags(row.tribe)})<br/>
-                          Res: {stripHtmlTags(row.residence)}
-                        </td>
-                        <td className="px-3 py-3 text-xs font-bold text-blue-400 whitespace-nowrap">{stripHtmlTags(row.reference)}</td>
-                        <td className="px-3 py-3 text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase max-w-[200px] truncate" title={stripHtmlTags(row.reason_for_detention)}>stripHtmlTags(row.reason_for_detention)</td>
-                        <td className="px-3 py-3 text-xs font-mono text-slate-400 whitespace-nowrap">{stripHtmlTags(row.date_in)}</td>
-                        <td className="px-3 py-3 text-center">
-                          <span className={`px-2 py-0.5 rounded text-[9px] font-bold ${row.status === 'IN CUSTODY' ? 'bg-red-950 text-red-300 border border-red-800' : 'bg-emerald-950 text-emerald-300 border border-emerald-800'}`}>
-                            {stripHtmlTags(row.status)}
-                          </span>
-                        </td>
-                      </tr>
-                    ))
+                    suspectRecords.map((row, idx) => {
+                      const plainReason = formatDetentionReason(row.reason_for_detention);
+
+                      return (
+                        <tr
+                          key={row.id || row.sn || idx}
+                          onClick={() => setSelectedSuspect(row)}
+                          className="hover:bg-blue-50/70 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                        >
+                          <td
+                            className="px-3 py-3 text-center border-r border-slate-100 dark:border-slate-800"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => populateSuspectEdit(row)}
+                              className="text-blue-400 hover:text-blue-300 p-1 bg-blue-950/60 rounded border border-blue-800 cursor-pointer"
+                              title="Edit Suspect Record"
+                            >
+                              <Edit size={14} />
+                            </button>
+                          </td>
+                          <td className="px-3 py-3 text-[10px] font-bold text-slate-400 uppercase">{stripHtmlTags(row.station)}</td>
+                          <td className="px-3 py-3 text-xs font-black text-slate-800 dark:text-slate-100 uppercase">{stripHtmlTags(row.name)}</td>
+                          <td className="px-2 py-3 text-xs font-bold text-slate-600 dark:text-slate-300 text-center">{stripHtmlTags(row.sex?.charAt(0))} / {row.age || '-'}</td>
+                          <td className="px-3 py-3 text-[10px] text-slate-600 dark:text-slate-400">
+                            <span className="font-bold text-slate-800 dark:text-slate-200">{stripHtmlTags(row.nationality)}</span> ({stripHtmlTags(row.tribe)})<br/>
+                            Res: {stripHtmlTags(row.residence)}
+                          </td>
+                          <td className="px-3 py-3 text-xs font-bold text-blue-400 whitespace-nowrap">{stripHtmlTags(row.reference)}</td>
+                          <td
+                            className="px-3 py-3 text-xs font-semibold text-slate-700 dark:text-slate-300 max-w-[240px] truncate"
+                            title={plainReason}
+                          >
+                            {plainReason}
+                          </td>
+                          <td className="px-3 py-3 text-xs font-mono text-slate-400 whitespace-nowrap">{stripHtmlTags(row.date_in)}</td>
+                          <td className="px-3 py-3 text-center">
+                            <span className={`px-2 py-0.5 rounded text-[9px] font-bold ${row.status === 'IN CUSTODY' ? 'bg-red-950 text-red-300 border border-red-800' : 'bg-emerald-950 text-emerald-300 border border-emerald-800'}`}>
+                              {stripHtmlTags(row.status)}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })
                   ) : (
                     <tr><td colSpan="9" className="px-6 py-12 text-center text-sm text-slate-400 font-bold">No suspect records found.</td></tr>
                   )}
@@ -1267,6 +1303,116 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
         )}
 
       </div>
+
+      {selectedSuspect && (
+        <div
+          className="fixed inset-0 z-[999999] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setSelectedSuspect(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl max-w-2xl w-full overflow-hidden border border-slate-300 dark:border-slate-700"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-extrabold uppercase tracking-wider">
+                  Suspect Dossier — {stripHtmlTags(selectedSuspect.name || 'UNKNOWN')}
+                </h4>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  {stripHtmlTags(selectedSuspect.station || 'N/A')} ({stripHtmlTags(selectedSuspect.region || 'N/A')}) •{' '}
+                  {stripHtmlTags(selectedSuspect.reference || selectedSuspect.sd_ref || 'NO REF')}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedSuspect(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                aria-label="Close suspect dossier"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 dark:bg-slate-950/60">
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Sex / Age</span>
+                <span className="font-extrabold text-slate-900 dark:text-slate-100">
+                  {stripHtmlTags(selectedSuspect.sex || 'N/A')} / {selectedSuspect.age ?? 'N/A'}
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Status</span>
+                <span className="font-extrabold text-slate-900 dark:text-slate-100">
+                  {stripHtmlTags(selectedSuspect.status || 'IN CUSTODY')}
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Nationality / Tribe</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  {stripHtmlTags(selectedSuspect.nationality || 'N/A')} ({stripHtmlTags(selectedSuspect.tribe || 'N/A')})
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Contact</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  {stripHtmlTags(selectedSuspect.contact || 'N/A')}
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800 sm:col-span-2">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Residence</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  {stripHtmlTags(selectedSuspect.residence || 'N/A')}
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800 sm:col-span-2">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Next of Kin</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  {stripHtmlTags(selectedSuspect.next_of_kin || 'N/A')}
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800 sm:col-span-2">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Reason for Detention / Offence</span>
+                <p className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5 leading-relaxed">
+                  {formatDetentionReason(selectedSuspect.reason_for_detention)}
+                </p>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Date In / Date Out</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  {stripHtmlTags(selectedSuspect.date_in || 'N/A')} → {stripHtmlTags(selectedSuspect.date_out || 'IN CUSTODY')}
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Logged By</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  {formatOfficerDisplay(selectedSuspect.entered_by || selectedSuspect.last_updated_by || 'N/A')}
+                </span>
+              </div>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = selectedSuspect;
+                  setSelectedSuspect(null);
+                  populateSuspectEdit(target);
+                }}
+                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold cursor-pointer flex items-center gap-1.5"
+              >
+                <Edit size={14} /> Edit Record
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedSuspect(null)}
+                className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+              >
+                Close Dossier
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
