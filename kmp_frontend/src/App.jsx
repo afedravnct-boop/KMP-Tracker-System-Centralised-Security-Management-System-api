@@ -1327,6 +1327,8 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
   }
 
   const orbitText = "KAMPALA METROPOLITAN POLICE • INFORMATION SYSTEM • ".split('');
+  const globeSyncDelay = `-${Date.now() % 28000}ms`;
+  const orbitSyncDelay = `-${Date.now() % 20000}ms`;
 
   return (
     <div 
@@ -1367,7 +1369,8 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
               backgroundImage: `url('/upf_kmp_map.png')`,
               backgroundSize: '200px 100%',
               backgroundRepeat: 'repeat-x',
-              animation: 'continuous-globe-spin 28s linear infinite'
+              animation: 'continuous-globe-spin 28s linear infinite',
+              animationDelay: globeSyncDelay
             }}
           />
           
@@ -1375,7 +1378,8 @@ const WorkspaceSecurityCurtain = ({ currentUser, onSessionContinued }) => {
             className="absolute inset-0 flex items-center justify-center pointer-events-none"
             style={{ 
               transformStyle: 'preserve-3d', 
-              animation: 'spin-orbit-y 20s linear infinite' 
+              animation: 'spin-orbit-y 20s linear infinite',
+              animationDelay: orbitSyncDelay
             }}
           >
             {orbitText.map((char, i, arr) => (

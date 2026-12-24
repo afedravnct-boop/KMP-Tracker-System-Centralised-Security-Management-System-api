@@ -525,6 +525,9 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
     setHasSystemGlitch(false);
   };
 
+  const loginGlobeSyncDelay = `-${Date.now() % 28000}ms`; // Match .upf-css-globe duration in index.css (e.g. 28s = 28000)
+  const smallGlobeSyncDelay = `-${Date.now() % 12000}ms`; // Matches animationDuration: '12s'
+
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-3 relative overflow-hidden">
 
@@ -544,7 +547,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
         ></div>
 
         <div className="relative z-10 flex flex-col items-center text-center p-6 max-w-3xl">
-          <div className="upf-css-globe mb-5 border border-slate-600/50"></div>
+          <div className="upf-css-globe mb-5 border border-slate-600/50" style={{ animationDelay: loginGlobeSyncDelay }}></div>
 
           <div className="curtain-title-container">
             <h2 className="text-xl sm:text-2xl font-extrabold text-center text-white tracking-widest uppercase drop-shadow-lg flex justify-center flex-wrap leading-relaxed">
@@ -568,7 +571,7 @@ const LoginScreen = ({ onLogin, onForgot, onSignup, pendingUsers = [], activeUse
             <span className="text-[11px] sm:text-xs font-bold text-blue-400 tracking-wider">
               KMP TRACKER SYSTEM - KMPCSDMS160626 • LOGIN SCREEN STANDBY MODE
             </span>
-            <span className="inline-flex items-center justify-center shrink-0 animate-spin" style={{ animationDuration: '12s' }}>
+            <span className="inline-flex items-center justify-center shrink-0 animate-spin" style={{ animationDuration: '12s', animationDelay: smallGlobeSyncDelay }}>
               <Globe size={16} className="text-amber-300" />
             </span>
           </div>

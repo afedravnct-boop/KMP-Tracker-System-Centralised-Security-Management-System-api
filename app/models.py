@@ -467,6 +467,39 @@ class LockupMatrix(Base):
     last_updated_by = Column(String, nullable=True)                  
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
+class DailySuspectRegister(Base):
+    __tablename__ = "daily_suspect_register"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    sn = Column(Integer, index=True, nullable=True)
+
+    name = Column(String(180), index=True, nullable=False)
+    sex = Column(String(20), default="MALE")
+    age = Column(Integer, nullable=True)
+    tribe = Column(String(80), nullable=True)
+    nationality = Column(String(80), default="UGANDAN")
+    residence = Column(String(200), nullable=True)
+    contact = Column(String(60), nullable=True)
+    next_of_kin = Column(String(200), nullable=True)
+    mental_health_status = Column(String(80), default="NORMAL")
+
+    reason_for_detention = Column(Text, nullable=True)
+    reference = Column(String(120), index=True, nullable=False)
+    sd_ref = Column(String(120), index=True, nullable=True)
+
+    date_in = Column(String(30), index=True, nullable=True)
+    date_out = Column(String(30), nullable=True)
+    status = Column(String(60), default="IN CUSTODY", index=True)
+
+    region = Column(String(120), index=True, nullable=True)
+    station = Column(String(140), index=True, nullable=False)
+
+    entered_by = Column(String(180), nullable=True)
+    last_updated_by = Column(String(180), nullable=True)
+    created_at = Column(String(40), nullable=True)
+
+
 class GeneralDocuments(Base):
     __tablename__ = "general_documents"
     __table_args__ = {'extend_existing': True}
@@ -813,6 +846,8 @@ AI_Logs = AI_Command_Logs
 AILogs = AI_Command_Logs
 
 Lockup_Matrix = LockupMatrix
+Daily_Suspect_Register = DailySuspectRegister
+suspect_register = DailySuspectRegister
 DailyComplianceTracker = Daily_Compliance_Tracker
 
 AccidentsStatistics = Accidents_Statistics

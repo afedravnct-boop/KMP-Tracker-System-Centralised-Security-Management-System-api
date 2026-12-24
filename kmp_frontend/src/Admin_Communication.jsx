@@ -1504,7 +1504,7 @@ const isMessageForCurrentChargeOfficeStation = (msg, user) => {
                   <p className="text-sm text-slate-500 mt-1">No communications found matching the selected category and time period.</p>
                 </div>
               ) : (
-                <div className="space-y-4">
+                <div className="space-y-2">
                   {(activeTab === 'inbox' ? inboxMessages : outboxMessages)
                     .filter(msg => activeFilter === 'all' || normalizeMessageCategory(msg) === activeFilter)
                     .map((msg) => {
@@ -1516,50 +1516,56 @@ const isMessageForCurrentChargeOfficeStation = (msg, user) => {
                       return (
                         <div key={msg.id} className={`border rounded-xl transition-all overflow-hidden ${
                           isUnread 
-                            ? 'bg-white border-blue-400 shadow-md ring-1 ring-blue-400' 
+                            ? 'bg-white border-blue-400 shadow-sm ring-1 ring-blue-400' 
                             : 'bg-slate-50/60 border-slate-300 opacity-85 shadow-none'
                         }`}>
                           
+                          {/* Single compact horizontal row */}
                           <div 
-                            className="bg-slate-50 px-5 py-3 border-b border-slate-200 flex flex-wrap justify-between items-center gap-2 cursor-pointer"
+                            className={`px-4 py-2.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 cursor-pointer hover:bg-slate-50/80 transition-colors ${
+                              isExpanded ? 'bg-slate-50 border-b border-slate-200' : ''
+                            }`}
                             onClick={() => handleOpenMessage(msg)}
                           >
-                            <div className="flex items-center flex-wrap gap-2">
+                            {/* Left: Unread dot + Badges + Subject */}
+                            <div className="flex items-center flex-wrap lg:flex-nowrap gap-2 min-w-0 flex-1">
                               {isUnread && (
                                 <span className="w-2.5 h-2.5 bg-blue-600 rounded-full animate-pulse shadow-[0_0_5px_#2563eb] shrink-0"></span>
                               )}
-                              <span className={`px-3 py-1 rounded-full text-[10px] uppercase font-extrabold border ${getPriorityStyle(msg.message_type)}`}>
+                              <span className={`px-2.5 py-0.5 rounded-full text-[10px] uppercase font-extrabold border shrink-0 ${getPriorityStyle(msg.message_type)}`}>
                                 {String(msg.message_type || msg.category || 'GENERAL_INFO').replace(/_/g, ' ')}
                               </span>
-                              <span className="text-[10px] font-bold text-slate-500 bg-slate-200 px-2 py-1 rounded border border-slate-300">
+                              <span className="text-[10px] font-bold text-slate-500 bg-slate-200 px-2 py-0.5 rounded border border-slate-300 shrink-0">
                                 TO: {String(msg.target_audience || 'ALL_USERS').replace(/_/g, ' ')}{' '}
                                 {msg.target_audience === 'SPECIFIC_REGION' && msg.target_region ? `(${msg.target_region})` : ''}
                                 {(msg.target_station || msg.station) ? ` • ${msg.target_station || msg.station}` : ''}
                               </span>
+                              <h3 className={`text-sm font-extrabold truncate min-w-0 ${isUnread ? 'text-blue-900' : 'text-slate-800'}`}>
+                                {msg.subject}
+                              </h3>
                             </div>
-                            <div className="flex items-center text-xs font-bold text-slate-400">
-                              <Clock size={14} className="mr-1"/> {msg.created_at}
+
+                            {/* Right: Action prompt + Timestamp */}
+                            <div className="flex items-center gap-4 shrink-0">
+                              {!isExpanded && (
+                                <span className="text-[11px] text-blue-600 font-bold flex items-center whitespace-nowrap">
+                                  <Eye size={13} className="mr-1"/>
+                                  {eventTarget && activeTab === 'inbox'
+                                    ? `Open Event ${eventTarget.highlightAuthNo} →`
+                                    : 'Click to read'}
+                                </span>
+                              )}
+                              <div className="flex items-center text-xs font-bold text-slate-400 whitespace-nowrap">
+                                <Clock size={13} className="mr-1"/> {msg.created_at}
+                              </div>
                             </div>
                           </div>
 
+                       {/* Expanded body only mounts when clicked */}
+                       {isExpanded && (
+                         <div className="px-5 pb-5">
+                           <div className="prose prose-sm max-w-none text-slate-700 mt-4 pt-4 border-t border-slate-100 animate-in fade-in space-y-4">
 
-                          <div 
-                            className="p-5 cursor-pointer hover:bg-slate-50/50 transition-colors"
-                            onClick={() => handleOpenMessage(msg)}
-                          >
-                            <h3 className={`text-lg font-extrabold ${isUnread ? 'text-blue-900' : 'text-slate-800'}`}>{msg.subject}</h3>
-                            
-                            {!isExpanded && (
-                              <p className="text-xs text-blue-600 font-bold mt-2 flex items-center">
-                                <Eye size={14} className="mr-1"/>
-                                {eventTarget && activeTab === 'inbox'
-                                  ? `Click to open Event Clearance ${eventTarget.highlightAuthNo} in Events Management →`
-                                  : 'Click to open and read full message thread...'}
-                              </p>
-                            )}
-
-                            {isExpanded && (
-                              <div className="prose prose-sm max-w-none text-slate-700 mt-4 pt-4 border-t border-slate-100 animate-in fade-in space-y-4">
                                 <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 leading-relaxed" dangerouslySetInnerHTML={{ __html: msg.message }} onClick={(e) => e.stopPropagation()} />
                                 
                                 {msg.replies && msg.replies.length > 0 && (
@@ -1591,11 +1597,12 @@ const isMessageForCurrentChargeOfficeStation = (msg, user) => {
                                   </div>
                                 )}
                               </div>
-                            )}
-                          </div>
+                            </div>
+                          )}
 
                           {isExpanded && (
                             <div className="bg-slate-50 px-5 py-3 border-t border-slate-100 flex flex-wrap gap-3 items-center justify-between text-xs text-slate-500 animate-in fade-in">
+
                               <div className="flex flex-col">
                                 <div className="mb-1">
                                   <span className="font-bold mr-2">Dispatched By:</span> 
