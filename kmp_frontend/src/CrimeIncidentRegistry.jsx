@@ -22,9 +22,26 @@ const REGIONAL_HIERARCHY = {
   "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
   "KMP EAST": ["KMP EAST HEADQUARTERS", "JINJA ROAD", "KIRA", "KIRA DIV", "KIRA ROAD", "MUKONO", "NAGGALAMA", "SEETA"],
   "KMP SOUTH": ["KMP SOUTH HEADQUARTERS", "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI"],
-  "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "TRAFFIC", "LOGISTICS", "FLYING SQUAD", "CRIME INTELLIGENCE", "PRO", "KMP CID"],
-  "POLICE HEADQUARTERS": ["NAGURU"]
+  "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "KMP CID", "KMP TRAFFIC", "KMP ICT", "KMP FLYING SQUAD", "KMP CRIME INTELLIGENCE", "TRAFFIC", "LOGISTICS", "FLYING SQUAD", "CRIME INTELLIGENCE", "PRO"],
+  "POLICE HEADQUARTERS": ["NAGURU", "OPERATIONS", "CRIME INTELLIGENCE", "CID", "LOGISTICS & ENGINEERING", "ICT", "CT", "FIRE & RESCUE"]
 };
+
+const KMP_HQ_STATIONS = new Set([
+  "KMP HEADQUARTERS", "KMP CID", "KMP TRAFFIC", "KMP ICT", "KMP FLYING SQUAD", "KMP CRIME INTELLIGENCE",
+  "KMP", "KMP HQ", "KMP CI", "KMP OPS", "KMP OPERATIONS", "KMP 999", "KMP ERU", "KMP SOCO",
+  "TRAFFIC", "LOGISTICS", "FLYING SQUAD", "CRIME INTELLIGENCE", "PRO"
+]);
+
+const extractIsoDateFromRef = (val) => {
+  const clean = stripHtmlTags(val || '').replace(/\s+/g, '');
+  const m = clean.match(/(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (!m) return null;
+  const [, dd, mm, yyyy] = m;
+  const dNum = Number(dd), mNum = Number(mm), yNum = Number(yyyy);
+  if (mNum < 1 || mNum > 12 || dNum < 1 || dNum > 31 || yNum < 1990 || yNum > 2100) return null;
+  return `${yyyy}-${mm}-${dd}`;
+};
+
 
 const STANDARD_OFFENCES = ["Murder", "Aggravated Robbery", "Theft", "Assault", "Burglary", "Defilement / Rape", "Traffic Accident (Fatal)", "Traffic Accident (Minor)", "Fraud / Forgery", "Drug Offenses"];
 const EXHIBIT_CATEGORIES = ['MOTOR VEHICLE', 'MOTORCYCLE', 'ELECTRONICS/COMPUTER', 'FIREARM/AMMUNITION', 'CURRENCY/MONEY', 'NARCOTICS/DRUGS', 'DOCUMENTS/VALUABLES', 'WATERCRAFT/BOAT', 'GENERAL PROPERTY'];
@@ -93,13 +110,17 @@ const resolveActiveCaseRef = (operation, formData) => {
   const cleanNum = stripHtmlTags(formData.ref_number || '').trim();
   if (!cleanNum || cleanNum.toUpperCase() === 'SYNCING...') return '';
 
-  const prefix = stripHtmlTags(formData.ref_type || '').trim();
-  const barePrefix = prefix.replace(/:$/, '').trim();
+  const rawPrefix = stripHtmlTags(formData.ref_type || '').trim();
+  if (!rawPrefix || rawPrefix.toUpperCase() === 'OTHER') {
+    return normalizeSuspectRef(cleanNum);
+  }
+
+  const barePrefix = rawPrefix.replace(/:$/, '').trim();
   const alreadyHasPrefix =
     barePrefix &&
     new RegExp(`^${barePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?::\\s*|\\s+)`, 'i').test(cleanNum);
 
-  return normalizeSuspectRef(alreadyHasPrefix ? cleanNum : `${prefix} ${cleanNum}`);
+  return normalizeSuspectRef(alreadyHasPrefix ? cleanNum : `${rawPrefix} ${cleanNum}`);
 };
 
 
@@ -398,8 +419,9 @@ const StatementsDirectoryModal = ({ filterRegion, filterStation, onClose }) => {
 
 export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setReports, setSidebarOpen, isReadOnlyObserver, setCurrentPage }) {
   const [serverReports, setServerReports] = useState([]);
+  const [serverTotalCount, setServerTotalCount] = useState(null);
   const [isFetchingReports, setIsFetchingReports] = useState(false);
-    
+
   const [lockupData, setLockupData] = useState([]);
   const [showAgriculturalOnly, setShowAgriculturalOnly] = useState(false);
   const [showAccidentsOnly, setShowAccidentsOnly] = useState(false);
@@ -408,19 +430,34 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   const userRoleClean = stripHtmlTags(currentUser?.role || '').toUpperCase();
   const userPosClean = stripHtmlTags(currentUser?.position || '').toUpperCase();
   const userRegClean = stripHtmlTags(currentUser?.region || '').toUpperCase();
+  const userStnClean = stripHtmlTags(currentUser?.station || '').toUpperCase();
 
-  const isGlobalTier = ['SUPER_ADMIN', 'ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(userRoleClean) ||  
-    ['KMP COMMANDER', 'DEPUTY KMP COMMANDER', 'KMP ADMIN OFFICER'].includes(userPosClean) ||  
-    currentUser?.permissions?.view_global_roster === true;
+  let userPerms = currentUser?.permissions || {};
+  if (typeof userPerms === 'string') {
+    try { userPerms = JSON.parse(userPerms); } catch { userPerms = {}; }
+  }
 
-  const isKmpSystemManager = userRoleClean === 'SYSTEM_MANAGER' && ['KMP HEADQUARTERS', 'POLICE HEADQUARTERS'].includes(userRegClean) && userPosClean.includes('KMP');
-  const isKmpSpecialist = userRoleClean === 'ASSISTANT_SYSTEM_MANAGER' && ['KMP HEADQUARTERS', 'POLICE HEADQUARTERS'].includes(userRegClean) && userPosClean.includes('KMP');
+  const isGlobalTier =
+    ['SUPER_ADMIN', 'ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(userRoleClean) ||
+    userRegClean === 'POLICE HEADQUARTERS' ||
+    ['KMP COMMANDER', 'DEPUTY KMP COMMANDER', 'KMP ADMIN', 'KMP CID'].some(m => userPosClean.includes(m)) ||
+    userPerms.view_global_roster === true ||
+    userPerms.global_observer === true ||
+    userPerms.global_open === true ||
+    userPerms.view_all_reports === true;
 
-  const canViewGlobalLevel = canViewGlobal || isGlobalTier || isKmpSystemManager || isKmpSpecialist;
+  // KMP HQ / KMP CID / KMP Departmental Units & their Data Assistants -> ENTIRE KMP
+  const isKmpHqWide =
+    userRegClean === 'KMP HEADQUARTERS' ||
+    KMP_HQ_STATIONS.has(userStnClean) ||
+    (['SYSTEM_MANAGER', 'ASSISTANT_SYSTEM_MANAGER'].includes(userRoleClean) && userPosClean.includes('KMP'));
+
+  const canViewGlobalLevel = canViewGlobal || isGlobalTier || isKmpHqWide;
   const canViewGlobalActive = canViewGlobalLevel;
-    
-  const isRegionalCommand = ['RPC', 'DEPUTY_RPC', 'SYSTEM_MANAGER', 'ASSISTANT_SYSTEM_MANAGER', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN'].includes(userRoleClean) && !canViewGlobalLevel;
 
+  const isRegionalCommand =
+    ['RPC', 'DEPUTY_RPC', 'SYSTEM_MANAGER', 'ASSISTANT_SYSTEM_MANAGER', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN', 'DIVISION_ADMIN'].includes(userRoleClean) &&
+    !canViewGlobalLevel;
 
   const isChargeOfficeDesk =
     ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(userRoleClean) ||
@@ -428,8 +465,10 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO-') ||
     stripHtmlTags(currentUser?.fnum || '').toUpperCase().startsWith('CO_');
 
-  const [refMode, setRefMode] = useState('AUTO'); // 'AUTO' | 'MANUAL'
+  // Charge Office is strictly AUTO; other users default to MANUAL with DUO toggle to AUTO for proxy station entries
+  const [refMode, setRefMode] = useState(isChargeOfficeDesk ? 'AUTO' : 'MANUAL');
   const [isLoadingNextRef, setIsLoadingNextRef] = useState(false);
+
 
   const [deskHandoff, setDeskHandoff] = useState(() => {
     try {
@@ -516,7 +555,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   selectedCaseRef.current = selectedCase;
   const setReportsRef = useRef(setReports);
   setReportsRef.current = setReports;
-  const reportsFetchInFlightRef = useRef(false);
+  const reportsAbortRef = useRef(null);
   
   const [showStatementRecorder, setShowStatementRecorder] = useState(false);
   const [showReferenceEscalator, setShowReferenceEscalator] = useState(false);
@@ -806,7 +845,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     if (!hasValidSession()) return;
     try {
       const params = new URLSearchParams();
-      if (!canViewGlobalActive && filterRegion && filterRegion !== 'ALL REGIONS') {
+      if (filterRegion && filterRegion !== 'ALL REGIONS') {
         params.append('region', filterRegion);
       }
       if (filterStation && filterStation !== 'ALL STATIONS') {
@@ -820,19 +859,26 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     } catch (err) {
       console.error("Failed to fetch unique offences:", err);
     }
-  }, [filterRegion, filterStation, canViewGlobalActive]);
+  }, [filterRegion, filterStation]);
 
   useEffect(() => {
     fetchUniqueOffences();
   }, [fetchUniqueOffences]);
 
   const fetchFilteredDatabaseReports = useCallback(async () => {
-    if (!hasValidSession() || reportsFetchInFlightRef.current) return;
-    reportsFetchInFlightRef.current = true;
+    if (!hasValidSession()) return;
+
+    // Abort any older in-flight fetch so post-submit & filter updates are NEVER silently dropped
+    if (reportsAbortRef.current) {
+      reportsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    reportsAbortRef.current = controller;
+
     setIsFetchingReports(true);
     try {
       const params = new URLSearchParams();
-      if (!canViewGlobalActive && filterRegion && filterRegion !== 'ALL REGIONS') {
+      if (filterRegion && filterRegion !== 'ALL REGIONS') {
         params.append('region', filterRegion);
       }
       if (filterStation && filterStation !== 'ALL STATIONS') {
@@ -857,34 +903,45 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       const { start, end } = getDateRangeParams(dateFilter);
       if (start) params.append('start_date', start);
       if (end) params.append('end_date', end);
-      
-      params.append('limit', '300');
 
-      const response = await authFetch(`/api/v1/reports?${params.toString()}`);
+      // No hard-coded 300-row limit — fetch all records in scope & read X-Total-Count header
+      const response = await authFetch(`/api/v1/reports?${params.toString()}`, {
+        signal: controller.signal
+      });
       if (response.ok) {
+        const totalHdr = response.headers.get('X-Total-Count');
         const data = await response.json();
-        setServerReports(data);
-        if (setReportsRef.current) setReportsRef.current(data);
-        
+        const safeList = Array.isArray(data) ? data : [];
+        setServerReports(safeList);
+        setServerTotalCount(totalHdr !== null ? Number(totalHdr) : safeList.length);
+        if (setReportsRef.current) setReportsRef.current(safeList);
+
         const activeCase = selectedCaseRef.current;
         if (activeCase) {
-            const updatedCase = data.find(r => (r.id || r.sn) === (activeCase.id || activeCase.sn));
-            if (updatedCase && JSON.stringify(updatedCase) !== JSON.stringify(activeCase)) {
-                setSelectedCase(updatedCase);
-            }
+          const updatedCase = safeList.find(r => (r.id || r.sn) === (activeCase.id || activeCase.sn));
+          if (updatedCase && JSON.stringify(updatedCase) !== JSON.stringify(activeCase)) {
+            setSelectedCase(updatedCase);
+          }
         }
       }
     } catch (err) {
-      console.error("Failed to execute SQL fetch:", err);
+      if (err.name !== 'AbortError') {
+        console.error("Failed to execute SQL fetch:", err);
+      }
     } finally {
-      reportsFetchInFlightRef.current = false;
-      setIsFetchingReports(false);
+      if (reportsAbortRef.current === controller) {
+        setIsFetchingReports(false);
+      }
     }
-  }, [filterRegion, filterStation, filterOffence, showAgriculturalOnly, showAccidentsOnly, showFiresOnly, dateFilter, debouncedSearch, canViewGlobalActive]);
+  }, [filterRegion, filterStation, filterOffence, showAgriculturalOnly, showAccidentsOnly, showFiresOnly, dateFilter, debouncedSearch]);
 
   useEffect(() => {
     fetchFilteredDatabaseReports();
+    return () => {
+      if (reportsAbortRef.current) reportsAbortRef.current.abort();
+    };
   }, [fetchFilteredDatabaseReports]);
+
 
   const fetchAutoNextReference = useCallback(async () => {
     if (!hasValidSession() || operation !== 'new' || refMode !== 'AUTO') return;
@@ -1013,21 +1070,23 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     };
   }, [operation, formData.station, formData.ref_type, formData.ref_number]);
 
-
-
-  const resetFormToBlank = () => {
-    const nextRegion = canViewGlobalActive ? (formData.region || 'KMP NORTH') : userRegClean;
+  const resetFormToBlank = (targetMode = null) => {
+    const effectiveMode = isChargeOfficeDesk ? 'AUTO' : (targetMode || refMode);
+    const nextRegion = canViewGlobalActive ? (formData.region || 'KMP SOUTH') : userRegClean;
     const nextStation = canViewGlobalActive
       ? (formData.station || REGIONAL_HIERARCHY[nextRegion]?.[0] || '')
       : stripHtmlTags(currentUser?.station || REGIONAL_HIERARCHY[currentUser?.region]?.[0] || '');
 
-
-    setRefMode('AUTO');
+    setRefMode(effectiveMode);
     setFormData({
       sn: null, sd_ref: '', ref_type: 'SD Ref:', ref_number: '',
       region: nextRegion, station: nextStation,
-      date: getTodayString(), time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs',
-      offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION', suspectDetails: [], exhibitDetails: [], updateText: '',
+      date: getTodayString(),
+      time: effectiveMode === 'AUTO'
+        ? new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs'
+        : '',
+      offence: '', customOffence: '', category: '', narrative: '', status: 'ACTIVE INVESTIGATION',
+      suspectDetails: [], exhibitDetails: [], updateText: '',
       complainant_name: '', client_phone: '', client_email: '', send_client_receipt: true, notify_complainant_on_update: true
     });
     setUpdateSearch('');
@@ -1163,6 +1222,7 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
       setFormData(prev => ({ ...prev, category: val }));
     } else if (['customOffence'].includes(name)) {
       setFormData(prev => ({ ...prev, [name]: cleanValue.toUpperCase() }));
+
     } else {
       setFormData(prev => ({ ...prev, [name]: type === 'number' ? parseInt(cleanValue) || 0 : cleanValue }));
     }
@@ -1379,6 +1439,10 @@ const handleAddSuspect = () => {
 
   const handleFormSubmit = async (e) => {
     e.preventDefault();
+
+if (isReadOnlyObserver) {
+  return setNotification("⚠️ Read-Only Observer accounts cannot submit or modify records.");
+}
           
     if (!formData.category || formData.category.trim() === "") {
       return setNotification("⚠️ Error: Operation Category selection is mandatory. Please select a valid category.");
@@ -1391,24 +1455,28 @@ const handleAddSuspect = () => {
     const plainTextForDuplicate = extractPlainText(formData.narrative);
 
     if (operation === 'new') {
+      const activeMode = isChargeOfficeDesk ? 'AUTO' : refMode;
       const cleanRefType = stripHtmlTags(formData.ref_type);
       const cleanRefNumber = stripHtmlTags(formData.ref_number).toUpperCase().trim();
-      const final_reference = `${cleanRefType} ${cleanRefNumber}`.trim();
-          
-      if (cleanRefType === 'SD Ref:') {
-        const sdRegex = /^\d{1,3}\/\d{2}\/\d{2}\/\d{4}$/;
-        if (!sdRegex.test(cleanRefNumber)) {
-          return setNotification("⚠️ Invalid SD Ref format! Must follow the format 01/01/01/2026 (Serial Number / Day / Month / Year).");
-        }
-      } else if (['CRB:', 'CRR:', 'DEF:', 'GEF:', 'CID:'].includes(cleanRefType)) {
-        const caseRegex = /^\d{1,4}\/\d{4}$/;
-        if (!caseRegex.test(cleanRefNumber)) {
-          return setNotification(`⚠️ Invalid ${cleanRefType} format! Must follow the format 001/2026 (Incident Number / Year).`);
-        }
-      } else if (cleanRefType === 'TAR:') {
-        const tarRegex = /^(\d{1,4}\/\d{4}|\d{1,3}\/\d{2}\/\d{2}\/\d{4})$/;
-        if (!tarRegex.test(cleanRefNumber)) {
-          return setNotification("⚠️ Invalid TAR format! Must follow either 001/2026 or 01/01/01/2026.");
+      const final_reference = resolveActiveCaseRef('new', formData);
+
+      if (!final_reference || !hasValidSuspectRef(final_reference)) {
+        return setNotification("⚠️ Please enter a valid Reference Number (e.g. SD Ref, CRB, GEF, DEF, TAR, CRR, CID, or custom reference).");
+      }
+
+      if (activeMode === 'AUTO') {
+        if (cleanRefType === 'SD Ref:') {
+          if (!/^\d{1,4}\/\d{2}\/\d{2}\/\d{4}$/.test(cleanRefNumber)) {
+            return setNotification("⚠️ Invalid SD Ref format! Must follow 01/01/01/2026.");
+          }
+        } else if (['CRB:', 'CRR:', 'DEF:', 'GEF:', 'CID:'].includes(cleanRefType)) {
+          if (!/^\d{1,4}\/\d{4}$/.test(cleanRefNumber)) {
+            return setNotification(`⚠️ Invalid ${cleanRefType} format! Must follow 001/2026.`);
+          }
+        } else if (cleanRefType === 'TAR:') {
+          if (!/^(\d{1,4}\/\d{4}|\d{1,4}\/\d{2}\/\d{2}\/\d{4})$/.test(cleanRefNumber)) {
+            return setNotification("⚠️ Invalid TAR format! Must follow 001/2026 or 01/01/01/2026.");
+          }
         }
       }
 
@@ -1416,8 +1484,14 @@ const handleAddSuspect = () => {
         return setNotification("⚠️ Error: Please select the Date of First Court Hearing when marking a file as FILE SANCTIONED.");
       }
 
-      const isDuplicate = serverReports.some(r => stripHtmlTags(r.station) === stripHtmlTags(formData.station) && ((stripHtmlTags(r.sdRef || r.sd_ref || '')).trim().toLowerCase() === final_reference.toLowerCase() || extractPlainText(r.narrative || '').trim().toLowerCase() === plainTextForDuplicate.toLowerCase()));
-      if (isDuplicate) return setNotification(`Error: This specific ${cleanRefType} entry or identical narrative already exists.`);
+      const isDuplicate = serverReports.some(r =>
+        isStationEquivalent(r.station, formData.station) && (
+          canonicalSuspectRef(r.sdRef || r.sd_ref) === canonicalSuspectRef(final_reference) ||
+          (plainTextForDuplicate.trim().length > 0 && extractPlainText(r.narrative || '').trim().toLowerCase() === plainTextForDuplicate.trim().toLowerCase())
+        )
+      );
+      if (isDuplicate) return setNotification(`Error: Reference '${final_reference}' or an identical narrative already exists for ${formData.station}.`);
+
 
       const activeSubmissionRegion = canViewGlobalActive
         ? getOfficialRegionForStation(formData.station, filterRegion !== 'ALL REGIONS' ? filterRegion : formData.region)
@@ -1481,12 +1555,22 @@ for (const s of (formData.suspectDetails || [])) {
         const resData = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(stripHtmlTags(resData.detail) || "Database rejected the entry.");
               
-        fetchFilteredDatabaseReports();
-        setNotification(`✅ Case SN ${resData.sn} (Ref: ${resData.sd_ref || apiPayload.sd_ref}) & Exhibits successfully registered!`);
-        resetFormToBlank();
-        fetchAutoNextReference();
+        // If a historical MANUAL date falls outside the active date filter window, switch to ALL TIME so the count increments visibly
+        const { start: activeStart, end: activeEnd } = getDateRangeParams(dateFilter);
+        const savedDate = resData.date || apiPayload.date;
+        if (dateFilter !== 'ALL TIME' && savedDate && ((activeStart && savedDate < activeStart) || (activeEnd && savedDate > activeEnd))) {
+          setDateFilter('ALL TIME');
+        } else {
+          await fetchFilteredDatabaseReports();
+        }
+        fetchUniqueOffences();
+
+        setNotification(`✅ Case SN ${resData.sn} (Ref: ${resData.sd_ref || apiPayload.sd_ref}, Mode: ${resData.ref_mode || activeMode}) successfully registered!`);
+        resetFormToBlank(activeMode);
+        if (activeMode === 'AUTO') fetchAutoNextReference();
         setTimeout(() => setNotification(null), 5000);
       } catch (err) { 
+ 
         setNotification(`❌ Action Failed: ${stripHtmlTags(err.message || "Could not register the case.")}`); 
       }
 
@@ -1552,7 +1636,7 @@ for (const s of (formData.suspectDetails || [])) {
     
     try {
       const params = new URLSearchParams();
-      if (!canViewGlobalActive && filterRegion && filterRegion !== 'ALL REGIONS') params.append('region', filterRegion);
+      if (filterRegion && filterRegion !== 'ALL REGIONS') params.append('region', filterRegion);
       if (filterStation && filterStation !== 'ALL STATIONS') params.append('station', filterStation);
       if (filterOffence && filterOffence !== 'ALL OFFENCES') params.append('offence', filterOffence);
       if (showAgriculturalOnly) params.append('agri_only', 'true');
@@ -2263,21 +2347,10 @@ for (const s of (formData.suspectDetails || [])) {
                         <div className="inline-flex rounded-md bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-300 dark:border-slate-700">
                           <button
                             type="button"
-                            onClick={() => setRefMode('AUTO')}
-                            className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded transition cursor-pointer ${
-                              refMode === 'AUTO'
-                                ? 'bg-blue-600 text-white shadow-xs'
-                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-                            }`}
-                          >
-                            Auto
-                          </button>
-                          <button
-                            type="button"
-onClick={() => {
-  setRefMode('MANUAL');
-  setFormData((prev) => ({ ...prev, ref_number: '', sd_ref: '' }));
-}}
+                            onClick={() => {
+                              setRefMode('MANUAL');
+                              setFormData((prev) => ({ ...prev, ref_number: '', sd_ref: '', time: '' }));
+                            }}
                             className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded transition cursor-pointer ${
                               refMode === 'MANUAL'
                                 ? 'bg-amber-600 text-white shadow-xs'
@@ -2285,6 +2358,25 @@ onClick={() => {
                             }`}
                           >
                             Manual
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRefMode('AUTO');
+                              setFormData((prev) => ({
+                                ...prev,
+                                ref_type: prev.ref_type === 'OTHER' ? 'SD Ref:' : (prev.ref_type || 'SD Ref:'),
+                                date: getTodayString(),
+                                time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }).replace(':', '') + 'Hrs',
+                              }));
+                            }}
+                            className={`px-2 py-0.5 text-[10px] font-extrabold uppercase rounded transition cursor-pointer ${
+                              refMode === 'AUTO'
+                                ? 'bg-blue-600 text-white shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                            }`}
+                          >
+                            Auto
                           </button>
                         </div>
                       )}
@@ -2296,9 +2388,18 @@ onClick={() => {
                       <>
                         <div className="flex shadow-sm rounded w-full">
                           <select name="ref_type" value={formData.ref_type || 'SD Ref:'} onChange={handleInputChange} className="bg-gray-100 dark:bg-slate-900 border border-gray-300 dark:border-slate-700 text-gray-800 dark:text-slate-200 text-xs rounded-l px-2.5 py-1.5 font-bold focus:ring-blue-500 outline-none cursor-pointer">
-                            <option value="SD Ref:">SD Ref:</option><option value="CRB:">CRB:</option><option value="CRR:">CRR:</option><option value="DEF:">DEF:</option>
-                            <option value="GEF:">GEF:</option><option value="TAR:">TAR:</option><option value="CID:">CID:</option>
+                            <option value="SD Ref:">SD Ref:</option>
+                            <option value="CRB:">CRB:</option>
+                            <option value="CRR:">CRR:</option>
+                            <option value="DEF:">DEF:</option>
+                            <option value="GEF:">GEF:</option>
+                            <option value="TAR:">TAR:</option>
+                            <option value="CID:">CID:</option>
+                            {refMode === 'MANUAL' && !isChargeOfficeDesk && (
+                              <option value="OTHER">Other / Custom</option>
+                            )}
                           </select>
+
                           <input
                             type="text"
                             name="ref_number"
@@ -2670,7 +2771,10 @@ onClick={() => {
             </button>
           </div>
 
-          <ExpandableTableCard title="Crime/Incident Registry Ledger" onToggle={(expanded) => { if (typeof setSidebarOpen === 'function') setSidebarOpen(!expanded); }}>
+          <ExpandableTableCard
+            title={`Crime/Incident Registry Ledger (${finalFilteredReports.length}${serverTotalCount !== null && serverTotalCount > finalFilteredReports.length ? ` of ${serverTotalCount}` : ''} Records)`}
+            onToggle={(expanded) => { if (typeof setSidebarOpen === 'function') setSidebarOpen(!expanded); }}
+          >
             <div className="overflow-x-auto overflow-y-auto w-full max-h-[65vh] custom-scrollbar">
               <table className="min-w-[1100px] w-full divide-y divide-gray-200 dark:divide-slate-700">
                 <thead className="bg-gray-50 dark:bg-slate-900 sticky top-0 z-10 shadow-sm">

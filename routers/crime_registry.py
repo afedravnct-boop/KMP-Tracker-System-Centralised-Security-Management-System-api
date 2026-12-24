@@ -13,7 +13,7 @@ from typing import Optional, List, Union
 from datetime import datetime, date
 from decimal import Decimal
 from pydantic import BaseModel
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, File, UploadFile, Form, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, File, UploadFile, Form, Request, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_, text
@@ -52,6 +52,20 @@ REGIONAL_HIERARCHY = {
     "KMP SOUTH": ["KMP SOUTH HEADQUARTERS", "KMP SOUTH", "NATEETE", "CPS KAMPALA", "PARLIAMENT", "ENTEBBE", "KABALAGALA", "KAJJANSI", "KASENYI", "KATWE", "KYENGERA", "NSANGI"],
     "KMP HEADQUARTERS": ["KMP HEADQUARTERS", "KMP CID", "KMP TRAFFIC", "KMP ICT", "KMP FLYING SQUAD", "KMP CRIME INTELLIGENCE"],
     "POLICE HEADQUARTERS": ["NAGURU", "OPERATIONS", "CRIME INTELLIGENCE", "CID", "LOGISTICS & ENGINEERING", "ICT", "CT", "FIRE & RESCUE"]
+}
+
+KMP_ALL_REGIONS = ["KMP NORTH", "KMP EAST", "KMP SOUTH", "KMP HEADQUARTERS"]
+KMP_HQ_STATIONS = {s.upper() for s in REGIONAL_HIERARCHY["KMP HEADQUARTERS"]} | {
+    "KMP", "KMP HQ", "KMP CI", "KMP OPS", "KMP OPERATIONS", "KMP 999", "KMP ERU", "KMP SOCO"
+}
+ALL_KMP_STATIONS = {
+    s.upper()
+    for reg in KMP_ALL_REGIONS
+    for s in REGIONAL_HIERARCHY.get(reg, [])
+} | {
+    s.upper().replace(" HEADQUARTERS", "").replace(" HQ", "")
+    for reg in KMP_ALL_REGIONS
+    for s in REGIONAL_HIERARCHY.get(reg, [])
 }
 
 ALLOWED_STATEMENT_CATEGORIES = {
@@ -183,6 +197,53 @@ def _is_charge_office_desk_user(user) -> bool:
     )
 
 
+def _ref_match_variants(ref_val: Optional[str]) -> List[str]:
+    """Normalizes any reference prefix (SD, CRB, GEF, DEF, TAR, CRR, CID, etc.) for station-scoped duplicate checks."""
+    raw = re.sub(r"\s+", " ", str(ref_val or "").strip().upper())
+    if not raw:
+        return []
+    compact_slash = re.sub(r"\s*/\s*", "/", raw)
+    variants = {raw, compact_slash}
+
+    m_sd = re.match(r"^(?:SD(?:\s*REF)?\s*[:/\-]?\s*)(\d{1,4}/\d{2}/\d{2}/\d{4})$", compact_slash)
+    if m_sd:
+        core = m_sd.group(1)
+        variants.update({
+            core,
+            f"SD {core}",
+            f"SD/{core}",
+            f"SD REF: {core}",
+            f"SD REF:{core}",
+            f"SD REF {core}",
+        })
+        return list(variants)
+
+    m_pfx = re.match(r"^([A-Z]{2,10})\s*[:/\-\s]\s*(.+)$", compact_slash)
+    if m_pfx:
+        pfx, body = m_pfx.group(1), m_pfx.group(2).strip()
+        variants.update({
+            f"{pfx}: {body}",
+            f"{pfx}:{body}",
+            f"{pfx} {body}",
+            f"{pfx}/{body}",
+        })
+    return list(variants)
+
+
+def _extract_date_from_sd_ref(ref_val: Optional[str]) -> Optional[str]:
+    """Fallback extractor: pulls YYYY-MM-DD from an older manual SD ref like 'SD Ref: 14/05/11/2026'."""
+    txt = re.sub(r"\s+", "", str(ref_val or "").strip().upper())
+    m = re.search(r"(\d{2})/(\d{2})/(\d{4})$", txt)
+    if not m:
+        return None
+    dd, mm, yyyy = m.group(1), m.group(2), m.group(3)
+    try:
+        date(int(yyyy), int(mm), int(dd))
+        return f"{yyyy}-{mm}-{dd}"
+    except ValueError:
+        return None
+
+
 def compute_next_station_reference(
     db: Session,
     station: str,
@@ -190,21 +251,20 @@ def compute_next_station_reference(
     date_iso: Optional[str] = None,
 ) -> str:
     """
-    Computes the next sequential reference for a station by inspecting both
-    Crime_Reports and ChargeOfficeHandovers (for SD Ref:) so Charge Office
-    entries and Crime Registry entries share one unbroken daily sequence.
+    Computes the next sequential reference for a station strictly for the target date (SD Ref:)
+    or target year (CRB, GEF, DEF, TAR, CRR, CID, etc.).
+    Backdated manual entries on older dates or different prefixes never affect today's AUTO flow.
     """
     CrimeModel = get_model_safe("Crime_Reports", "CrimeReports", "crime_reports", "Reports", "reports")
     HandoverModel = get_model_safe("ChargeOfficeHandover", "ChargeOfficeHandovers")
 
     clean_stn = (station or "").strip().upper()
-    base_stn = re.sub(r"(\s+HEADQUARTERS|\s+HQ)$", "", clean_stn)
-    stn_variants = {clean_stn, base_stn, f"{base_stn} HEADQUARTERS"} if base_stn else {clean_stn}
+    stn_variants = _station_match_variants(clean_stn) or [clean_stn]
 
     clean_prefix = (ref_type or "SD Ref:").strip()
     prefix_upper = clean_prefix.upper()
+    prefix_word = re.sub(r"[:/\-\s]+$", "", prefix_upper).strip()
 
-    # Parse YYYY-MM-DD (or DD/MM/YYYY) into DD/MM/YYYY and YYYY
     now_eat = datetime.now(EAT_TZ)
     day_str, month_str, year_str = now_eat.strftime("%d"), now_eat.strftime("%m"), now_eat.strftime("%Y")
     if date_iso:
@@ -218,41 +278,41 @@ def compute_next_station_reference(
     max_serial = 0
     pad_width = 2
 
-    if prefix_upper == "SD REF:":
-        # 1. Check Charge Office Handover ledger for the same station & DD/MM/YYYY
+    if prefix_word in {"SD", "SD REF"}:
+        sd_pattern = re.compile(rf"^(?:SD(?:\s*REF)?\s*[:/\-]?\s*)?(\d{{1,4}})/{re.escape(dd_mm_yyyy)}$")
+
+        # 1. Inspect Charge Office Handover ledger strictly for (station, dd_mm_yyyy)
         if HandoverModel:
             co_rows = (
                 db.query(HandoverModel.sd_ref)
                 .filter(
-                    func.upper(HandoverModel.station).in_(list(stn_variants)),
+                    func.upper(HandoverModel.station).in_(stn_variants),
                     HandoverModel.date_recorded == dd_mm_yyyy,
                 )
                 .all()
             )
             for (ref_val,) in co_rows:
-                txt = str(ref_val or "").strip().upper()
-                txt = re.sub(r"^SD\s*REF\s*:\s*", "", txt)
-                m = re.match(rf"^(\d{{1,4}})/{re.escape(dd_mm_yyyy)}$", txt)
+                txt = re.sub(r"\s*/\s*", "/", str(ref_val or "").strip().upper())
+                m = sd_pattern.match(txt)
                 if m:
                     num = int(m.group(1))
                     if num > max_serial:
                         max_serial = num
                     pad_width = max(pad_width, len(m.group(1)))
 
-        # 2. Check Crime Registry for the same station & DD/MM/YYYY
+        # 2. Inspect Crime Registry strictly for (station, dd_mm_yyyy) — ignores CRB/GEF/DEF/TAR & older dates
         if CrimeModel and hasattr(CrimeModel, "sd_ref"):
             cr_rows = (
                 db.query(CrimeModel.sd_ref)
                 .filter(
-                    func.upper(CrimeModel.station).in_(list(stn_variants)),
+                    func.upper(CrimeModel.station).in_(stn_variants),
                     func.upper(CrimeModel.sd_ref).like(f"%/{dd_mm_yyyy}"),
                 )
                 .all()
             )
             for (ref_val,) in cr_rows:
-                txt = str(ref_val or "").strip().upper()
-                txt = re.sub(r"^SD\s*REF\s*:\s*", "", txt)
-                m = re.match(rf"^(\d{{1,4}})/{re.escape(dd_mm_yyyy)}$", txt)
+                txt = re.sub(r"\s*/\s*", "/", str(ref_val or "").strip().upper())
+                m = sd_pattern.match(txt)
                 if m:
                     num = int(m.group(1))
                     if num > max_serial:
@@ -262,20 +322,20 @@ def compute_next_station_reference(
         next_num = str(max_serial + 1).zfill(pad_width)
         return f"SD Ref: {next_num}/{dd_mm_yyyy}"
 
-    # Prefix-specific yearly sequences: CRB:, CRR:, DEF:, GEF:, TAR:, CID:
+    # Any other yearly register prefix (CRB, CRR, DEF, GEF, TAR, CID, etc.)
+    pfx_pattern = re.compile(rf"^{re.escape(prefix_word)}\s*[:/\-\s]\s*(\d{{1,4}})/{re.escape(year_str)}$")
     if CrimeModel and hasattr(CrimeModel, "sd_ref"):
         cr_rows = (
             db.query(CrimeModel.sd_ref)
             .filter(
-                func.upper(CrimeModel.station).in_(list(stn_variants)),
-                func.upper(CrimeModel.sd_ref).like(f"{prefix_upper}%/{year_str}"),
+                func.upper(CrimeModel.station).in_(stn_variants),
+                func.upper(CrimeModel.sd_ref).like(f"{prefix_word}%/{year_str}"),
             )
             .all()
         )
         for (ref_val,) in cr_rows:
-            txt = str(ref_val or "").strip().upper()
-            stripped = re.sub(rf"^{re.escape(prefix_upper)}\s*", "", txt)
-            m = re.match(rf"^(\d{{1,4}})/{re.escape(year_str)}$", stripped)
+            txt = re.sub(r"\s*/\s*", "/", str(ref_val or "").strip().upper())
+            m = pfx_pattern.match(txt)
             if m:
                 num = int(m.group(1))
                 if num > max_serial:
@@ -392,8 +452,23 @@ def clean_model_dict(obj):
 
     return clean
 
-# 🟢 CENTRALIZED OPSEC MUTATION GUARD (STRICT)
-def verify_record_mutation_clearance(current_user, target_station, target_region) -> bool:
+def _is_read_only_observer(current_user) -> bool:
+    user_role = str(getattr(current_user, "role", "") or "").strip().upper()
+    if user_role == "SUPER_ADMIN":
+        return False
+    perms = getattr(current_user, "permissions", None) or {}
+    if isinstance(perms, str):
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
+    return perms.get("global_observer") is True and perms.get("global_open") is not True
+
+
+def _has_global_mutation_clearance(current_user) -> bool:
+    if _is_read_only_observer(current_user):
+        return False
+
     user_role = str(current_user.role or "").strip().upper()
     user_pos = str(current_user.position or "").strip().upper()
     user_reg = str(current_user.region or "").strip().upper()
@@ -401,40 +476,62 @@ def verify_record_mutation_clearance(current_user, target_station, target_region
 
     perms = current_user.permissions or {}
     if isinstance(perms, str):
-        try: perms = json.loads(perms)
-        except Exception: perms = {}
+        try:
+            perms = json.loads(perms)
+        except Exception:
+            perms = {}
 
-    is_global = (
-        user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"] or
-        "KMP COMMANDER" in user_pos or
-        "DEPUTY KMP COMMANDER" in user_pos or
-        user_reg in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"] or
-        perms.get("view_global_roster") is True or
-        perms.get("global_observer") is True
+    return (
+        user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"]
+        or "KMP COMMANDER" in user_pos
+        or "DEPUTY KMP COMMANDER" in user_pos
+        or "KMP CID" in user_pos
+        or user_reg in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"]
+        or user_stn in KMP_HQ_STATIONS
+        or perms.get("view_global_roster") is True
+        or perms.get("global_open") is True
     )
-    if is_global: 
+
+
+# 🟢 CENTRALIZED OPSEC MUTATION GUARD (STRICT)
+def verify_record_mutation_clearance(current_user, target_station, target_region) -> bool:
+    if _is_read_only_observer(current_user):
+        return False
+
+    if _has_global_mutation_clearance(current_user):
         return True
+
+    user_role = str(current_user.role or "").strip().upper()
+    user_pos = str(current_user.position or "").strip().upper()
+    user_reg = str(current_user.region or "").strip().upper()
+    user_stn = str(current_user.station or "").strip().upper()
+
+    t_stn = str(target_station or "").strip().upper()
+    t_reg = str(target_region or "").strip().upper()
 
     is_regional_commander = (
-        user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"] or
-        "RPC" in user_pos or
-        "DEPUTY COMMANDER" in user_pos
+        user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"]
+        or "RPC" in user_pos
+        or "DEPUTY COMMANDER" in user_pos
     )
     stations_in_region = [s.upper() for s in REGIONAL_HIERARCHY.get(user_reg, [])]
-    
-    if is_regional_commander and (target_station in stations_in_region or any(is_station_equivalent(target_station, s) for s in stations_in_region)):
+
+    if is_regional_commander and (
+        (t_reg and t_reg == user_reg)
+        or t_stn in stations_in_region
+        or any(is_station_equivalent(t_stn, s) for s in stations_in_region)
+    ):
         return True
 
-    if is_station_equivalent(user_stn, target_station):
+    if is_station_equivalent(user_stn, t_stn):
         return True
 
     return False
 
-
 def apply_opsec_scope(current_user, query, ModelClass):
     if not ModelClass:
         return query
-        
+
     user_role = str(current_user.role).strip().upper() if current_user.role else ""
     user_pos = str(current_user.position).strip().upper() if current_user.position else ""
     user_region = str(current_user.region).strip().upper() if current_user.region else ""
@@ -445,75 +542,64 @@ def apply_opsec_scope(current_user, query, ModelClass):
         try: perms = json.loads(perms)
         except Exception: perms = {}
 
+    # 1. Absolute Global (PHQ, Super Admin, HQ Admins, Command, Global Roster/Observer)
     is_absolute_global = (
-        user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY COMMANDER"] or
-        "KMP COMMANDER" in user_pos or
-        "DEPUTY KMP COMMANDER" in user_pos or
-        "KMP ADMIN" in user_pos or
-        perms.get("view_global_roster") is True or
-        perms.get("global_observer") is True or
-        perms.get("view_all_reports", False) is True
+        user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY COMMANDER"]
+        or user_region == "POLICE HEADQUARTERS"
+        or "KMP COMMANDER" in user_pos
+        or "DEPUTY KMP COMMANDER" in user_pos
+        or "KMP ADMIN" in user_pos
+        or "KMP CID" in user_pos
+        or perms.get("view_global_roster") is True
+        or perms.get("global_observer") is True
+        or perms.get("global_open") is True
+        or perms.get("view_all_reports", False) is True
     )
 
-    is_kmp_sys_mgr = (
-        user_role == "SYSTEM_MANAGER" and
-        user_region in ["KMP HEADQUARTERS", "POLICE HEADQUARTERS"] and
-        "KMP" in user_pos
-    )
-
-    is_kmp_specialist = (
-        user_role == "ASSISTANT_SYSTEM_MANAGER" and
-        user_region in ["KMP HEADQUARTERS", "POLICE HEADQUARTERS"] and
-        "KMP" in user_pos
-    )
-
-    is_regional_command = (
-        user_role in ["RPC", "DEPUTY_RPC", "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER", "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN", "DIVISION_ADMIN"] and
-        not is_kmp_sys_mgr and
-        not is_kmp_specialist
-    )
-
-    if is_absolute_global or is_kmp_sys_mgr:
+    if is_absolute_global:
         return query
-        
-    elif is_kmp_specialist:
-        specs = []
-        if "CID" in user_pos: specs.append("CID")
-        if "CI" in user_pos or "CRIME INT" in user_pos: specs.append("CI")
-        if "TRAFFIC" in user_pos: specs.append("TRAFFIC")
-        
-        if specs and hasattr(ModelClass, 'section'):
-            conds = []
-            for spec in specs:
-                conds.append(func.upper(ModelClass.section).ilike(f"%{spec}%"))
-                if hasattr(ModelClass, 'dir'):
-                    conds.append(func.upper(ModelClass.dir).ilike(f"%{spec}%"))
-            return query.filter(or_(*conds))
-        elif hasattr(ModelClass, 'region'):
-            return query.filter(func.upper(ModelClass.region) == user_region)
-        return query
-        
-    elif is_regional_command or user_region in REGIONAL_HIERARCHY:
+
+    # 2. KMP HQ / KMP CID / KMP Departmental Units & their Data Assistants -> ENTIRE KMP
+    is_kmp_hq_wide = (
+        user_region == "KMP HEADQUARTERS"
+        or user_stn in KMP_HQ_STATIONS
+        or (user_role in ["SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER"] and "KMP" in user_pos)
+    )
+    if is_kmp_hq_wide:
         conds = []
-        if hasattr(ModelClass, 'region'):
+        if hasattr(ModelClass, "region"):
+            conds.append(func.upper(ModelClass.region).in_(KMP_ALL_REGIONS))
+            conds.append(func.upper(ModelClass.region).like("%KMP%"))
+        if hasattr(ModelClass, "station"):
+            conds.append(func.upper(ModelClass.station).in_(list(ALL_KMP_STATIONS)))
+        return query.filter(or_(*conds)) if conds else query
+
+    # 3. Regional Scope (KMP NORTH / KMP EAST / KMP SOUTH)
+    is_regional_command = user_role in [
+        "RPC", "DEPUTY_RPC", "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER",
+        "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN", "DIVISION_ADMIN"
+    ]
+    if is_regional_command or user_region in REGIONAL_HIERARCHY:
+        conds = []
+        if hasattr(ModelClass, "region"):
             conds.append(func.upper(ModelClass.region) == user_region)
-        
-        if hasattr(ModelClass, 'station') and user_region in REGIONAL_HIERARCHY:
+
+        if hasattr(ModelClass, "station") and user_region in REGIONAL_HIERARCHY:
             expanded_stns = set()
             for s in REGIONAL_HIERARCHY[user_region]:
                 expanded_stns.add(s)
-                expanded_stns.add(s.replace(' HEADQUARTERS', '').replace(' HQ', ''))
-                expanded_stns.add(s + ' HEADQUARTERS')
-                expanded_stns.add(s + ' HQ')
-            
+                expanded_stns.add(s.replace(" HEADQUARTERS", "").replace(" HQ", ""))
+                expanded_stns.add(s + " HEADQUARTERS")
+                expanded_stns.add(s + " HQ")
             conds.append(func.upper(ModelClass.station).in_(list(expanded_stns)))
-            
+
         if conds:
             return query.filter(or_(*conds))
         return query.filter(text("1=0"))
-        
-    elif hasattr(ModelClass, 'station'):
-        clean_user_stn = user_stn.replace(' HEADQUARTERS', '').replace(' HQ', '')
+
+    # 4. Station-level fallback
+    if hasattr(ModelClass, "station"):
+        clean_user_stn = user_stn.replace(" HEADQUARTERS", "").replace(" HQ", "")
         return query.filter(
             or_(
                 func.upper(ModelClass.station) == user_stn,
@@ -521,7 +607,7 @@ def apply_opsec_scope(current_user, query, ModelClass):
                 func.upper(ModelClass.station) == f"{clean_user_stn} HEADQUARTERS"
             )
         )
-        
+
     return query.filter(text("1=0"))
 
 
@@ -530,21 +616,23 @@ def apply_opsec_scope(current_user, query, ModelClass):
 # ====================================================================
 @router.get("/reports")
 def get_reports(
+    response: Response,
     region: Optional[str] = Query(default=None),
     station: Optional[str] = Query(default=None),
-    offence: Optional[str] = Query(default=None), 
-    start_date: Optional[str] = Query(default=None), 
-    end_date: Optional[str] = Query(default=None), 
-    agri_only: bool = Query(default=False), 
+    offence: Optional[str] = Query(default=None),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    agri_only: bool = Query(default=False),
     accidents_only: bool = Query(default=False),
     fires_only: bool = Query(default=False),
     fire_only: bool = Query(default=False),
     search: Optional[str] = Query(default=None),
-    limit: int = Query(default=200, le=1000), 
-    db: Session = Depends(get_db), 
+    limit: Optional[int] = Query(default=None, ge=1, le=20000),
+    db: Session = Depends(get_db),
     logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user)
 ):
+
     CrimeModel = get_model_safe('Crime_Reports', 'CrimeReports', 'crime_reports', 'Reports', 'reports')
     if not CrimeModel:
         return []
@@ -615,15 +703,14 @@ def get_reports(
         if search_conditions:
             query = query.filter(or_(*search_conditions))
 
-    pk_col = getattr(CrimeModel, 'sn', getattr(CrimeModel, 'id', None))
-    offence_col = getattr(CrimeModel, 'offence', None)
-    
-    if offence_col is not None and pk_col is not None:
-        reports = query.order_by(offence_col.asc(), pk_col.desc()).limit(limit).all()
-    elif pk_col is not None:
-        reports = query.order_by(pk_col.desc()).limit(limit).all()
-    else:
-        reports = query.limit(limit).all()
+    total_in_scope = query.count()
+    response.headers["X-Total-Count"] = str(total_in_scope)
+    response.headers["Access-Control-Expose-Headers"] = "X-Total-Count"
+
+    pk_col = getattr(CrimeModel, "id", getattr(CrimeModel, "sn", None))
+    ordered_q = query.order_by(pk_col.desc()) if pk_col is not None else query
+    reports = ordered_q.limit(limit).all() if limit is not None else ordered_q.all()
+
 
     report_ids = [getattr(r, 'id') for r in reports if hasattr(r, 'id') and getattr(r, 'id') is not None]
 
@@ -1156,46 +1243,22 @@ def create_report(
     if not CrimeModel:
         raise HTTPException(status_code=500, detail="Crime Reports database model not configured.")
 
+    if _is_read_only_observer(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Read-Only Observer clearance cannot register new crime reports.",
+        )
+
     try:
         data.pop('sn', None)
 
-        user_station = (current_user.station or "").strip().upper()
-        user_region = (current_user.region or "").strip().upper()
-        user_role = (current_user.role or "").strip().upper()
-        user_pos = (current_user.position or "").strip().upper()
-
-        perms = current_user.permissions or {}
-        if isinstance(perms, str):
-            try:
-                perms = json.loads(perms)
-            except Exception:
-                perms = {}
-
-        is_global_command = (
-            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"]
-            or "KMP COMMANDER" in user_pos
-            or "DEPUTY KMP COMMANDER" in user_pos
-            or user_region in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"]
-            or perms.get("view_global_roster") is True
-            or perms.get("global_observer") is True
-        )
-
-        is_regional_commander = (
-            user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"]
-            or "RPC" in user_pos
-            or "DEPUTY COMMANDER" in user_pos
-        )
-
+        is_global_command = _has_global_mutation_clearance(current_user)
         target_station = (data.get("station") or "").strip().upper()
         target_region = (data.get("region") or "").strip().upper()
 
-        stations_in_region = [s.upper() for s in REGIONAL_HIERARCHY.get(user_region, [])]
-        station_belongs_to_regional_commander = is_regional_commander and (
-            target_station in stations_in_region
-            or any(is_station_equivalent(target_station, s) for s in stations_in_region)
+        can_override_station = bool(target_station) and verify_record_mutation_clearance(
+            current_user, target_station, target_region
         )
-
-        can_override_station = is_global_command or station_belongs_to_regional_commander
 
         is_hq_general_total = data.pop('is_hq_general_total', False)
 
@@ -1209,13 +1272,23 @@ def create_report(
             if not can_override_station:
                 data["region"] = current_user.region
                 data["station"] = current_user.station
+            else:
+                data["region"] = (target_region or current_user.region) if is_global_command else current_user.region
+                data["station"] = target_station or current_user.station
 
-        ref_mode = str(data.pop("ref_mode", "AUTO") or "AUTO").strip().upper()
-        req_ref_type = str(data.pop("ref_type", "SD Ref:") or "SD Ref:").strip()
+        raw_incoming_ref = str(data.get("sd_ref") or "").strip()
+        raw_mode = data.pop("ref_mode", None)
+        req_ref_type = str(data.pop("ref_type", "") or "").strip()
 
-        # Charge Office desk users stay on AUTO except when transferring a manual SD with unlinked detainees in custody
+        # Charge Office defaults to AUTO; other users support both AUTO and MANUAL (proxy station enabled)
+        if raw_mode:
+            ref_mode = str(raw_mode).strip().upper()
+        else:
+            ref_mode = "MANUAL" if (raw_incoming_ref and not _is_charge_office_desk_user(current_user)) else "AUTO"
+
+        # Charge Office desk users stay on AUTO except when linking a manual SD with unlinked detainees in custody
         if _is_charge_office_desk_user(current_user):
-            manual_variants = _sd_ref_variants(data.get("sd_ref"))
+            manual_variants = _ref_match_variants(raw_incoming_ref)
             co_stn_variants = _station_match_variants(data.get("station", current_user.station))
             has_unlinked_detainee = False
             if (
@@ -1235,34 +1308,65 @@ def create_report(
             if not has_unlinked_detainee:
                 ref_mode = "AUTO"
 
+        now_eat_dt = datetime.now(EAT_TZ)
+
         if ref_mode == "AUTO":
-            # Infer prefix from sd_ref if ref_type wasn't explicitly passed
-            raw_incoming = str(data.get("sd_ref") or "").strip()
-            for pfx in ["SD Ref:", "CRB:", "CRR:", "DEF:", "GEF:", "TAR:", "CID:"]:
-                if raw_incoming.upper().startswith(pfx.upper()):
-                    req_ref_type = pfx
-                    break
+            # Infer any register prefix if ref_type wasn't explicitly passed (SD, CRB, CRR, DEF, GEF, TAR, CID, etc.)
+            if not req_ref_type:
+                m_pfx = re.match(r"^([A-Za-z][A-Za-z\s]{1,10}:)", raw_incoming_ref)
+                if m_pfx:
+                    req_ref_type = m_pfx.group(1).strip()
+                else:
+                    req_ref_type = "SD Ref:"
+                    for pfx in ["SD Ref:", "CRB:", "CRR:", "DEF:", "GEF:", "TAR:", "CID:"]:
+                        if raw_incoming_ref.upper().startswith(pfx.upper()):
+                            req_ref_type = pfx
+                            break
+
+            # Fill live EAT date/time if absent; preserves explicitly chosen date/time for proxy entries
+            if not str(data.get("date") or "").strip():
+                data["date"] = now_eat_dt.strftime("%Y-%m-%d")
+            if not str(data.get("time") or "").strip():
+                data["time"] = now_eat_dt.strftime("%H:%M")
+
             data["sd_ref"] = compute_next_station_reference(
                 db=db,
                 station=data.get("station", current_user.station),
                 ref_type=req_ref_type,
                 date_iso=data.get("date"),
             )
+        else:
+            # MANUAL MODE: accepts ANY reference (SD, CRB, GEF, DEF, TAR, etc.) and preserves historical Date & Time
+            if not raw_incoming_ref:
+                raise HTTPException(status_code=400, detail="Reference number is required in MANUAL mode.")
+            data["sd_ref"] = re.sub(r"\s+", " ", raw_incoming_ref).strip().upper()
+
+            # Fall back to the historical date embedded in an older SD ref if Date was left empty
+            if not str(data.get("date") or "").strip():
+                inferred_date = _extract_date_from_sd_ref(data["sd_ref"])
+                data["date"] = inferred_date or now_eat_dt.strftime("%Y-%m-%d")
+            else:
+                data["date"] = str(data.get("date")).strip()
+
+            # Preserve the exact manual historical time entered (never overwrite with today's clock)
+            data["time"] = str(data.get("time") or "").strip()
 
         if not data.get("category") or str(data.get("category")).strip() == "":
             raise HTTPException(status_code=400, detail="Category selection is mandatory.")
 
-        incoming_sd_ref = (data.get("sd_ref") or "").strip().lower()
-        incoming_station = (data.get("station") or "").strip().lower()
+        incoming_sd_ref = (data.get("sd_ref") or "").strip()
+        incoming_station = (data.get("station") or "").strip()
         if incoming_sd_ref and hasattr(CrimeModel, 'station') and hasattr(CrimeModel, 'sd_ref'):
+            ref_vars = _ref_match_variants(incoming_sd_ref)
+            stn_vars = _station_match_variants(incoming_station) or [incoming_station.upper()]
             existing_ref = db.query(CrimeModel).filter(
-                func.lower(CrimeModel.station) == incoming_station,
-                func.lower(CrimeModel.sd_ref) == incoming_sd_ref,
+                func.upper(func.trim(CrimeModel.station)).in_(stn_vars),
+                func.upper(func.trim(CrimeModel.sd_ref)).in_(ref_vars),
             ).first()
             if existing_ref:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Duplicate Rejection: Reference '{data.get('sd_ref')}' already exists for this station.",
+                    detail=f"Duplicate Rejection: Reference '{data.get('sd_ref')}' already exists for {incoming_station.upper()}.",
                 )
 
         client_phone_raw = data.get("client_phone") or data.get("complainant_phone")
@@ -1272,7 +1376,7 @@ def create_report(
         client_email_clean = (data.get("client_email") or data.get("complainant_email") or "").strip() or None
         client_name_clean = (data.get("complainant_name") or data.get("client_name") or "").strip().upper() or None
         send_receipt = bool(data.get("send_client_receipt", True))
-        recorded_at_eat = datetime.now(EAT_TZ).strftime("%Y-%m-%d %H:%M:%S EAT")
+        recorded_at_eat = now_eat_dt.strftime("%Y-%m-%d %H:%M:%S EAT")
 
         initial_copy = None
         if send_receipt and (normalized_client_phone or client_email_clean):
@@ -1310,14 +1414,14 @@ def create_report(
         if hasattr(new_record, 'sn') and hasattr(new_record, 'id'):
             new_record.sn = new_record.id
 
-        # Save Suspects (+ auto-link detained suspects & APP records by station + sd_ref)
+        # Save Suspects (+ auto-link detained suspects & APP records by station + reference)
         AppModel = get_model_safe('PrisonerPropertyAPP', 'Prisoner_Property_APP')
         active_sig = _resolve_active_officer_sig(current_user)
         linked_suspect_count = 0
 
         clean_report_ref = str(getattr(new_record, 'sd_ref', '') or '').strip().upper()
         clean_report_stn = str(getattr(new_record, 'station', '') or '').strip().upper()
-        ref_variants = _sd_ref_variants(clean_report_ref)
+        ref_variants = _ref_match_variants(clean_report_ref)
         stn_variants = _station_match_variants(clean_report_stn)
 
         linked_by_name = {}
@@ -1465,9 +1569,10 @@ def create_report(
             module="CRIME_REGISTRY",
             target_id=str(assigned_id),
             changes_summary=(
-                f"New crime report registered with {newly_created_suspects + linked_suspect_count} suspects "
+                f"New crime report registered ({ref_mode} mode) for {clean_report_stn} with "
+                f"{newly_created_suspects + linked_suspect_count} suspects "
                 f"({linked_suspect_count} auto-linked from lockup) and {len(exhibits_data)} exhibits. "
-                f"SD Ref: [{data.get('sd_ref', 'N/A')}]."
+                f"Ref: [{clean_report_ref or 'N/A'}], Date: [{getattr(new_record, 'date', '')}]."
             ),
         )
 
@@ -1476,6 +1581,9 @@ def create_report(
             "id": assigned_id,
             "sn": assigned_id,
             "sd_ref": getattr(new_record, "sd_ref", data.get("sd_ref")),
+            "date": getattr(new_record, "date", data.get("date")),
+            "time": getattr(new_record, "time", data.get("time")),
+            "ref_mode": ref_mode,
             "auto_linked_suspects": linked_suspect_count,
         }
     except HTTPException as he:
@@ -1588,43 +1696,17 @@ def update_report(
         data.pop('sn', None)
         data.pop('id', None)
 
-        user_role = str(current_user.role or "").strip().upper()
-        user_pos = str(current_user.position or "").strip().upper()
-        user_region = str(current_user.region or "").strip().upper()
-
-        perms = current_user.permissions or {}
-        if isinstance(perms, str):
-            try:
-                perms = json.loads(perms)
-            except Exception:
-                perms = {}
-
-        is_global_command = (
-            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"]
-            or "KMP COMMANDER" in user_pos
-            or "DEPUTY KMP COMMANDER" in user_pos
-            or user_region in ["POLICE HEADQUARTERS", "KMP HEADQUARTERS"]
-            or perms.get("view_global_roster") is True
-            or perms.get("global_observer") is True
-        )
-
-        is_regional_commander = (
-            user_role in ["RPC", "DEPUTY_RPC", "DEPUTY COMMANDER"]
-            or "RPC" in user_pos
-            or "DEPUTY COMMANDER" in user_pos
-        )
-
+        is_global_command = _has_global_mutation_clearance(current_user)
         target_station = (data.get("station") or "").strip().upper()
-        stations_in_region = [s.upper() for s in REGIONAL_HIERARCHY.get(user_region, [])]
-        station_belongs_to_regional_commander = is_regional_commander and (
-            target_station in stations_in_region
-            or any(is_station_equivalent(target_station, s) for s in stations_in_region)
+        target_region = (data.get("region") or "").strip().upper()
+
+        can_override_station = bool(target_station) and verify_record_mutation_clearance(
+            current_user, target_station, target_region
         )
 
-        can_override_station = is_global_command or station_belongs_to_regional_commander
-
-        if not can_override_station:
+        if not is_global_command:
             data.pop("region", None)
+        if not can_override_station:
             data.pop("station", None)
 
         if "category" in data and data["category"]:
