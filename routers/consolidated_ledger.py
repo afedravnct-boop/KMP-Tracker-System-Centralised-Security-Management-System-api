@@ -94,7 +94,7 @@ def parse_safe_date(val) -> Optional[date]:
         except Exception: continue
         
     try:
-        parsed = pd.to_datetime(val_str, dayfirst=True, errors='coerce')
+        parsed = pd.to_datetime(val_str, format='mixed', dayfirst=True, errors='coerce')
         if pd.notna(parsed):
             py_dt = parsed.to_pydatetime()
             if 1900 <= py_dt.year <= 2100: return py_dt.date()
