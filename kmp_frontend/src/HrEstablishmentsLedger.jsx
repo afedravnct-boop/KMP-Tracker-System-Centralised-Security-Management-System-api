@@ -69,6 +69,17 @@ const HrEstablishmentsLedger = ({ onClose, currentUser, canViewGlobal = false })
         if (res.ok) {
           const result = await res.json();
           setData(result);
+
+          // NEW: Record HR & Establishments Ledger view in activity/audit logs
+          authFetch('/api/v1/activity-logs', {
+            method: 'POST',
+            body: JSON.stringify({
+              fnum: currentUser?.fnum,
+              action: 'PAGE_ACCESS',
+              module: 'HR_ESTABLISHMENTS_LEDGER',
+              details: `Viewed HR & Establishments Ledger (${selectedRegion}${selectedStation !== 'ALL STATIONS' ? ` / ${selectedStation}` : ''})`
+            })
+          }).catch(() => {});
         }
       } catch (err) {
         console.error("Failed to load server-aggregated HR ledger:", err);

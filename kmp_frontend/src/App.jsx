@@ -2525,7 +2525,7 @@ const App = () => {
   }, []);
 
   useEffect(() => {
-    const initApp = () => {
+    const initApp = async () => {
       const token = getAuthToken();
       const params = new URLSearchParams(window.location.search);
 
@@ -2539,11 +2539,42 @@ const App = () => {
         return;
       }
 
+      // NEW: Treat browser refresh as active session continuation and renew JWT before data fetches
+      try {
+        const res = await authFetch('/api/v1/users/heartbeat', {
+          method: 'POST',
+          body: JSON.stringify({
+            fnum: currentUser?.fnum,
+            user_active: true
+          })
+        });
+
+        if (res.status === 401) {
+          clearAuthSession();
+          setCurrentUser(null);
+          setIsInitializing(false);
+          return;
+        }
+
+        if (res.ok) {
+          const data = await res.json().catch(() => ({}));
+          const renewedToken = data.new_token || data.access_token;
+          if (renewedToken && currentUser?.fnum) {
+            setAuthSession(renewedToken, currentUser.fnum);
+          }
+          lastActivityRef.current = Date.now();
+        }
+      } catch (err) {
+        // Temporary network blip on reload — keep existing session
+        console.warn("Refresh heartbeat skipped due to network:", err);
+      }
+
       setIsInitializing(false);
     };
 
     initApp();
   }, [setCurrentUser]);
+
 
   useEffect(() => {
     const handleSessionExpired = (e) => {
@@ -3335,6 +3366,17 @@ if (forceReload) {
       const data = await res.json(); 
       setHrLedgerData(data); 
       setIsViewingHR(true);
+
+      // NEW: Log overlay access to activity/audit logs
+      authFetch('/api/v1/activity-logs', {
+        method: 'POST',
+        body: JSON.stringify({
+          fnum: currentUser?.fnum,
+          action: 'PAGE_ACCESS',
+          module: 'HR_ESTABLISHMENTS_LEDGER',
+          details: 'User opened HR & Establishments Ledger overlay'
+        })
+      }).catch(() => {});
     } catch (err) { 
       alert("Cannot load HR ledger data. Ensure your session is active and you have network connectivity."); 
     }
@@ -3357,11 +3399,23 @@ if (forceReload) {
       
       setConsolidatedData(result.data || {});
       setIsViewingConsolidated(true);
+
+      // NEW: Log overlay access to activity/audit logs
+      authFetch('/api/v1/activity-logs', {
+        method: 'POST',
+        body: JSON.stringify({
+          fnum: currentUser?.fnum,
+          action: 'PAGE_ACCESS',
+          module: 'CONSOLIDATED_LEDGER',
+          details: `User opened Consolidated Entries Ledger (${start} to ${today})`
+        })
+      }).catch(() => {});
     } catch (err) { 
       console.error("Consolidated Ledger load error:", err);
       alert(`Failed to load Consolidated Ledger: ${err.message}`); 
     }
   };
+
 
   if (isInitializing) return <h2 style={{ textAlign: 'center', marginTop: '20vh' }}>Verifying Officer Clearance...</h2>;
 
@@ -3434,6 +3488,16 @@ if (forceReload) {
       link.parentNode.removeChild(link);
       window.URL.revokeObjectURL(url);
       
+      authFetch('/api/v1/activity-logs', {
+        method: 'POST',
+        body: JSON.stringify({
+          fnum: currentUser?.fnum,
+          action: 'EXPORT',
+          module: 'HR_ESTABLISHMENTS_LEDGER',
+          details: 'Exported SECURE_HR_LEDGER.zip'
+        })
+      }).catch(() => {});
+
       alert("Export successful. Please use your exact Force Number to decrypt the ZIP file.");
       
     } catch (error) {

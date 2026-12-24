@@ -242,7 +242,14 @@ export async function authFetch(endpoint, options = {}, retries = 1) {
       try {
         const hbCheck = await fetch(`${BASE_URL}/api/v1/users/heartbeat`, {
           method: 'POST',
-          headers: { 'Authorization': `Bearer ${currentToken}` },
+          headers: {
+            'Authorization': `Bearer ${currentToken}`,
+            'Content-Type': 'application/json; charset=utf-8'
+          },
+          body: JSON.stringify({
+            fnum: currentFNum,
+            user_active: true
+          }),
           credentials: 'include',
           signal: activeSessionController.signal
         });
