@@ -1539,9 +1539,97 @@ def create_report(
                 safe_ex_payload = {k: v for k, v in ex_payload.items() if k in valid_ex_cols}
                 db.add(ExhibitModel(**safe_ex_payload))
 
+        # ====================================================================
+        # CROSS-CASE SUSPECT EMBEDDING (LINKS NEW CASE INTO EARLIER CASE & REGISTER)
+        # ====================================================================
+        StatementModel = get_model_safe('Case_Statements', 'CaseStatements')
+        SuspectRegModel = get_model_safe('Daily_Suspect_Register', 'DailySuspectRegister', 'suspect_register')
+        cross_case_embeds = 0
+        new_case_notes = []
+
+        for s in suspects_data:
+            link_meta = s.get("linked_custody_match")
+            if not isinstance(link_meta, dict):
+                continue
+
+            matched_ref = str(link_meta.get("reference") or "").strip().upper()
+            matched_stn = str(link_meta.get("station") or "").strip().upper()
+            matched_status = str(link_meta.get("status") or "IN CUSTODY").strip().upper()
+            matched_reg_id = link_meta.get("suspect_register_id")
+            transfer_rec = str(link_meta.get("transfer_recommendation") or "").strip()
+            s_display_name = str(s.get("name") or link_meta.get("name") or "SUSPECT").strip().upper()
+
+            if not matched_ref:
+                continue
+
+            # 1. Embed update into the EARLIER Crime Report (Case A) without overwriting original narrative
+            earlier_ref_vars = _ref_match_variants(matched_ref)
+            earlier_stn_vars = _station_match_variants(matched_stn)
+            earlier_q = db.query(CrimeModel).filter(
+                func.upper(func.trim(CrimeModel.sd_ref)).in_(earlier_ref_vars)
+            )
+            if earlier_stn_vars and hasattr(CrimeModel, "station"):
+                earlier_q = earlier_q.filter(
+                    func.upper(func.trim(CrimeModel.station)).in_(earlier_stn_vars)
+                )
+            earlier_report = earlier_q.first()
+
+            embed_summary = (
+                f"CROSS-CASE SUSPECT IMPLICATION ({recorded_at_eat}): "
+                f"Suspect {s_display_name} (Status: {matched_status} under {matched_ref} @ {matched_stn}) "
+                f"has been implicated in a subsequent case: {clean_report_ref} "
+                f"({getattr(new_record, 'offence', 'UNSPECIFIED')}) at {clean_report_stn}. "
+                f"{transfer_rec} Logged by: {active_sig}."
+            )
+
+            if earlier_report and getattr(earlier_report, "id", None) != getattr(new_record, "id", None):
+                prev_narr = str(getattr(earlier_report, "narrative", "") or "")
+                embed_html = (
+                    f"<p><br></p><p><strong style=\"color:#b45309;\">[CROSS-CASE UPDATE — {recorded_at_eat}]:</strong> "
+                    f"{html.escape(embed_summary)}</p>"
+                )
+                earlier_report.narrative = f"{prev_narr}{embed_html}"
+                if hasattr(earlier_report, "last_updated_by"):
+                    earlier_report.last_updated_by = active_sig
+
+                if StatementModel:
+                    db.add(StatementModel(
+                        report_id=earlier_report.id,
+                        statement_category="REFERENCE_UPGRADE",
+                        person_name=s_display_name,
+                        date_recorded=str(getattr(new_record, "date", now_eat_dt.strftime("%Y-%m-%d"))),
+                        time_recorded=str(getattr(new_record, "time", now_eat_dt.strftime("%H:%M"))),
+                        place_recorded=clean_report_stn,
+                        sd_ref=matched_ref,
+                        content=f"CROSS-CASE SUSPECT IMPLICATION\n{embed_summary}",
+                        recorded_by=active_sig,
+                    ))
+                cross_case_embeds += 1
+
+            # 2. Tag existing Suspect Register row (DO NOT create a duplicate detainee in cell headcount)
+            if SuspectRegModel and matched_reg_id:
+                pk_reg = getattr(SuspectRegModel, "id", getattr(SuspectRegModel, "sn", None))
+                reg_row = db.query(SuspectRegModel).filter(pk_reg == int(matched_reg_id)).first() if pk_reg is not None else None
+                if reg_row and hasattr(reg_row, "reason_for_detention"):
+                    tag_note = f"ALSO IMPLICATED: {getattr(new_record, 'offence', 'CASE')} ({clean_report_ref} @ {clean_report_stn})"
+                    curr_reason = str(getattr(reg_row, "reason_for_detention", "") or "").strip()
+                    if clean_report_ref not in curr_reason.upper():
+                        reg_row.reason_for_detention = f"{curr_reason} | {tag_note}" if curr_reason else tag_note
+
+            new_case_notes.append(
+                f"<p><strong style=\"color:#dc2626;\">[KMP CROSS-CASE CUSTODY LINK]:</strong> "
+                f"Suspect {html.escape(s_display_name)} matched existing KMP Suspect Register record "
+                f"<strong>{html.escape(matched_ref)}</strong> at <strong>{html.escape(matched_stn)}</strong> "
+                f"(Status: <strong>{html.escape(matched_status)}</strong>). {html.escape(transfer_rec)}</p>"
+            )
+
+        if new_case_notes:
+            new_record.narrative = f"{str(getattr(new_record, 'narrative', '') or '')}<p><br></p>{''.join(new_case_notes)}"
+
         db.commit()
         db.refresh(new_record)
         assigned_id = getattr(new_record, 'id', getattr(new_record, 'sn', 1))
+
 
         effective_offence = getattr(new_record, 'offence', data.get('offence'))
 
@@ -1585,7 +1673,9 @@ def create_report(
             "time": getattr(new_record, "time", data.get("time")),
             "ref_mode": ref_mode,
             "auto_linked_suspects": linked_suspect_count,
+            "cross_case_embeds": cross_case_embeds,
         }
+
     except HTTPException as he:
         db.rollback()
         logs_db.rollback()

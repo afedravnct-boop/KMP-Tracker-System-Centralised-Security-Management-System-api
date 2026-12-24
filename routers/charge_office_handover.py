@@ -249,6 +249,17 @@ def select_desk_and_send_code(
     my_row.desk_label = f"DESK {int(payload.desk_number)}"
     my_row.last_seen_at = now_dt
 
+    ok, failures, _exempt_reason = _verify_desk_session_nominal_roll(db, station, my_row, current_user)
+    if not ok:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": f"Charge Office activation denied: listed personnel do not match {station}'s active Nominal Roll.",
+                "station": station,
+                "unverified_personnel": failures,
+            },
+        )
+
     if same_desk and has_live_otp and not payload.force_resend:
         db.commit()
         db.refresh(my_row)
@@ -377,10 +388,17 @@ def verify_desk_personal_code(
         if not my_row:
             raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
 
-        if int(my_row.desk_number) != int(payload.desk_number):
+        ok, failures, exempt_reason = _verify_desk_session_nominal_roll(db, station, my_row, current_user)
+        if not ok:
             raise HTTPException(
-                status_code=400, detail="Desk number mismatch. Please toggle your assigned desk first."
+                status_code=403,
+                detail={
+                    "message": f"Charge Office lock denied: listed personnel do not match {station}'s active Nominal Roll.",
+                    "station": station,
+                    "unverified_personnel": failures,
+                },
             )
+
 
         if not my_row.otp_code or not my_row.otp_expires_at or now_dt > my_row.otp_expires_at:
             _OTP_FAILED_ATTEMPTS.pop(my_row.jti, None)
@@ -798,6 +816,171 @@ def _is_division_or_oc_user(user: models.Users) -> bool:
         or "DIV COMDR" in pos
         or "DPC" in pos
     )
+
+GLOBAL_EXEMPT_ROLES = {"SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN"}
+KMP_EXEMPT_POSITIONS = (
+    "KMP COMMANDER",
+    "COMD KMP",
+    "COMMANDER KMP",
+    "DEPUTY KMP COMMANDER",
+    "DEP KMP COMMANDER",
+    "KMP ADMIN",
+    "KMP CID COMMANDER",
+    "CID COMMANDER KMP",
+)
+REGIONAL_COMMAND_ROLES = {"RPC", "DEPUTY_RPC", "D_RPC", "REGIONAL_ADMIN"}
+INACTIVE_NOMINAL_STATUSES = {
+    "ARCHIVED",
+    "TRANSFERRED",
+    "DISMISSED",
+    "DESERTED",
+    "RETIRED",
+    "DECEASED",
+}
+
+
+def _norm_fnum(val: Optional[str]) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(val or "").strip().upper())
+
+
+def _is_nominal_roll_exempt(
+    current_user: models.Users,
+    station: str,
+    region: Optional[str] = None,
+) -> tuple[bool, Optional[str]]:
+    role = " ".join(str(getattr(current_user, "role", "") or "").strip().upper().split())
+    pos = " ".join(str(getattr(current_user, "position", "") or "").strip().upper().split())
+    user_reg = " ".join(str(getattr(current_user, "region", "") or "").strip().upper().split())
+    target_reg = " ".join(str(region or "").strip().upper().split())
+
+    if role in GLOBAL_EXEMPT_ROLES:
+        return True, f"GLOBAL_COMMAND:{role}"
+
+    if any(token in pos for token in KMP_EXEMPT_POSITIONS):
+        return True, f"KMP_COMMAND:{pos}"
+
+    if role in REGIONAL_COMMAND_ROLES or "RPC" in pos:
+        target_variants = set(_station_variants(station))
+        region_stations = {
+            v
+            for s in REGIONAL_HIERARCHY.get(user_reg, [])
+            for v in _station_variants(s)
+        }
+        in_own_region = (
+            user_reg in REGIONAL_HIERARCHY
+            and (
+                (target_variants and (target_variants & region_stations))
+                or (target_reg and target_reg == user_reg)
+            )
+        )
+        if in_own_region:
+            return True, f"REGIONAL_RPC:{user_reg}"
+
+    return False, None
+
+
+def _collect_desk_personnel(row: models.ChargeOfficeDeskSession) -> List[Dict[str, str]]:
+    slots: List[Dict[str, str]] = []
+
+    def _add(slot: str, fnum: Optional[str], name: Optional[str]):
+        f_clean = " ".join(str(fnum or "").strip().upper().split())
+        n_clean = " ".join(str(name or "").strip().upper().split())
+        if f_clean or n_clean:
+            slots.append({"slot": slot, "f_num": f_clean, "name": n_clean})
+
+    _add("DESK_OFFICER", row.desk_officer_fnum, row.desk_officer_name)
+    _add("OC_STATION", row.oc_fnum, row.oc_name)
+    _add("DUTY_OFFICER", row.duty_officer_fnum, row.duty_officer_name)
+    _add("SD_CONSTABLE_1", row.sd_constable_1_fnum, row.sd_constable_1_name)
+    _add("SD_CONSTABLE_2", row.sd_constable_2_fnum, row.sd_constable_2_name)
+
+    for json_field in ("duty_officer_json", "sd_constable_json", "additional_personnel_json"):
+        raw = getattr(row, json_field, None)
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            continue
+        items = (
+            list(parsed.values())
+            if isinstance(parsed, dict)
+            else (parsed if isinstance(parsed, list) else [])
+        )
+        for item in items:
+            if isinstance(item, dict):
+                _add(
+                    json_field.upper(),
+                    item.get("f_num") or item.get("fnum"),
+                    item.get("name"),
+                )
+
+    return slots
+
+
+def _verify_desk_session_nominal_roll(
+    db: Session,
+    station: str,
+    row: models.ChargeOfficeDeskSession,
+    current_user: models.Users,
+) -> tuple[bool, List[Dict[str, str]], Optional[str]]:
+    region = str(getattr(row, "region", "") or getattr(current_user, "region", "") or "").strip().upper()
+    exempt, reason = _is_nominal_roll_exempt(current_user, station, region)
+    if exempt:
+        return True, [], reason
+
+    slots = _collect_desk_personnel(row)
+    if not slots:
+        return (
+            False,
+            [{"slot": "ROSTER", "f_num": "", "name": "", "reason": "No personnel assigned to desk session."}],
+            None,
+        )
+
+    NomModel = getattr(models, "NominalRoll", None) or getattr(models, "Nominal_Roll", None)
+    if NomModel is None:
+        return (
+            False,
+            [{"slot": "SYSTEM", "f_num": "", "name": "", "reason": "Nominal Roll model unavailable."}],
+            None,
+        )
+
+    target_variants = set(_station_variants(station))
+    station_roster = []
+    for nr in db.query(NomModel).all():
+        nr_stn = " ".join(str(getattr(nr, "station", "") or "").strip().upper().split())
+        if set(_station_variants(nr_stn)) & target_variants:
+            status_val = str(getattr(nr, "status", "") or "").strip().upper()
+            if status_val in INACTIVE_NOMINAL_STATUSES:
+                continue
+            station_roster.append(nr)
+
+    failures: List[Dict[str, str]] = []
+    for person in slots:
+        f_norm = _norm_fnum(person["f_num"])
+        n_norm = " ".join(person["name"].split())
+        matched = None
+
+        for nr in station_roster:
+            nr_f = _norm_fnum(getattr(nr, "f_num", ""))
+            nr_n = " ".join(str(getattr(nr, "name", "") or "").strip().upper().split())
+            if f_norm and nr_f == f_norm:
+                if not n_norm or nr_n == n_norm or set(n_norm.split()).issubset(set(nr_n.split())):
+                    matched = nr
+                    break
+            elif not f_norm and n_norm and nr_n == n_norm:
+                matched = nr
+                break
+
+        if matched is None:
+            failures.append({
+                "slot": person["slot"],
+                "f_num": person["f_num"] or "MISSING",
+                "name": person["name"] or "MISSING",
+                "reason": f"Not on active Nominal Roll for {station}",
+            })
+
+    return (len(failures) == 0), failures, None
 
 
 def _require_handover_access(user: models.Users) -> None:

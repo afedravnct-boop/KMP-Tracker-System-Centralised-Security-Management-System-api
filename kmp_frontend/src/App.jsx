@@ -3002,15 +3002,16 @@ if (forceReload) {
       case 'nominal-roll':  
         return checkClearance(currentUser, 'acc_hr', true) ? (
           <ErrorBoundary>
-            <Nominal_Roll 
-              currentUser={currentUser} 
-              canViewGlobal={canViewGlobal} 
-              Nominal_Rolls={Nominal_Rolls} 
-              setNominal_Rolls={setNominal_Rolls} 
-              Nominal_Roll_archives={Nominal_Roll_archives} 
-              setNominal_Roll_archives={setNominal_Roll_archives} 
-              isReadOnlyObserver={isReadOnlyObserver}
+            <Nominal_Roll
+              currentUser={currentUser}
+              canViewGlobal={canViewGlobal}
+              Nominal_Rolls={Nominal_Rolls}
+              setNominal_Rolls={setNominal_Rolls}
+              Nominal_Roll_archives={Nominal_Roll_archives}
+              setNominal_Roll_archives={setNominal_Roll_archives}
+              setCurrentPage={handlePageChange}
             />
+
           </ErrorBoundary>
         ) : (
           <HomeDashboard 

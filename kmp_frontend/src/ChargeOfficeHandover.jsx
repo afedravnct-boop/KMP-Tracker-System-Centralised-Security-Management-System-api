@@ -97,7 +97,10 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
     ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(role) ||
     pos.includes('KMP COMMANDER') ||
     pos.includes('DEPUTY KMP COMMANDER') ||
-    pos.includes('KMP ADMIN');
+    pos.includes('KMP ADMIN') ||
+    pos.includes('KMP CID COMMANDER') ||
+    pos.includes('CID COMMANDER KMP');
+
 
   const isRegionalCommand =
     ['RPC', 'DEPUTY_RPC', 'D_RPC', 'REGIONAL_ADMIN', 'ASSISTANT_REGIONAL_ADMIN'].includes(role) ||
@@ -868,6 +871,22 @@ const ChargeOfficeHandover = ({ currentUser, setCurrentPage, isReadOnlyObserver 
       setReleasingDesk(false);
     }
   };
+
+const formatApiError = (detail, fallback = 'Request failed.') => {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (typeof detail === 'object') {
+    const base = detail.message || fallback;
+    if (Array.isArray(detail.unverified_personnel) && detail.unverified_personnel.length > 0) {
+      const list = detail.unverified_personnel
+        .map((p) => `${p.slot || p.role}: ${p.f_num} ${p.name}`.trim())
+        .join(' | ');
+      return `${base} [${list}]`;
+    }
+    return base;
+  }
+  return fallback;
+};
 
   const handleSubmitHandover = async (e) => {
     e.preventDefault();

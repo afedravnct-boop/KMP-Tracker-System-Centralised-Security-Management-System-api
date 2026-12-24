@@ -47,7 +47,7 @@ const getYesterdayString = () => {
   return localDate.toISOString().split('T')[0];
 };
 
-const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, selectedRegion, selectedStation, currentUser, onRefreshData }) => {
+const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, selectedRegion, selectedStation, currentUser, onRefreshData, isModal = false }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState('LOG_FORM'); 
   const [notification, setNotification] = useState(null);
@@ -605,9 +605,21 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
   const todayStr = getTodayString();
   const yesterdayStr = getYesterdayString();
 
+  const outerWrapperClass = isExpanded
+    ? 'fixed inset-0 bg-slate-950/90 backdrop-blur-sm z-[99999] flex items-center justify-center p-0 animate-in fade-in duration-150'
+    : isModal
+      ? 'fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[99999] flex items-center justify-center p-2 sm:p-4 animate-in fade-in zoom-in-95 duration-200'
+      : 'p-3 sm:p-4 max-w-[1600px] mx-auto w-full relative z-10';
+
+  const cardContainerClass = isExpanded
+    ? 'bg-white dark:bg-slate-900 w-full h-full rounded-none flex flex-col overflow-hidden text-slate-900 dark:text-slate-100 transition-all'
+    : isModal
+      ? 'bg-white dark:bg-slate-900 w-full flex flex-col overflow-hidden text-slate-900 dark:text-slate-100 transition-all shadow-2xl max-w-[95vw] max-h-[95vh] rounded-xl border border-slate-300 dark:border-slate-800'
+      : 'bg-white dark:bg-slate-900 w-full flex flex-col overflow-hidden text-slate-900 dark:text-slate-100 transition-all shadow-lg h-[calc(100vh-6.5rem)] min-h-[600px] rounded-xl border border-slate-200 dark:border-slate-800';
+
   return (
-    <div className={`fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[99999] flex items-center justify-center animate-in fade-in zoom-in-95 duration-200 ${isExpanded ? 'p-0' : 'p-2 sm:p-4'}`}>
-      <div className={`bg-white dark:bg-slate-900 w-full flex flex-col overflow-hidden text-slate-900 dark:text-slate-100 transition-all ${isExpanded ? 'h-full rounded-none' : 'shadow-2xl max-w-[95vw] max-h-[95vh] rounded-xl border border-slate-300 dark:border-slate-800'}`}>
+    <div className={outerWrapperClass}>
+      <div className={cardContainerClass}>
         
         {/* DYNAMIC HEADER */}
         <div className={`${headerBgClass} px-6 py-4 flex flex-col sm:flex-row justify-between items-start sm:items-center shrink-0 shadow-md z-10 gap-3 transition-colors duration-300`}>
@@ -686,9 +698,16 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
               {isExpanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
             </button>
             
-            <button onClick={handleCloseMatrix} className="text-white/80 hover:text-white p-1.5 rounded transition-colors cursor-pointer bg-black/20 hover:bg-black/40" title={deskHandoff?.from_charge_office || isChargeOfficeDesk ? "Return to Charge Office Handover" : "Close"}>
-              <X size={18} />
-            </button>
+            {(isModal || deskHandoff?.from_charge_office || isChargeOfficeDesk) && typeof onClose === 'function' && (
+              <button
+                onClick={handleCloseMatrix}
+                className="text-white/80 hover:text-white p-1.5 rounded transition-colors cursor-pointer bg-black/20 hover:bg-black/40"
+                title={deskHandoff?.from_charge_office || isChargeOfficeDesk ? "Return to Charge Office Handover" : "Close"}
+              >
+                <X size={18} />
+              </button>
+            )}
+
           </div>
         </div>
 
@@ -1229,7 +1248,7 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
                           Res: {stripHtmlTags(row.residence)}
                         </td>
                         <td className="px-3 py-3 text-xs font-bold text-blue-400 whitespace-nowrap">{stripHtmlTags(row.reference)}</td>
-                        <td className="px-3 py-3 text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase max-w-[200px] truncate" title={stripHtmlTags(row.reason_for_detention)}>{stripHtmlTags(row.reason_for_detenthion || row.reason_for_detention)}</td>
+                        <td className="px-3 py-3 text-xs font-semibold text-slate-700 dark:text-slate-300 uppercase max-w-[200px] truncate" title={stripHtmlTags(row.reason_for_detention)}>stripHtmlTags(row.reason_for_detention)</td>
                         <td className="px-3 py-3 text-xs font-mono text-slate-400 whitespace-nowrap">{stripHtmlTags(row.date_in)}</td>
                         <td className="px-3 py-3 text-center">
                           <span className={`px-2 py-0.5 rounded text-[9px] font-bold ${row.status === 'IN CUSTODY' ? 'bg-red-950 text-red-300 border border-red-800' : 'bg-emerald-950 text-emerald-300 border border-emerald-800'}`}>

@@ -2,7 +2,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Users, PlusCircle, Edit, AlertTriangle, CheckCircle, Upload, 
-  BarChart3, PieChart, ArrowRight, Eye, Search, X, Download, Filter, Send
+  BarChart3, PieChart, ArrowRight, Eye, Search, X, Download, Filter, Send, Scale
 } from 'lucide-react';
 import { authFetch } from './api';
 import BulkNominalRollUpload from './BulkNominalRollUpload';
@@ -147,7 +147,7 @@ const ExpandableTableCard = ({ title, children, onToggle }) => {
   );
 };
 
-const Nominal_Roll = ({ currentUser, canViewGlobal: propCanViewGlobal, Nominal_Rolls, setNominal_Rolls, Nominal_Roll_archives, setNominal_Roll_archives }) => {
+const Nominal_Roll = ({ currentUser, canViewGlobal: propCanViewGlobal, Nominal_Rolls, setNominal_Rolls, Nominal_Roll_archives, setNominal_Roll_archives, setCurrentPage }) => {
   const [operation, setOperation] = useState('new');
   const [notification, setNotification] = useState(null);
   const [selectedOfficer, setSelectedOfficer] = useState(null);
@@ -253,6 +253,44 @@ const handleRunNominalNotifier = async (runDryRun = notifierDryRun) => {
   const perms = currentUser?.permissions || {};
   const hasHrClearance = isTopCommand || hasMasterOverride || perms.view_nominal_roll === true || perms.acc_hr === true || perms.upload_hr === true;
   const canEditRecords = hasHrClearance && !isReadOnlyObserver;
+
+  const canAccessDisciplinary = useMemo(() => {
+    if (!currentUser) return false;
+    const fnumClean = cleanStr(currentUser?.fnum || currentUser?.f_num);
+    const isChargeOffice =
+      ['CHARGE_OFFICE', 'STATION_CHARGE_OFFICE', 'CO_DESK'].includes(userRoleClean) ||
+      userPosClean.includes('CHARGE OFFICE') ||
+      fnumClean.startsWith('CO-') ||
+      fnumClean.startsWith('CO_');
+    if (isChargeOffice) return false;
+    if (perms.acc_disciplinary === false) return false;
+    if (perms.acc_disciplinary === true) return true;
+    if (fnumClean === 'A/2408' || ['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(userRoleClean)) return true;
+
+    // Exclude non-command data/support roles from default Top Tier access
+    if (['DATA OFFICER', 'DATA ASSISTANT', 'SOCO', 'COORDINATOR'].some((m) => userPosClean.includes(m))) {
+      return false;
+    }
+
+    const isTopTierRole =
+      ['RPC', 'DEPUTY_RPC', 'D_RPC', 'REGIONAL_ADMIN', 'DEPUTY COMMANDER', 'DPC', 'DIVISION_ADMIN', 'STATION_ADMIN'].includes(userRoleClean) ||
+      (userRoleClean === 'ADMIN' && ['KMP HEADQUARTERS', 'POLICE HEADQUARTERS'].includes(userRegClean));
+
+    const isTopTierPos = [
+      'IGP', 'DIGP', 'AIGP',
+      'DIRECTOR OPS', 'DIRECTOR OPERATIONS', 'DIRECTOR CT', 'DIRECTOR CI',
+      'DIRECTOR CID', 'DIRECTOR HRM', 'DIRECTOR LOGISTICS', 'SYSTEM MANAGER',
+      'KMP COMMANDER', 'DEPUTY KMP COMMANDER', 'COMD KMP', 'COMMANDER KMP', 'DEP KMP COMMANDER', 'D/COMD KMP',
+      'KMP ADMIN', 'ADMIN KMP', 'KMP CID COMMANDER', 'CID COMMANDER KMP', 'KMP CID COMDR',
+      'KMP CI COMMANDER', 'KMP OPERATIONS COMMANDER', 'KMP TRAFFIC', 'KMP 999 ERU COMMANDER',
+      'KMP SOUTH COMMANDER', 'KMP NORTH COMMANDER', 'KMP EAST COMMANDER', 'DEPUTY COMMANDER KMP',
+      'RPC', 'DEPUTY RPC', 'D/RPC', 'REGIONAL COMMANDER', 'REGIONAL ADMIN',
+      'DPC', 'DIVISION COMMANDER', 'DIV COMDR', 'OC STATION', 'OC STN', 'OC DIV'
+    ].some((m) => userPosClean.includes(m));
+
+    return isTopTierRole || isTopTierPos;
+  }, [currentUser, userRoleClean, userPosClean, userRegClean, perms]);
+
   
   const [filterRegion, setFilterRegion] = useState(canViewGlobalLevel ? 'ALL REGIONS' : userRegClean);
   const [filterStation, setFilterStation] = useState(canFilterStations ? 'ALL STATIONS' : normalizeStationName(currentUser?.station));
@@ -1486,16 +1524,32 @@ const handleNotifyFlaggedGroup = async (dryRunMode = true) => {
         </div>
 
         <div className="lg:col-span-7 space-y-3.5">
-          {viewMode === 'active' && canEditRecords && (
+          {viewMode === 'active' && (canEditRecords || canAccessDisciplinary) && (
             <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 flex flex-col justify-between items-stretch gap-2.5">
-              <div className="flex justify-between items-center">
-                  <button
-                    type="button"
-                    onClick={() => { setBulkSelectMode(!bulkSelectMode); setSelectedOfficers([]); }}
-                    className={`text-xs font-bold px-3.5 py-1.5 rounded-lg transition-colors border shadow-xs cursor-pointer ${bulkSelectMode ? 'bg-slate-800 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'}`}
-                  >
-                      {bulkSelectMode ? 'Cancel Bulk Select' : '☑️ Enable Bulk Archive'}
-                  </button>
+              <div className="flex flex-wrap justify-between items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canEditRecords && (
+                      <button
+                        type="button"
+                        onClick={() => { setBulkSelectMode(!bulkSelectMode); setSelectedOfficers([]); }}
+                        className={`text-xs font-bold px-3.5 py-1.5 rounded-lg transition-colors border shadow-xs cursor-pointer ${bulkSelectMode ? 'bg-slate-800 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'}`}
+                      >
+                          {bulkSelectMode ? 'Cancel Bulk Select' : '☑️ Enable Bulk Archive'}
+                      </button>
+                    )}
+
+                    {canAccessDisciplinary && typeof setCurrentPage === 'function' && (
+                      <button
+                        type="button"
+                        onClick={() => setCurrentPage('disciplinary-records')}
+                        className="text-xs font-bold px-3.5 py-1.5 rounded-lg transition-colors border shadow-xs cursor-pointer bg-amber-600 hover:bg-amber-700 text-white border-amber-700 flex items-center gap-1.5"
+                      >
+                        <Scale className="w-3.5 h-3.5" />
+                        Disciplinary Records
+                      </button>
+                    )}
+                  </div>
+
                   {bulkSelectMode && selectedOfficers.length > 0 && (
                       <span className="text-xs font-black text-red-600 bg-red-50 px-2.5 py-0.5 rounded border border-red-200">
                         {selectedOfficers.length} Selected

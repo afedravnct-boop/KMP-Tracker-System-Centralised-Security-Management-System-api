@@ -575,8 +575,10 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
   const [uniqueOffences, setUniqueOffences] = useState([]);
 
   const [showLockup, setShowLockup] = useState(false);
-  const [newSuspect, setNewSuspect] = useState({ name: '', sex: 'MALE', age: '', tribe: '', nationality: '', residence: '', contact: '', mental_health_status: 'NORMAL', photo_url: '', app: null });
+  const [newSuspect, setNewSuspect] = useState({ name: '', sex: 'MALE', age: '', tribe: '', nationality: '', residence: '', contact: '', mental_health_status: 'NORMAL', photo_url: '', app: null, linked_custody_match: null });
   const [editingSuspectId, setEditingSuspectId] = useState(null);
+  const [identityMatches, setIdentityMatches] = useState([]);
+  const [dismissedMatchIds, setDismissedMatchIds] = useState([]);
 
   // 🟢 APP (Acknowledgement of Prisoner's Property) State
   const [showAppModal, setShowAppModal] = useState(false);
@@ -1070,6 +1072,68 @@ export function CrimeIncidentRegistry({ currentUser, canViewGlobal = false, setR
     };
   }, [operation, formData.station, formData.ref_type, formData.ref_number]);
 
+  // 🟢 KMP-WIDE CROSS-CASE SUSPECT IDENTITY MATCHER
+  useEffect(() => {
+    if (!showLockup || !hasValidSession()) return;
+    const cleanName = normalizeSuspectName(newSuspect.name);
+    if (cleanName.split(' ').filter(w => w.length >= 2).length < 2) {
+      setIdentityMatches([]);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await authFetch('/api/v1/suspect-register/match-identity', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cleanName,
+            sex: newSuspect.sex,
+            age: newSuspect.age,
+            tribe: newSuspect.tribe,
+            nationality: newSuspect.nationality,
+            residence: newSuspect.residence,
+            contact: newSuspect.contact,
+            current_reference: resolveActiveCaseRef(operation, formData),
+            current_station: formData.station || currentUser?.station || '',
+            current_offence: formData.offence === 'Other' ? formData.customOffence : formData.offence,
+          }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const filtered = (data?.matches || []).filter(
+          (m) => !dismissedMatchIds.includes(m.suspect_register_id)
+        );
+        if (!cancelled) setIdentityMatches(filtered);
+      } catch (err) {
+        console.error('Cross-case identity match check failed:', err);
+      }
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    showLockup,
+    newSuspect.name,
+    newSuspect.sex,
+    newSuspect.age,
+    newSuspect.tribe,
+    newSuspect.nationality,
+    newSuspect.residence,
+    newSuspect.contact,
+    formData.station,
+    formData.offence,
+    formData.customOffence,
+    formData.ref_type,
+    formData.ref_number,
+    operation,
+    dismissedMatchIds,
+    currentUser?.station,
+  ]);
+
   const resetFormToBlank = (targetMode = null) => {
     const effectiveMode = isChargeOfficeDesk ? 'AUTO' : (targetMode || refMode);
     const nextRegion = canViewGlobalActive ? (formData.region || 'KMP SOUTH') : userRegClean;
@@ -1298,9 +1362,11 @@ const handleAddSuspect = () => {
     photo_url: '',
     sd_ref: '',
     app: null,
+    linked_custody_match: null,
   });
+  setIdentityMatches([]);
+  setDismissedMatchIds([]);
 };
-
 
   const handleRemoveSuspect = (id) => {
     setFormData({ ...formData, suspectDetails: formData.suspectDetails.filter(s => s.id !== id) });
@@ -1565,7 +1631,9 @@ for (const s of (formData.suspectDetails || [])) {
         }
         fetchUniqueOffences();
 
-        setNotification(`✅ Case SN ${resData.sn} (Ref: ${resData.sd_ref || apiPayload.sd_ref}, Mode: ${resData.ref_mode || activeMode}) successfully registered!`);
+        const embedCount = Number(resData.cross_case_embeds || 0);
+        const embedNote = embedCount > 0 ? ` — ${embedCount} earlier KMP case(s) updated` : '';
+        setNotification(`✅ Case SN ${resData.sn} (Ref: ${resData.sd_ref || apiPayload.sd_ref}, Mode: ${resData.ref_mode || activeMode})${embedNote} successfully registered!`);
         resetFormToBlank(activeMode);
         if (activeMode === 'AUTO') fetchAutoNextReference();
         setTimeout(() => setNotification(null), 5000);
@@ -1831,6 +1899,84 @@ for (const s of (formData.suspectDetails || [])) {
                     </select>
                   </div>
                 </div>
+                {identityMatches.length > 0 && !newSuspect.linked_custody_match && (
+                  <div className="mt-3 p-3 rounded-xl border-2 border-red-500 bg-red-50 dark:bg-red-950/60 space-y-2.5 animate-in fade-in">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-[11px] font-black text-red-800 dark:text-red-300 uppercase flex items-center">
+                        <AlertTriangle size={14} className="mr-1.5 shrink-0" />
+                        KMP Suspect Register Match Detected ({identityMatches.length})
+                      </div>
+                    </div>
+                    {identityMatches.map((m) => {
+                      const isEscaped = m.status === 'ESCAPED';
+                      const isCustody = m.status === 'IN CUSTODY';
+                      const badgeStyle = isEscaped
+                        ? 'bg-red-700 text-white animate-pulse'
+                        : isCustody
+                          ? 'bg-amber-600 text-white'
+                          : m.status === 'TRANSFERRED'
+                            ? 'bg-purple-700 text-white'
+                            : 'bg-blue-700 text-white';
+
+                      return (
+                        <div key={m.suspect_register_id} className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-800 rounded-lg p-2.5 space-y-1.5 text-[11px]">
+                          <div className="flex flex-wrap justify-between items-center gap-1.5">
+                            <span className="font-black text-slate-900 dark:text-slate-100 uppercase">
+                              {m.name} — {m.reference} ({m.station})
+                            </span>
+                            <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${badgeStyle}`}>
+                              {isEscaped ? '🚨 WANTED / ESCAPED' : m.status}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-slate-600 dark:text-slate-300 font-semibold">
+                            Detained: <span className="font-mono">{m.date_in || 'N/A'}</span> • Offence: <strong className="text-red-700 dark:text-red-400">{m.reason_for_detention || 'N/A'}</strong>
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Matched Particulars: <strong className="text-slate-800 dark:text-slate-200">{(m.matched_fields || []).join(', ')}</strong> ({m.match_score}%) • Res: {m.residence || 'N/A'} • Tribe: {m.tribe || 'N/A'} • NOK: {m.next_of_kin || 'N/A'}
+                          </div>
+                          <div className="text-[10px] font-bold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded px-2 py-1">
+                            ⚖️ {m.transfer_recommendation}
+                          </div>
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewSuspect((prev) => ({ ...prev, linked_custody_match: m }));
+                                setIdentityMatches([]);
+                              }}
+                              className="px-2.5 py-1 bg-red-700 hover:bg-red-800 text-white rounded text-[10px] font-black uppercase cursor-pointer"
+                            >
+                              ✓ Confirm Same Suspect (Link & Embed Update)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDismissedMatchIds((prev) => [...prev, m.suspect_register_id])}
+                              className="px-2.5 py-1 bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 text-slate-800 dark:text-slate-200 rounded text-[10px] font-bold cursor-pointer"
+                            >
+                              Different Person
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {newSuspect.linked_custody_match && (
+                  <div className="mt-2 p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-800 flex justify-between items-center gap-2 text-[10px]">
+                    <span className="font-bold text-emerald-900 dark:text-emerald-300">
+                      🔗 Linked to earlier KMP record: <strong>{newSuspect.linked_custody_match.reference}</strong> @ {newSuspect.linked_custody_match.station} ({newSuspect.linked_custody_match.status}) — will embed as update on submit.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setNewSuspect((prev) => ({ ...prev, linked_custody_match: null }))}
+                      className="text-red-600 font-black hover:underline shrink-0 cursor-pointer"
+                    >
+                      Unlink
+                    </button>
+                  </div>
+                )}
+
                 <div className="md:col-span-3 bg-red-50 dark:bg-red-950/40 p-2.5 rounded-lg border border-red-100 dark:border-red-900 mt-2">
                   <label className="block text-[10px] font-bold text-red-800 dark:text-red-400 mb-1.5 flex items-center"><Camera size={12} className="mr-1"/> Suspect Mugshot (Optional)</label>
                   <div className="flex items-center space-x-3">

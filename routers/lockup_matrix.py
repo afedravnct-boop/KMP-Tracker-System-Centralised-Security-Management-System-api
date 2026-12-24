@@ -1143,6 +1143,210 @@ def _has_valid_suspect_reference(val: Optional[str]) -> bool:
     # Accepts SD Ref, CRB, CRR, DEF, GEF, TAR, CID, OB, or book refs as long as a number is present
     return bool(re.search(r"\d", norm))
 
+KMP_MATCH_REGIONS = {"KMP NORTH", "KMP EAST", "KMP SOUTH", "KMP HEADQUARTERS"}
+
+# Offence gravity scale (higher = graver charge -> preferred station for custody consolidation)
+OFFENCE_GRAVITY_RULES = [
+    (100, ["MURDER", "HOMICIDE", "MANSLAUGHTER", "TERRORISM", "TREASON"]),
+    (90, ["AGGRAVATED ROBBERY", "ARMED ROBBERY", "KIDNAP", "ABDUCTION", "AGGRAVATED DEFILEMENT", "RAPE"]),
+    (80, ["DEFILEMENT", "FIREARM", "ILLEGAL GUN", "ARSON", "HUMAN TRAFFICKING", "ROBBERY"]),
+    (65, ["BURGLARY", "HOUSE BREAKING", "MOTOR VEHICLE THEFT", "CATTLE THEFT", "DRUG", "NARCOTIC", "FRAUD", "FORGERY", "EMBEZZLEMENT"]),
+    (50, ["ASSAULT", "GRIEVOUS HARM", "MALICIOUS DAMAGE", "THEFT", "STOLEN"]),
+]
+
+
+def _score_offence_gravity(offence_text: Optional[str]) -> int:
+    txt = " ".join(str(offence_text or "").strip().upper().split())
+    if not txt:
+        return 10
+    for score, keywords in OFFENCE_GRAVITY_RULES:
+        if any(kw in txt for kw in keywords):
+            return score
+    return 30
+
+
+def _name_tokens(val: Optional[str]) -> List[str]:
+    clean = re.sub(r"[^A-Z0-9\s]", " ", _normalize_suspect_name(val))
+    return sorted([t for t in clean.split() if len(t) >= 2])
+
+
+def _digits_tail(val: Optional[str]) -> str:
+    digits = re.sub(r"\D", "", str(val or ""))
+    return digits[-9:] if len(digits) >= 9 else digits
+
+
+def _parse_int_age(val) -> Optional[int]:
+    digits = re.sub(r"\D", "", str(val or ""))
+    return int(digits) if digits else None
+
+
+@router.post("/suspect-register/match-identity")
+def match_suspect_identity_kmp_wide(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: models.Users = Depends(get_current_user),
+):
+    """
+    Scans the ENTIRE KMP Suspect Register across all active/trackable statuses
+    (IN CUSTODY, RELEASED ON BOND, ESCAPED, TRANSFERRED, TO COURT) to detect if
+    a suspect being entered in Crime Registry is already known under another case/station.
+    """
+    in_name = _normalize_suspect_name(payload.get("name"))
+    in_tokens = _name_tokens(in_name)
+    if len(in_tokens) < 2:
+        return {"matches": []}
+
+    in_sex = _normalize_suspect_name(payload.get("sex"))
+    in_age = _parse_int_age(payload.get("age"))
+    in_tribe = _normalize_suspect_name(payload.get("tribe"))
+    in_nat = _normalize_suspect_name(payload.get("nationality"))
+    in_res = _normalize_suspect_name(payload.get("residence"))
+    in_contact = _digits_tail(payload.get("contact"))
+    in_nok = _normalize_suspect_name(payload.get("next_of_kin"))
+    in_ref = _canonical_suspect_ref(payload.get("current_reference") or "")
+    in_station = normalize_station_key(payload.get("current_station") or "")
+    in_offence = _normalize_suspect_name(payload.get("current_offence") or "")
+    in_gravity = _score_offence_gravity(in_offence)
+
+    SuspectRegModel = get_model_safe('Daily_Suspect_Register', 'DailySuspectRegister', 'suspect_register')
+    if not SuspectRegModel:
+        return {"matches": []}
+
+    # Intentionally KMP-wide (ignores single-station OPSEC lock so cross-division suspects are caught)
+    all_rows = db.query(SuspectRegModel).order_by(
+        getattr(SuspectRegModel, "id", getattr(SuspectRegModel, "sn")).desc()
+    ).all()
+
+    allowed_statuses = {"IN CUSTODY", "RELEASED ON BOND", "ESCAPED", "TRANSFERRED", "TO COURT"}
+    status_priority = {
+        "ESCAPED": 1,
+        "IN CUSTODY": 2,
+        "TRANSFERRED": 3,
+        "RELEASED ON BOND": 4,
+        "TO COURT": 5,
+    }
+
+    matches = []
+    for rec in all_rows:
+        rec_region = _normalize_suspect_name(getattr(rec, "region", ""))
+        rec_station = normalize_station_key(getattr(rec, "station", ""))
+        if rec_region and rec_region not in KMP_MATCH_REGIONS and "KMP" not in rec_region:
+            continue
+
+        rec_status = _normalize_suspect_name(getattr(rec, "status", "") or "IN CUSTODY")
+        if rec_status == "DIED IN CUSTODY" or (rec_status and rec_status not in allowed_statuses):
+            continue
+
+        rec_ref = _normalize_suspect_ref(getattr(rec, "reference", None) or getattr(rec, "sd_ref", None) or "")
+        if not _has_valid_suspect_reference(rec_ref):
+            continue
+
+        # Skip if this is already the exact same (station + reference) being entered
+        if in_ref and _canonical_suspect_ref(rec_ref) == in_ref and is_station_equivalent(rec_station, in_station):
+            continue
+
+        rec_name = _normalize_suspect_name(getattr(rec, "name", ""))
+        rec_tokens = _name_tokens(rec_name)
+        if not rec_tokens:
+            continue
+
+        # Name match: exact token set match (handles "OPIO JOHN" vs "JOHN OPIO") or >=2 shared tokens
+        exact_name_match = (rec_name == in_name) or (rec_tokens == in_tokens)
+        shared_tokens = set(in_tokens).intersection(set(rec_tokens))
+        if not exact_name_match and len(shared_tokens) < 2:
+            continue
+
+        matched_fields = ["FULL NAME"]
+        score = 50 if exact_name_match else 35
+
+        rec_sex = _normalize_suspect_name(getattr(rec, "sex", ""))
+        if in_sex and rec_sex and in_sex[0] == rec_sex[0]:
+            matched_fields.append("SEX")
+            score += 5
+
+        rec_age = _parse_int_age(getattr(rec, "age", None))
+        if in_age is not None and rec_age is not None and abs(in_age - rec_age) <= 1:
+            matched_fields.append("AGE")
+            score += 12
+
+        rec_tribe = _normalize_suspect_name(getattr(rec, "tribe", ""))
+        if in_tribe and rec_tribe and (in_tribe == rec_tribe or in_tribe in rec_tribe or rec_tribe in in_tribe):
+            matched_fields.append("TRIBE")
+            score += 12
+
+        rec_nat = _normalize_suspect_name(getattr(rec, "nationality", ""))
+        if in_nat and rec_nat and in_nat == rec_nat:
+            matched_fields.append("NATIONALITY")
+            score += 5
+
+        rec_res = _normalize_suspect_name(getattr(rec, "residence", ""))
+        if in_res and rec_res and (in_res in rec_res or rec_res in in_res):
+            matched_fields.append("RESIDENCE")
+            score += 15
+
+        rec_contact = _digits_tail(getattr(rec, "contact", ""))
+        rec_nok = _normalize_suspect_name(getattr(rec, "next_of_kin", ""))
+        rec_nok_digits = _digits_tail(rec_nok)
+        if in_contact and len(in_contact) >= 9 and (in_contact == rec_contact or in_contact == rec_nok_digits):
+            matched_fields.append("CONTACT / NEXT OF KIN")
+            score += 25
+        elif in_nok and rec_nok and (in_nok in rec_nok or rec_nok in in_nok):
+            matched_fields.append("NEXT OF KIN")
+            score += 18
+
+        # Require Name + at least 2 corroborating fields (or Name + exact phone match)
+        corroborating = [f for f in matched_fields if f not in ("FULL NAME", "SEX", "NATIONALITY")]
+        if len(corroborating) < 1 and len(matched_fields) < 3:
+            continue
+
+        existing_offence = _normalize_suspect_name(getattr(rec, "reason_for_detention", ""))
+        existing_gravity = _score_offence_gravity(existing_offence)
+
+        if is_station_equivalent(rec_station, in_station):
+            transfer_recommendation = f"SAME STATION ({rec_station}): Consolidate both case files under one custody record."
+        elif in_gravity > existing_gravity:
+            transfer_recommendation = (
+                f"GRAVER CHARGE AT {in_station or 'NEW STATION'} ({in_offence or 'NEW CASE'}): "
+                f"Recommend transferring suspect from {rec_station} to {in_station or 'NEW STATION'}."
+            )
+        elif existing_gravity > in_gravity:
+            transfer_recommendation = (
+                f"GRAVER CHARGE AT {rec_station} ({existing_offence or 'EARLIER CASE'}): "
+                f"Keep/return suspect at {rec_station} and coordinate second file."
+            )
+        else:
+            transfer_recommendation = (
+                f"EQUAL GRAVITY ({rec_station} & {in_station or 'NEW STATION'}): "
+                f"Coordinate with Regional/KMP CID for custody consolidation."
+            )
+
+        matches.append({
+            "suspect_register_id": getattr(rec, "id", getattr(rec, "sn", None)),
+            "name": rec_name,
+            "sex": rec_sex,
+            "age": rec_age,
+            "tribe": rec_tribe,
+            "nationality": rec_nat,
+            "residence": rec_res,
+            "contact": getattr(rec, "contact", "") or "",
+            "next_of_kin": getattr(rec, "next_of_kin", "") or "",
+            "reference": rec_ref,
+            "reason_for_detention": existing_offence,
+            "date_in": str(getattr(rec, "date_in", "") or ""),
+            "date_out": str(getattr(rec, "date_out", "") or ""),
+            "status": rec_status,
+            "station": rec_station,
+            "region": rec_region,
+            "matched_fields": matched_fields,
+            "match_score": min(score, 100),
+            "existing_gravity": existing_gravity,
+            "incoming_gravity": in_gravity,
+            "transfer_recommendation": transfer_recommendation,
+        })
+
+    matches.sort(key=lambda m: (status_priority.get(m["status"], 9), -m["match_score"]))
+    return {"matches": matches[:5]}
+
 
 @router.post("/suspect-register")
 def create_suspect_register_entry(
