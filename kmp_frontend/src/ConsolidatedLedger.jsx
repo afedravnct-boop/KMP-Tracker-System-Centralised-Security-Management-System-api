@@ -39,12 +39,18 @@ const getOfficialRegionForStation = (stationName, dbRegion) => {
 };
 
 const ConsolidatedLedger = ({ onClose, currentUser, canViewGlobal = false }) => {
+  const toLocalDateStr = (d) => {
+    const tzOffset = d.getTimezoneOffset() * 60000;
+    return new Date(d.getTime() - tzOffset).toISOString().split('T')[0];
+  };
+
   const today = new Date();
   const lastWeek = new Date(today);
   lastWeek.setDate(today.getDate() - 6);
 
-  const [startDate, setStartDate] = useState(lastWeek.toISOString().split('T')[0]);
-  const [endDate, setEndDate] = useState(today.toISOString().split('T')[0]);
+  const [startDate, setStartDate] = useState(toLocalDateStr(lastWeek));
+  const [endDate, setEndDate] = useState(toLocalDateStr(today));
+
   const [loading, setLoading] = useState(false);
   const [ledgerDataRaw, setLedgerDataRaw] = useState(null); // Stores raw network payload
 

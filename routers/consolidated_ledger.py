@@ -101,14 +101,25 @@ def parse_safe_date(val) -> Optional[date]:
     except Exception: pass
     return None
 
-def get_row_date(row) -> Optional[date]:
-    """Inspects all possible date or timestamp attributes on a model instance."""
-    for attr in ('date', 'created_at', 'timestamp', 'created', 'updated_at'):
+def get_row_date(row, allow_created_fallback: bool = False) -> Optional[date]:
+    """
+    Extracts the true operational date of a record.
+    Never falls back to updated_at (editing an old record must not pull it into the current week).
+    """
+    for attr in ('date', 'report_date', 'incident_date', 'week_ending', 'week_start', 'date_from', 'date_in'):
         if hasattr(row, attr):
             val = getattr(row, attr, None)
             parsed = parse_safe_date(val)
             if parsed:
                 return parsed
+
+    if allow_created_fallback:
+        for attr in ('created_at', 'timestamp', 'created'):
+            if hasattr(row, attr):
+                val = getattr(row, attr, None)
+                parsed = parse_safe_date(val)
+                if parsed:
+                    return parsed
     return None
 
 def normalize_region_name(region_str) -> str:
@@ -313,7 +324,9 @@ def get_ledger_aggregated_data(db: Session, start_dt: Optional[date], end_dt: Op
             ops_keys = ['arrested', 'given_bond', 'cautioned', 'pending_court', 'taken_to_court', 'released', 'remanded', 'convicted']
 
             for row in stats:
-                row_date = get_row_date(row)
+                # Strict operational date only — do not fall back to created_at/updated_at
+                row_date = get_row_date(row, allow_created_fallback=False)
+
                 if start_dt and end_dt:
                     if not row_date or row_date < start_dt or row_date > end_dt:
                         continue
