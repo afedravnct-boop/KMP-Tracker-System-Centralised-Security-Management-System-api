@@ -163,11 +163,16 @@ def apply_opsec_scope(current_user, query, ModelClass):
         try: perms = json.loads(perms)
         except Exception: perms = {}
 
+    kmp_command_positions = [
+        "KMP COMMANDER", "KMP COMD", "KMP COMDR", "COMMANDER KMP", "COMD KMP", "COMDR KMP",
+        "DEPUTY KMP COMMANDER", "DEPUTY KMP COMD", "DEPUTY KMP COMDR",
+        "KMP ADMIN", "KMP ADMIN OFFICER", "ADMIN. KMP",
+        "KMP CID COMMANDER", "KMP CID COMD"
+    ]
+
     is_absolute_global = (
         user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"] or
-        "KMP COMMANDER" in user_pos or
-        "DEPUTY KMP COMMANDER" in user_pos or
-        "KMP ADMIN" in user_pos or
+        any(p in user_pos for p in kmp_command_positions) or
         perms.get("view_global_roster") is True or
         perms.get("global_observer") is True
     )
@@ -184,8 +189,14 @@ def apply_opsec_scope(current_user, query, ModelClass):
         "KMP" in user_pos
     )
 
+    # UPDATED: RPCs / Regional Command only (DPCs / DIVISION_ADMIN stay scoped to their own division/station)
     is_regional_command = (
-        user_role in ["RPC", "DEPUTY_RPC", "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER", "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN", "DIVISION_ADMIN"] and
+        (
+            user_role in ["RPC", "DEPUTY_RPC", "REGIONAL_ADMIN", "ASSISTANT_REGIONAL_ADMIN", "SYSTEM_MANAGER", "ASSISTANT_SYSTEM_MANAGER"] or
+            "RPC" in user_pos
+        ) and
+        user_role != "DIVISION_ADMIN" and
+        "DPC" not in user_pos and
         not is_kmp_sys_mgr and
         not is_kmp_specialist
     )
@@ -776,12 +787,23 @@ def get_lockup_entries(
             perms = json.loads(perms)
         except Exception:
             perms = {}
+    kmp_command_positions = [
+        "KMP COMMANDER", "KMP COMD", "KMP COMDR", "COMMANDER KMP", "COMD KMP", "COMDR KMP",
+        "DEPUTY KMP COMMANDER", "DEPUTY KMP COMD", "DEPUTY KMP COMDR",
+        "KMP ADMIN", "KMP ADMIN OFFICER", "ADMIN. KMP",
+        "KMP CID COMMANDER", "KMP CID COMD"
+    ]
     is_absolute_global = (
         user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN"] or
+        any(p in user_pos for p in kmp_command_positions) or
         perms.get("view_global_roster") is True
     )
 
-    is_regional_command = user_role in ["RPC", "DEPUTY_RPC", "REGIONAL_ADMIN"] or "RPC" in user_pos
+    is_regional_command = (
+        (user_role in ["RPC", "DEPUTY_RPC", "REGIONAL_ADMIN"] or "RPC" in user_pos) and
+        "DPC" not in user_pos
+    )
+
 
     if not is_absolute_global and not is_regional_command:
         user_stn = str(current_user.station or "").strip().upper()

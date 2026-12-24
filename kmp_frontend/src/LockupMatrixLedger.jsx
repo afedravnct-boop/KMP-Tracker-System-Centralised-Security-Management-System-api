@@ -114,8 +114,10 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
   const canManageMasterLockup = (['SUPER_ADMIN', 'ASSISTANT_SUPER_ADMIN', 'ADMIN'].includes(userRole) || validMasterPositions.some(p => userPos.includes(p) || userRole === p)) && !(userRegClean === 'POLICE HEADQUARTERS' && !['SUPER_ADMIN', 'ADMIN'].includes(userRole));
 
   const isAbsoluteGlobal = ['SUPER_ADMIN', 'ADMIN', 'ASSISTANT_SUPER_ADMIN'].includes(userRole) || 
+                          validMasterPositions.some(p => userPos.includes(p) || userRole === p) ||
                           currentUser?.permissions?.view_global_roster === true ||
                           ['KMP HEADQUARTERS', 'POLICE HEADQUARTERS'].includes(userRegClean);
+
 
   const isRegionalCommandTier = ['RPC', 'DEPUTY_RPC', 'RPC KMP', 'DEPUTY COMMANDER', 'REGIONAL_ADMIN'].includes(userRole) || 
                                 userPos.includes('RPC') || 
@@ -131,8 +133,8 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
   
   const [suspectRecords, setSuspectRecords] = useState([]);
   const [suspectSearchQuery, setSuspectSearchQuery] = useState('');
-  const [registerFilterRegion, setRegisterFilterRegion] = useState(initialRegion);
-  const [registerFilterStation, setRegisterFilterStation] = useState(initialStation);
+  const [registerFilterRegion, setRegisterFilterRegion] = useState(isAbsoluteGlobal ? 'ALL REGIONS' : initialRegion);
+  const [registerFilterStation, setRegisterFilterStation] = useState(isAbsoluteGlobal ? 'ALL STATIONS' : initialStation);
 
   const [stationSummary, setStationSummary] = useState({ 
       todaysTotal: null, 
