@@ -253,6 +253,8 @@ def get_ledger_aggregated_data(db: Session, start_dt: Optional[date], end_dt: Op
     ops_general = {k: 0 for k in ['arrested', 'given_bond', 'cautioned', 'pending_court', 'taken_to_court', 'released', 'remanded', 'convicted']}
     story_regional = {}
     grand_stories = 0
+    ops_record_count = 0
+
 
     station_cache = {}
     def fast_get_region(stn_str, db_reg_str):
@@ -322,20 +324,17 @@ def get_ledger_aggregated_data(db: Session, start_dt: Optional[date], end_dt: Op
             stats = query.all()
             
             ops_keys = ['arrested', 'given_bond', 'cautioned', 'pending_court', 'taken_to_court', 'released', 'remanded', 'convicted']
+            ops_record_count = 0
 
             for row in stats:
-                # Strict operational date only — do not fall back to created_at/updated_at
-                row_date = get_row_date(row, allow_created_fallback=False)
-
-                if start_dt and end_dt:
-                    if not row_date or row_date < start_dt or row_date > end_dt:
-                        continue
-                elif start_dt and not end_dt:
-                    if not row_date or row_date < start_dt:
-                        continue
-                elif not start_dt and end_dt:
-                    if not row_date or row_date > end_dt:
-                        continue
+                # Strict date-only check: never fall back to created_at or updated_at
+                row_date = parse_safe_date(getattr(row, 'date', None))
+                if not row_date:
+                    continue
+                if start_dt and row_date < start_dt:
+                    continue
+                if end_dt and row_date > end_dt:
+                    continue
 
                 stn = clean_str(getattr(row, 'station', ''))
                 reg = fast_get_region(stn, getattr(row, 'region', ''))
@@ -344,7 +343,8 @@ def get_ledger_aggregated_data(db: Session, start_dt: Optional[date], end_dt: Op
                 if filter_station and filter_station != "ALL STATIONS" and not is_station_equivalent(stn, filter_station): continue
 
                 if reg not in ops_regional: ops_regional[reg] = {k: 0 for k in ops_general.keys()}
-                
+                ops_record_count += 1
+
                 for key in ops_keys:
                     val = safe_int(getattr(row, key, 0))
                     ops_regional[reg][key] += val
@@ -432,7 +432,7 @@ def get_consolidated_ledger(
             changes_summary=f"{current_user.fnum} {current_user.rank} compiled consolidated ledger ({time_range})."
         )
 
-        return {"status": "success", "data": data}
+        return {"status": "success", "data": data, "opsRecordCount": ops_record_count}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Consolidated Ledger Data Fetch Failed: {str(e)}")
 
