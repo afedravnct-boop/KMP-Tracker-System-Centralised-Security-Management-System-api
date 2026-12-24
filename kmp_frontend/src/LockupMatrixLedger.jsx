@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
-import { ChevronDown, ChevronUp, Calendar, Search, Filter, PlusCircle, AlertTriangle, CheckCircle, TrendingUp, TrendingDown, Minus, Shield, Users, Save, HardDrive, Edit, X, FileText, CheckCircle2, Lock, Maximize2, Minimize2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Calendar, Search, Filter, PlusCircle, AlertTriangle, CheckCircle, TrendingUp, TrendingDown, Minus, Shield, Users, Save, HardDrive, Edit, X, FileText, CheckCircle2, Lock, Maximize2, Minimize2, ArrowLeft } from 'lucide-react';
 import { authFetch } from './api';
 import { stripHtmlTags, isStationEquivalent } from "./helpers";
 
@@ -170,7 +170,7 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
   const [suspectFormInput, setSuspectFormInput] = useState({
     id: null,
     name: '', sex: 'MALE', age: '', tribe: '', nationality: 'UGANDAN', residence: '',
-    contact: '', next_of_kin: '', reason_for_detention: '', reference: '',
+    contact: '', next_of_kin: '', mental_health_status: 'NORMAL', reason_for_detention: '', reference: '',
     date_in: getTodayString(), date_out: '', status: 'IN CUSTODY',
     station: stripHtmlTags(currentUser?.station || ''),
     region: stripHtmlTags(currentUser?.region || '')
@@ -387,7 +387,7 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
         setRegisterOperation('new');
         setSuspectFormInput({
           id: null, name: '', sex: 'MALE', age: '', tribe: '', nationality: 'UGANDAN', residence: '',
-          contact: '', next_of_kin: '', reason_for_detention: '', reference: '',
+          contact: '', next_of_kin: '', mental_health_status: 'NORMAL', reason_for_detention: '', reference: '',
           date_in: getTodayString(), date_out: '', status: 'IN CUSTODY',
           station: userStnClean, region: userRegClean
         });
@@ -719,13 +719,15 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
               {isExpanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
             </button>
             
-            {(isModal || deskHandoff?.from_charge_office || isChargeOfficeDesk) && typeof onClose === 'function' && (
+            {typeof onClose === 'function' && (
               <button
+                type="button"
                 onClick={handleCloseMatrix}
-                className="text-white/80 hover:text-white p-1.5 rounded transition-colors cursor-pointer bg-black/20 hover:bg-black/40"
-                title={deskHandoff?.from_charge_office || isChargeOfficeDesk ? "Return to Charge Office Handover" : "Close"}
+                className="px-3 py-1.5 text-[10px] font-extrabold uppercase rounded transition flex items-center gap-1.5 cursor-pointer bg-black/25 hover:bg-black/45 text-white border border-white/15"
+                title={deskHandoff?.from_charge_office || isChargeOfficeDesk ? "Return to Charge Office Handover" : "Back to Dashboard"}
               >
-                <X size={18} />
+                <ArrowLeft size={14} />
+                {deskHandoff?.from_charge_office || isChargeOfficeDesk ? "Back to Handover" : "Back to Dashboard"}
               </button>
             )}
 
@@ -1135,12 +1137,24 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
                     <div><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Nationality</label><input type="text" value={suspectFormInput.nationality} onChange={e => setSuspectFormInput({...suspectFormInput, nationality: e.target.value})} className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase bg-white dark:bg-slate-900 dark:text-white" /></div>
                     
                     <div className="col-span-2"><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Residence</label><input type="text" value={suspectFormInput.residence} onChange={e => setSuspectFormInput({...suspectFormInput, residence: e.target.value})} className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase bg-white dark:bg-slate-900 dark:text-white" /></div>
-                    <div className="col-span-2"><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Next of Kin / Contact</label><input type="text" value={suspectFormInput.next_of_kin} onChange={e => setSuspectFormInput({...suspectFormInput, next_of_kin: e.target.value})} className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase bg-white dark:bg-slate-900 dark:text-white" /></div>
-                    <div className="col-span-2"><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Reference (SD/CRB)</label><input type="text" value={suspectFormInput.reference} onChange={e => setSuspectFormInput({...suspectFormInput, reference: e.target.value})} className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase font-bold text-blue-400 bg-white dark:bg-slate-900" /></div>
+                    <div><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Contact</label><input type="text" value={suspectFormInput.contact} onChange={e => setSuspectFormInput({...suspectFormInput, contact: e.target.value})} placeholder="+256..." className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase bg-white dark:bg-slate-900 dark:text-white" /></div>
+                    <div><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Next of Kin</label><input type="text" value={suspectFormInput.next_of_kin} onChange={e => setSuspectFormInput({...suspectFormInput, next_of_kin: e.target.value})} className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase bg-white dark:bg-slate-900 dark:text-white" /></div>
+                    <div>
+                      <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Mental Health</label>
+                      <select value={suspectFormInput.mental_health_status || 'NORMAL'} onChange={e => setSuspectFormInput({...suspectFormInput, mental_health_status: e.target.value})} className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none bg-white dark:bg-slate-900 dark:text-white">
+                        <option value="NORMAL">NORMAL</option>
+                        <option value="UNSTABLE">UNSTABLE</option>
+                        <option value="UNDER OBSERVATION">UNDER OBSERVATION</option>
+                        <option value="UNKNOWN">UNKNOWN</option>
+                      </select>
+                    </div>
+                    <div><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Reference (SD/CRB) *</label><input type="text" value={suspectFormInput.reference} onChange={e => setSuspectFormInput({...suspectFormInput, reference: e.target.value})} required className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase font-bold text-blue-400 bg-white dark:bg-slate-900" /></div>
 
-                    <div className="col-span-4"><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Reason for Detention *</label><input type="text" value={suspectFormInput.reason_for_detention} onChange={e => setSuspectFormInput({...suspectFormInput, reason_for_detention: e.target.value})} required className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase bg-white dark:bg-slate-900 dark:text-white" /></div>
+                    <div className="col-span-3"><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Reason for Detention *</label><input type="text" value={suspectFormInput.reason_for_detention} onChange={e => setSuspectFormInput({...suspectFormInput, reason_for_detention: e.target.value})} required className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none uppercase bg-white dark:bg-slate-900 dark:text-white" /></div>
                     
                     <div><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Date In *</label><input type="date" value={suspectFormInput.date_in} onChange={e => setSuspectFormInput({...suspectFormInput, date_in: e.target.value})} required className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none bg-white dark:bg-slate-900 dark:text-white" /></div>
+                    <div><label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Date Out</label><input type="date" value={suspectFormInput.date_out || ''} onChange={e => setSuspectFormInput({...suspectFormInput, date_out: e.target.value})} className="w-full p-2 border border-slate-300 dark:border-slate-700 rounded outline-none bg-white dark:bg-slate-900 dark:text-white" /></div>
+
                     <div>
                       <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">Status</label>
                       {['IN CUSTODY', 'RELEASED ON BOND', 'TO COURT', 'TRANSFERRED', 'ESCAPED', 'DIED IN CUSTODY'].includes(suspectFormInput.status) ? (
@@ -1243,7 +1257,7 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
               <table className="min-w-full divide-y divide-blue-200 dark:divide-slate-800">
                 <thead className="bg-blue-100 dark:bg-slate-950 sticky top-0 border-b border-blue-300 dark:border-slate-800 z-20">
                   <tr>
-                    <th className="px-3 py-3 text-[10px] font-black text-blue-900 dark:text-blue-300 uppercase text-center w-[4%]">Act</th>
+                    <th className="px-3 py-3 text-[10px] font-black text-blue-900 dark:text-blue-300 uppercase text-center w-[4%]">S/N</th>
                     <th className="px-3 py-3 text-[10px] font-black text-blue-900 dark:text-blue-300 uppercase">Station</th>
                     <th className="px-3 py-3 text-[10px] font-black text-blue-900 dark:text-blue-300 uppercase">Suspect Name</th>
                     <th className="px-2 py-3 text-[10px] font-black text-blue-900 dark:text-blue-300 uppercase text-center">Sex/Age</th>
@@ -1265,18 +1279,8 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
                           onClick={() => setSelectedSuspect(row)}
                           className="hover:bg-blue-50/70 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
                         >
-                          <td
-                            className="px-3 py-3 text-center border-r border-slate-100 dark:border-slate-800"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => populateSuspectEdit(row)}
-                              className="text-blue-400 hover:text-blue-300 p-1 bg-blue-950/60 rounded border border-blue-800 cursor-pointer"
-                              title="Edit Suspect Record"
-                            >
-                              <Edit size={14} />
-                            </button>
+                          <td className="px-3 py-3 text-xs font-bold text-slate-500 dark:text-slate-400 text-center border-r border-slate-100 dark:border-slate-800 whitespace-nowrap">
+                            {row.sn ?? idx + 1}
                           </td>
                           <td className="px-3 py-3 text-[10px] font-bold text-slate-400 uppercase">{stripHtmlTags(row.station)}</td>
                           <td className="px-3 py-3 text-xs font-black text-slate-800 dark:text-slate-100 uppercase">{stripHtmlTags(row.name)}</td>
@@ -1364,6 +1368,12 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
                 <span className="text-[10px] font-bold text-slate-400 uppercase block">Contact</span>
                 <span className="font-bold text-slate-800 dark:text-slate-200">
                   {stripHtmlTags(selectedSuspect.contact || 'N/A')}
+                </span>
+              </div>
+              <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800 sm:col-span-2">
+                <span className="text-[10px] font-bold text-slate-400 uppercase block">Mental Health Status</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">
+                  {stripHtmlTags(selectedSuspect.mental_health_status || 'NORMAL')}
                 </span>
               </div>
               <div className="bg-white dark:bg-slate-900 p-3 rounded-lg border border-slate-200 dark:border-slate-800 sm:col-span-2">

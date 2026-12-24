@@ -212,7 +212,7 @@ def apply_opsec_scope(current_user, query, ModelClass):
             )
         )
         
-    elif is_regional_command or user_reg in REGIONAL_HIERARCHY:
+    elif is_regional_command:
         conds = []
         if hasattr(ModelClass, 'region'):
             conds.append(func.upper(ModelClass.region) == user_reg)
@@ -1418,8 +1418,19 @@ def create_suspect_register_entry(
         data.pop('id', None)
         data.pop('sn', None)
 
-        user_role = str(current_user.role).strip().upper()
-        if user_role not in ["SUPER_ADMIN", "RPC"]:
+        user_role = str(current_user.role or "").strip().upper()
+        user_pos = str(current_user.position or "").strip().upper()
+        kmp_cmd_positions = [
+            "KMP COMMANDER", "KMP COMD", "KMP COMDR", "COMMANDER KMP", "COMD KMP", "COMDR KMP",
+            "DEPUTY KMP COMMANDER", "DEPUTY KMP COMD", "DEPUTY KMP COMDR",
+            "KMP ADMIN", "KMP ADMIN OFFICER", "ADMIN. KMP",
+            "KMP CID COMMANDER", "KMP CID COMD"
+        ]
+        can_set_any_station = (
+            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY_RPC"] or
+            any(p in user_pos for p in kmp_cmd_positions)
+        )
+        if not can_set_any_station:
             data["region"] = current_user.region
             data["station"] = current_user.station
 
@@ -1484,6 +1495,10 @@ def create_suspect_register_entry(
         data["entered_by"] = get_officer_signature(current_user)
         data["created_at"] = datetime.now().isoformat()
 
+        if hasattr(SuspectRegModel, "sn"):
+            max_sn = db.query(func.max(SuspectRegModel.sn)).scalar() or 0
+            data["sn"] = int(max_sn) + 1
+
         valid_cols = [c.key for c in SuspectRegModel.__table__.columns]
         safe_data = {k: v for k, v in data.items() if k in valid_cols}
 
@@ -1537,14 +1552,33 @@ def update_suspect_register_entry(
         data.pop('id', None)
         data.pop('sn', None)
         
-        user_role = str(current_user.role).strip().upper()
-        if user_role not in ["SUPER_ADMIN", "RPC"]:
+        user_role = str(current_user.role or "").strip().upper()
+        user_pos = str(current_user.position or "").strip().upper()
+        kmp_cmd_positions = [
+            "KMP COMMANDER", "KMP COMD", "KMP COMDR", "COMMANDER KMP", "COMD KMP", "COMDR KMP",
+            "DEPUTY KMP COMMANDER", "DEPUTY KMP COMD", "DEPUTY KMP COMDR",
+            "KMP ADMIN", "KMP ADMIN OFFICER", "ADMIN. KMP",
+            "KMP CID COMMANDER", "KMP CID COMD"
+        ]
+        can_set_any_station = (
+            user_role in ["SUPER_ADMIN", "ADMIN", "ASSISTANT_SUPER_ADMIN", "RPC", "DEPUTY_RPC"] or
+            any(p in user_pos for p in kmp_cmd_positions)
+        )
+        if not can_set_any_station:
             data.pop("region", None)
             data.pop("station", None)
 
-        # NEW: Strip HTML tags and entities from reason_for_detention before saving
+        # UPDATED: Keep reference and sd_ref synchronized on edit
+        if "reference" in data and data.get("reference") is not None:
+            clean_ref = _normalize_suspect_ref(data.get("reference"))
+            data["reference"] = clean_ref
+            if hasattr(record, "sd_ref"):
+                data["sd_ref"] = clean_ref
+
+        # Strip HTML tags and entities from reason_for_detention before saving
         if "reason_for_detention" in data:
             data["reason_for_detention"] = _sanitize_plain_text(data.get("reason_for_detention"))
+
 
         for key, value in data.items():
             if hasattr(record, key):
@@ -1601,12 +1635,12 @@ def export_suspect_register_secure(
             )
 
     pk_col = getattr(SuspectRegModel, 'id', getattr(SuspectRegModel, 'sn', None))
-    records = query.order_by(pk_col.desc()).all() if pk_col else query.all()
+    records = query.order_by(pk_col.desc()).all() if pk_col is not None else query.all()
 
     data_rows = []
-    for r in records:
+    for idx, r in enumerate(records, start=1):
         data_rows.append({
-            "ID": getattr(r, 'id', getattr(r, 'sn', '')),
+            "S/N": getattr(r, 'sn', None) or idx,
             "Name": getattr(r, 'name', ''),
             "Sex": getattr(r, 'sex', ''),
             "Age": getattr(r, 'age', ''),
@@ -1615,18 +1649,23 @@ def export_suspect_register_secure(
             "Residence": getattr(r, 'residence', ''),
             "Contact": getattr(r, 'contact', ''),
             "Next of Kin": getattr(r, 'next_of_kin', ''),
-            # UPDATED: Plain-text Reason for Detention in exported Excel
+            "Mental Health Status": getattr(r, 'mental_health_status', 'NORMAL') or 'NORMAL',
             "Reason for Detention": _sanitize_plain_text(getattr(r, 'reason_for_detention', '')) or '',
-            "Reference": getattr(r, 'reference', ''),
+            "Reference": getattr(r, 'reference', '') or getattr(r, 'sd_ref', ''),
             "Date In": getattr(r, 'date_in', ''),
             "Date Out": getattr(r, 'date_out', ''),
             "Status": getattr(r, 'status', ''),
-            "Station": getattr(r, 'station', ''),
             "Region": getattr(r, 'region', ''),
-            "Entered By": getattr(r, 'entered_by', '')
+            "Station": getattr(r, 'station', ''),
+            "Entered By": getattr(r, 'entered_by', ''),
+            "Last Updated By": getattr(r, 'last_updated_by', '') or ''
         })
 
-    df = pd.DataFrame(data_rows) if data_rows else pd.DataFrame(columns=["ID", "Name", "Sex", "Age", "Tribe", "Nationality", "Residence", "Contact", "Next of Kin", "Reason for Detention", "Reference", "Date In", "Date Out", "Status", "Station", "Region", "Entered By"])
+    df = pd.DataFrame(data_rows) if data_rows else pd.DataFrame(columns=[
+        "S/N", "Name", "Sex", "Age", "Tribe", "Nationality", "Residence", "Contact",
+        "Next of Kin", "Mental Health Status", "Reason for Detention", "Reference",
+        "Date In", "Date Out", "Status", "Region", "Station", "Entered By", "Last Updated By"
+    ])
 
     excel_buffer = io.BytesIO()
     with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
