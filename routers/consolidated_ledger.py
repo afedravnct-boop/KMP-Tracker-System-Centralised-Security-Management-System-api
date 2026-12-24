@@ -255,7 +255,6 @@ def get_ledger_aggregated_data(db: Session, start_dt: Optional[date], end_dt: Op
     grand_stories = 0
     ops_record_count = 0
 
-
     station_cache = {}
     def fast_get_region(stn_str, db_reg_str):
         key = f"{stn_str}_{db_reg_str}"
@@ -324,7 +323,6 @@ def get_ledger_aggregated_data(db: Session, start_dt: Optional[date], end_dt: Op
             stats = query.all()
             
             ops_keys = ['arrested', 'given_bond', 'cautioned', 'pending_court', 'taken_to_court', 'released', 'remanded', 'convicted']
-            ops_record_count = 0
 
             for row in stats:
                 # Strict date-only check: never fall back to created_at or updated_at
@@ -399,6 +397,7 @@ def get_ledger_aggregated_data(db: Session, start_dt: Optional[date], end_dt: Op
         "grandCrimeSuspects": grand_crime_suspects,
         "opsRegional": ops_regional,
         "opsGeneral": ops_general,
+        "opsRecordCount": ops_record_count,
         "sortedOpsRegions": region_order,
         "storyRegional": story_regional,
         "sortedStoryRegions": region_order,
@@ -432,7 +431,7 @@ def get_consolidated_ledger(
             changes_summary=f"{current_user.fnum} {current_user.rank} compiled consolidated ledger ({time_range})."
         )
 
-        return {"status": "success", "data": data, "opsRecordCount": ops_record_count}
+        return {"status": "success", "data": data}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Consolidated Ledger Data Fetch Failed: {str(e)}")
 
