@@ -1120,3 +1120,48 @@ class CanineOperation(Base):
     handler_remarks = Column(Text, nullable=True)
     logged_by_fnum = Column(String(64), nullable=False, index=True)
 
+# ==========================================
+# 22. DISCIPLINARY RECORDS (NOMINAL ROLL SUB-MODULE)
+# ==========================================
+class DisciplinaryRecord(Base):
+    __tablename__ = "disciplinary_records"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    sn = Column(Integer, index=True, nullable=True)
+
+    # Immutable append-only versioning chain (original v1 is never overwritten)
+    root_record_id = Column(Integer, index=True, nullable=True)
+    parent_record_id = Column(Integer, nullable=True)
+    version_no = Column(Integer, default=1, nullable=False)
+    entry_mode = Column(String(20), default="NEW", nullable=False)  # NEW | UPDATE
+    is_latest = Column(Boolean, default=True, nullable=False)
+
+    # Officer & Jurisdiction particulars
+    f_num = Column(String(64), index=True, nullable=False)
+    rank = Column(String(64), nullable=False)
+    name = Column(String(180), index=True, nullable=False)
+    region = Column(String(120), index=True, nullable=False)
+    station = Column(String(140), index=True, nullable=False)
+    unit = Column(String(160), index=True, nullable=False)
+
+    # Disciplinary references & charge details
+    dor = Column(String(120), index=True, nullable=True)
+    dcr = Column(String(120), index=True, nullable=True)
+    crb = Column(String(120), index=True, nullable=True)
+    offence = Column(Text, nullable=False)
+    date_charged = Column(Date, index=True, nullable=False)
+    status_decision = Column(String(160), index=True, nullable=False)
+    remarks = Column(Text, nullable=True)
+
+    # System audit & tracking columns (EAT)
+    entered_by = Column(String(180), nullable=False)
+    entered_by_fnum = Column(String(64), index=True, nullable=False)
+    date_recorded = Column(Date, index=True, nullable=False)
+    time_recorded = Column(String(32), nullable=False)
+    created_at = Column(DateTime, default=get_eat_time, nullable=False)
+
+
+Disciplinary_Records = DisciplinaryRecord
+DisciplinaryRecords = DisciplinaryRecord
+disciplinary_records = DisciplinaryRecord

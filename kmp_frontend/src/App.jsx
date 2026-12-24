@@ -6,7 +6,7 @@ import {
   AlertTriangle, RadioReceiver, Eye, X, Building, Image, 
   Camera, Users, Home, Unlock, Send, Archive, PieChart,
   Bell, MessageSquare, Upload, ArrowLeft, ArrowRight, Globe, WifiOff, Wifi, FileText, Sparkles,
-  Truck, HelpCircle, Siren, Dog // 🟢 Add Truck here
+  Truck, HelpCircle, Siren, Dog, ChevronDown, ChevronRight, Scale
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import ReactQuill from 'react-quill-new';
