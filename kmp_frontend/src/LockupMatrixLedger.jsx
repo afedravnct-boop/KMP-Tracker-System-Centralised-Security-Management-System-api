@@ -245,7 +245,13 @@ const LockupMatrixLedger = ({ lockupEntries, allTimeLockupTotal, onClose, select
       if (suspectSearchQuery) params.append('search', suspectSearchQuery);
       
       const res = await authFetch(`/api/v1/suspect-register?${params.toString()}`);
-      if (res.ok) setSuspectRecords(await res.json());
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        console.error("Suspect Register API Error:", res.status, errData);
+        setNotification({ type: 'error', text: `❌ Failed to load suspect register (${res.status}): ${errData.detail || 'Server error'}` });
+        return;
+      }
+      setSuspectRecords(await res.json());
     } catch (err) {
       console.error("Failed to load suspect register", err);
     }

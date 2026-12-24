@@ -1021,7 +1021,7 @@ def get_suspect_register(
                 query = query.filter(func.upper(SuspectRegModel.status) == status.upper())
 
         pk_col = getattr(SuspectRegModel, 'id', getattr(SuspectRegModel, 'sn', None))
-        records = query.order_by(pk_col.desc()).all() if pk_col else query.all()
+        records = query.order_by(pk_col.desc()).all() if pk_col is not None else query.all()
 
     seen_keys = set()
     merged_records = []
