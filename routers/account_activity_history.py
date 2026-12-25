@@ -16,11 +16,15 @@ from app import models
 from app.database import get_db, get_logs_db
 from auth import get_current_user
 from routers.activity_logger import record_neon_activity
+from types import SimpleNamespace
 from routers.admin_users import (
     get_station_and_subordinate_posts,
+    get_system_management_tier,
     is_charge_office_account,
+    is_principal_super_admin,
     verify_admin_delegation,
 )
+
 
 router = APIRouter(prefix="/api/v1/account-activity", tags=["Account Activity History"])
 
@@ -149,7 +153,39 @@ def _load_deleted_snapshots(db: Session) -> Dict[str, Dict[str, Any]]:
     return snapshots
 
 
+def _can_view_account_in_history(actor: models.Users, target: Any) -> bool:
+    """
+    Strict account-history visibility matrix:
+    1. Principal Super Admin (Tier 1) sees all accounts.
+    2. Principal Super Admin is NEVER visible to anyone except Principal and Tier 2 Super Admins.
+    3. Other Super Admins (Tier 2) are ONLY visible to the Principal Super Admin (plus self-view).
+    """
+    if is_principal_super_admin(actor):
+        return True
+
+    if isinstance(target, dict):
+        target_obj = SimpleNamespace(
+            fnum=target.get("fnum", ""),
+            role=target.get("role", ""),
+            position=target.get("position", ""),
+        )
+    else:
+        target_obj = target
+
+    actor_fnum = (getattr(actor, "fnum", "") or "").strip().upper()
+    target_fnum = (getattr(target_obj, "fnum", "") or "").strip().upper()
+
+    if is_principal_super_admin(target_obj):
+        return get_system_management_tier(actor) == 2
+
+    if get_system_management_tier(target_obj) == 2:
+        return bool(actor_fnum and actor_fnum == target_fnum)
+
+    return True
+
+
 def _check_jurisdiction_for_account(
+
     current_user: models.Users,
     delegation: dict,
     db: Session,
@@ -201,8 +237,11 @@ def list_traceable_accounts(
             )
 
         for u in q.order_by(models.Users.fnum.asc()).all():
+            if not _can_view_account_in_history(current_user, u):
+                continue
             if not _check_jurisdiction_for_account(current_user, delegation, db, u.region, u.station):
                 continue
+
             if term and not any(
                 term in str(v or "").upper()
                 for v in (u.fnum, u.name, u.rank, u.station, u.region, u.ipps)
@@ -258,6 +297,8 @@ def list_traceable_accounts(
     for fnum_key, snap in sorted(snapshots.items()):
         if fnum_key in existing_fnums:
             continue
+        if not _can_view_account_in_history(current_user, snap):
+            continue
         if not delegation["is_global"]:
             if not _check_jurisdiction_for_account(current_user, delegation, db, snap.get("region"), snap.get("station")):
                 continue
@@ -298,6 +339,8 @@ def get_individual_account_timeline(
     snapshots = _load_deleted_snapshots(db)
 
     if target_user:
+        if not _can_view_account_in_history(current_user, target_user):
+            raise HTTPException(status_code=404, detail=f"Account '{clean_fnum}' not found.")
         if not _check_jurisdiction_for_account(current_user, delegation, db, target_user.region, target_user.station):
             raise HTTPException(status_code=403, detail="Jurisdiction Denied: Account is outside your command scope.")
         account_group = "REVOKED" if (target_user.role or "").strip().upper() == "REVOKED" else "ACTIVE"
@@ -316,6 +359,8 @@ def get_individual_account_timeline(
         }
     else:
         snap = snapshots.get(clean_fnum)
+        if not _can_view_account_in_history(current_user, snap or {"fnum": clean_fnum}):
+            raise HTTPException(status_code=404, detail=f"Account '{clean_fnum}' not found.")
         if snap and not delegation["is_global"]:
             if not _check_jurisdiction_for_account(current_user, delegation, db, snap.get("region"), snap.get("station")):
                 raise HTTPException(status_code=403, detail="Jurisdiction Denied: Deleted account is outside your command scope.")

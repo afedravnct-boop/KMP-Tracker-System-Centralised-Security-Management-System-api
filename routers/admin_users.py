@@ -186,25 +186,172 @@ def check_master_clearance(current_user: models.Users) -> bool:
 
     return False
 
-# 🟢 COMMAND SENIORITY RANKING FOR HIERARCHICAL LOCKS
-def get_command_tier(user: models.Users) -> int:
+# 🟢 REFINED TWO-AXIS AUTHORITY MODEL (DOWNWARD CUTOFF)
+SYSTEM_TIER_MAP = {
+    "PRINCIPAL_SUPER_ADMIN": 1,
+    "SUPER_ADMIN": 2,
+    "ASSISTANT_SUPER_ADMIN": 3,
+    "DATA_OFFICER": 4,
+    "DATA_ASSISTANT_OFFICER": 5,
+    "REGIONAL_ADMIN": 6,
+    "REGIONAL_ADMIN_USER": 6,
+    "DIVISIONAL_ADMIN": 7,
+    "DIVISIONAL_ADMIN_USER": 7,
+    "DIVISION_ADMIN": 7,
+    "STATION_ADMIN": 8,
+    "STATION_ADMIN_USER": 8,
+    "REGIONAL_USER": 9,
+    "DIVISIONAL_USER": 10,
+    "STATION_USER": 11,
+}
+
+
+def is_principal_super_admin(user: models.Users) -> bool:
     if not user:
-        return 0
+        return False
     fnum = (user.fnum or "").strip().upper()
     role = (user.role or "").strip().upper()
     pos = (user.position or "").strip().upper()
+    return (
+        "A/2408" in fnum
+        or role == "PRINCIPAL_SUPER_ADMIN"
+        or "PRINCIPAL SUPER ADMIN" in pos
+    )
 
-    if "A/2408" in fnum or "PRINCIPAL" in pos:
-        return 5
-    if role == "SUPER_ADMIN" or "SUPER ADMIN" in pos:
-        return 4
-    if role == "ASSISTANT_SUPER_ADMIN" or "KMP COMMANDER" in pos:
-        return 3
-    if "DEPUTY KMP COMMANDER" in pos or "KMP ADMIN OFFICER" in pos:
-        return 2
-    if role in ["ADMIN", "REGIONAL_ADMIN", "RPC"]:
+
+def get_formal_command_rank(user: models.Users) -> int:
+    """Formal command rank: 1 = KMP Commander (highest), 99 = non-command."""
+    if not user:
+        return 99
+    role = (user.role or "").strip().upper()
+    pos = (user.position or "").strip().upper()
+
+    if role == "COMD_KMP" or ("KMP COMMANDER" in pos and "DEPUTY" not in pos):
         return 1
-    return 0
+    if role == "DEPUTY_COMD_KMP" or "DEPUTY KMP COMMANDER" in pos:
+        return 2
+    if role in ("KMP_ADMIN", "ADMIN_KMP") or any(
+        k in pos for k in ("KMP ADMIN", "ADMIN KMP", "STAFF OFFICER ADMIN KMP")
+    ):
+        return 3
+    if "KMP OPERATIONS" in pos or "KMP OPS" in pos:
+        return 4
+    if "KMP CID" in pos or ("KMP" in pos and "CID" in pos and "COMMANDER" in pos):
+        return 5
+    if "KMP CI " in pos or pos.endswith("KMP CI") or ("KMP" in pos and "CI COMMANDER" in pos):
+        return 6
+    if role in ("RPC", "DEPUTY_RPC") or "RPC" in pos:
+        return 7
+    if role == "DPC" or "DPC" in pos or "DIVISION COMMANDER" in pos:
+        return 8
+    if role == "OC" or any(k in pos for k in ("OC STATION", "O/C STATION", "OC/STATION")):
+        return 9
+    return 99
+
+
+def get_system_management_tier(user: models.Users) -> int:
+    """Effective System Management Tier (1 = supreme, 11 = lowest)."""
+    if not user:
+        return 11
+    if is_principal_super_admin(user):
+        return 1
+
+    role = (user.role or "").strip().upper()
+    cmd_rank = get_formal_command_rank(user)
+
+    if cmd_rank in (1, 2):
+        return 2
+    if cmd_rank in (3, 4, 5, 6, 7, 8, 9):
+        return min(SYSTEM_TIER_MAP.get(role, 11), 3)
+
+    return SYSTEM_TIER_MAP.get(role, 11)
+
+
+def get_effective_command_scope(user: models.Users) -> str:
+    if is_principal_super_admin(user):
+        return "GLOBAL"
+    tier = get_system_management_tier(user)
+    cmd_rank = get_formal_command_rank(user)
+    role = (user.role or "").strip().upper()
+
+    if tier <= 2 or cmd_rank in (3, 4, 5, 6):
+        return "GLOBAL"
+    if cmd_rank == 7 or role in ("REGIONAL_ADMIN", "REGIONAL_ADMIN_USER", "REGIONAL_USER"):
+        return "REGIONAL"
+    if cmd_rank == 8 or role in ("DIVISIONAL_ADMIN", "DIVISIONAL_ADMIN_USER", "DIVISION_ADMIN", "DIVISIONAL_USER"):
+        return "DIVISIONAL"
+    if cmd_rank == 9 or role in ("STATION_ADMIN", "STATION_ADMIN_USER", "STATION_USER"):
+        return "STATION"
+    if tier == 3 and (user.region or "").strip().upper() in ("KMP HEADQUARTERS", "POLICE HEADQUARTERS"):
+        return "GLOBAL"
+    return "STATION"
+
+
+def get_command_tier(user: models.Users) -> int:
+    """Higher number = higher authority (11 = Principal, 10 = Tier 2 SA, 9 = Tier 3 ASA, ...)."""
+    if not user:
+        return 0
+    return 12 - get_system_management_tier(user)
+
+
+def enforce_downward_authority_cutoff(
+    actor: models.Users,
+    target_user: models.Users,
+    db: Session,
+    action_desc: str = "modify clearances",
+):
+    if is_principal_super_admin(actor):
+        return
+
+    if (actor.fnum or "").strip().upper() == (target_user.fnum or "").strip().upper():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Security Violation: You cannot modify your own system clearances.",
+        )
+
+    actor_tier = get_system_management_tier(actor)
+    target_tier = get_system_management_tier(target_user)
+    actor_cmd_rank = get_formal_command_rank(actor)
+    target_cmd_rank = get_formal_command_rank(target_user)
+
+    if target_tier == 1:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Security Violation: Only the Principal Super Admin can manage the Principal Super Admin account.",
+        )
+    if target_cmd_rank == 1:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Security Violation: KMP Commander clearances can only be modified by the Principal Super Admin.",
+        )
+
+    if actor_tier == 2 and target_tier == 2:
+        if actor_cmd_rank != 1:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Security Violation: Super Admins cannot modify or revoke each other's clearances.",
+            )
+    elif actor_tier >= target_tier:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Security Violation: Downward cutoff enforced. You cannot {action_desc} for a peer or superior tier.",
+        )
+
+    actor_scope = get_effective_command_scope(actor)
+    if actor_scope == "REGIONAL":
+        if not actor.region or not target_user.region or actor.region.strip().upper() != target_user.region.strip().upper():
+            raise HTTPException(status_code=403, detail="Scope Denied: Target officer is outside your Regional command.")
+    elif actor_scope == "DIVISIONAL":
+        actor_div = (actor.division or actor.station or "").strip().upper()
+        target_div = (target_user.division or target_user.station or "").strip().upper()
+        if not actor_div or actor_div != target_div:
+            raise HTTPException(status_code=403, detail="Scope Denied: Target officer is outside your Divisional command.")
+    elif actor_scope == "STATION":
+        allowed_units = get_station_and_subordinate_posts(db, actor.station, actor.region)
+        target_stn = (target_user.station or "").strip().upper()
+        if not target_stn or target_stn not in allowed_units:
+            raise HTTPException(status_code=403, detail="Scope Denied: Target officer is outside your Station command.")
+
 
 
 # 🟢 THE FIX: STRICT MUTATION GUARD FOR READ-ONLY GLOBAL OBSERVERS
@@ -766,12 +913,25 @@ def update_user_access(
                 status_code=403,
                 detail="Security Violation: Charge Office terminal roles cannot be altered by regional users."
             )
-        old_role = target_user.role
+        old_role = (target_user.role or "").strip().upper()
+        requested_role = str(payload.get("role") or "").strip().upper()
+        actor_is_principal = is_principal_super_admin(current_user)
+
+        if (
+            requested_role in ("PRINCIPAL_SUPER_ADMIN", "SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN")
+            or old_role in ("PRINCIPAL_SUPER_ADMIN", "SUPER_ADMIN", "ASSISTANT_SUPER_ADMIN")
+        ) and not actor_is_principal:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Security Violation: Only the Principal Super Admin can grant or revoke Super Admin or Assistant Super Admin status."
+            )
+
         target_user.role = payload["role"]
-        if old_role != payload["role"]:
+        if old_role != requested_role:
             msg = f"Changed {target_label} role from {old_role} to {payload['role']}"
             surgical_changes.append(msg)
             append_user_audit_event(target_user, "ROLE_CHANGE", current_user.fnum, msg)
+
 
     if "is_approved" in payload and bool(target_user.is_approved) != bool(payload["is_approved"]):
         target_user.is_approved = payload["is_approved"]
@@ -800,7 +960,8 @@ def update_user_access(
 
         actor_tier = get_command_tier(current_user)
         actor_fnum = (current_user.fnum or "").strip().upper()
-        is_principal_super_admin = "A/2408" in actor_fnum or actor_tier >= 5
+        actor_is_principal = is_principal_super_admin(current_user)
+
         is_sa_actor = (
             (actor_role == "SUPER_ADMIN")
             or ("SUPER ADMIN" in str(current_user.position or "").upper())
@@ -1035,7 +1196,7 @@ def bulk_update_user_access(
     targets = db.query(models.Users).filter(func.trim(func.upper(models.Users.fnum)).in_(target_fnums)).all()
     actor_fnum = (current_user.fnum or "").strip().upper()
     actor_tier = get_command_tier(current_user)
-    is_principal = "A/2408" in actor_fnum or actor_tier >= 5
+    is_principal = is_principal_super_admin(current_user)
     now_iso = datetime.now(pytz.timezone("Africa/Nairobi")).isoformat()
 
     updated, skipped = [], []
@@ -1045,6 +1206,13 @@ def bulk_update_user_access(
         except HTTPException:
             skipped.append({"fnum": target_user.fnum, "reason": "outside_jurisdiction"})
             continue
+
+        try:
+            enforce_downward_authority_cutoff(current_user, target_user, db, action_desc="bulk-modify clearances")
+        except HTTPException:
+            skipped.append({"fnum": target_user.fnum, "reason": "downward_authority_cutoff"})
+            continue
+
 
         # Charge Office accounts can never receive Interop permissions
         if is_charge_office_account(target_user) and perm_key in INTEROP_KEYS and perm_key != "interop_revoked" and new_val:
@@ -1154,8 +1322,7 @@ def block_and_recommend_revocation(
 
     _enforce_target_jurisdiction(current_user, target_user, delegation)
 
-    if get_command_tier(current_user) < get_command_tier(target_user):
-        raise HTTPException(status_code=403, detail="Security Violation: Cannot block a superior command account.")
+    enforce_downward_authority_cutoff(current_user, target_user, db, action_desc="block access")
 
     final_reason = (
         (payload or {}).get("reason")
@@ -1193,12 +1360,13 @@ def revoke_user_access(
         raise HTTPException(status_code=404, detail=f"User {clean_fnum} not found.")
 
     _enforce_target_jurisdiction(current_user, target_user, delegation)
+    enforce_downward_authority_cutoff(current_user, target_user, db, action_desc="modify clearances or role")
 
     actor_role = (current_user.role or "").strip().upper()
+
     is_super_admin = actor_role == "SUPER_ADMIN" or "A/2408" in (current_user.fnum or "").upper()
 
-    if not is_super_admin and get_command_tier(current_user) < get_command_tier(target_user):
-        raise HTTPException(status_code=403, detail="Security Violation: You cannot revoke a superior command authority.")
+    enforce_downward_authority_cutoff(current_user, target_user, db, action_desc="revoke access")
 
     is_protected_account = is_charge_office_account(target_user) or is_established_by_super_admin(target_user, db)
     exempt_from_regional_restriction = is_super_admin or is_rpc_or_deputy_rpc(current_user)
@@ -1640,8 +1808,25 @@ def get_admin_transfer_requests(
 
             rank = usr.rank if (usr and usr.rank) else (getattr(req, "requested_rank", None) or "UNKNOWN")
             name = usr.name if (usr and usr.name) else (getattr(req, "requested_name", None) or f"OFFICER {target_fnum}")
-            station = usr.station if (usr and usr.station) else "N/A"
-            region = usr.region if (usr and usr.region) else "N/A"
+
+            u_perms = _parse_perms_dict(usr) if usr else {}
+            trail_match = next(
+                (t for t in u_perms.get("_transfer_history", []) if t.get("request_id") == req.id),
+                None,
+            )
+
+            prev_station = (
+                (trail_match.get("previous_station") if trail_match else None)
+                or getattr(req, "previous_station", None)
+                or getattr(req, "current_station", None)
+                or (usr.station if (usr and usr.station) else "UNRECORDED")
+            )
+            prev_region = (
+                (trail_match.get("previous_region") if trail_match else None)
+                or getattr(req, "previous_region", None)
+                or getattr(req, "current_region", None)
+                or (usr.region if (usr and usr.region) else "UNRECORDED")
+            )
 
             req_dict = {
                 "id": req.id,
@@ -1649,13 +1834,16 @@ def get_admin_transfer_requests(
                 "requested_fnum": target_fnum,
                 "requested_rank": rank,
                 "requested_name": f"{rank} {name}".strip(),
-                "current_station": station,
-                "current_region": region,
-                "requested_station": getattr(req, "requested_station", "N/A"),
-                "requested_region": getattr(req, "requested_region", "N/A"),
+                "current_station": prev_station,
+                "previous_station": prev_station,
+                "current_region": prev_region,
+                "previous_region": prev_region,
+                "requested_station": getattr(req, "requested_station", "UNRECORDED"),
+                "requested_region": getattr(req, "requested_region", "UNRECORDED"),
                 "status": getattr(req, "status", "PENDING"),
-                "created_at": getattr(req, "created_at", None)
+                "created_at": getattr(req, "created_at", None),
             }
+
             formatted_requests.append(req_dict)
 
         return formatted_requests
@@ -1699,6 +1887,17 @@ def create_admin_transfer_request(
             requested_region=payload.get("requested_region"),
             status="PENDING"
         )
+        if target_user:
+            for col, val in (
+                ("current_station", target_user.station),
+                ("previous_station", target_user.station),
+                ("current_region", target_user.region),
+                ("previous_region", target_user.region),
+                ("current_rank", target_user.rank),
+                ("previous_rank", target_user.rank),
+            ):
+                if hasattr(new_req, col) and not getattr(new_req, col, None):
+                    setattr(new_req, col, val)
         db.add(new_req)
         db.commit()
         db.refresh(new_req)
@@ -1777,18 +1976,53 @@ def approve_hr_transfer_request(
         ).first()
 
         if target_officer:
-            old_station = target_officer.station
-            old_region = target_officer.region
-            
+            old_station = target_officer.station or "UNRECORDED"
+            old_region = target_officer.region or "UNRECORDED"
+            old_division = getattr(target_officer, "division", None) or "UNRECORDED"
+            old_rank = target_officer.rank or "UNRECORDED"
+
+            for col, val in (
+                ("previous_station", old_station),
+                ("current_station", old_station),
+                ("previous_region", old_region),
+                ("current_region", old_region),
+                ("previous_division", old_division),
+                ("previous_rank", old_rank),
+            ):
+                if hasattr(target_request, col):
+                    setattr(target_request, col, val)
+
             target_officer.station = target_request.requested_station
             target_officer.region = target_request.requested_region
-            
+
+            u_perms = _parse_perms_dict(target_officer)
+            transfer_trail = u_perms.get("_transfer_history", [])
+            if not isinstance(transfer_trail, list):
+                transfer_trail = []
+            transfer_trail.insert(0, {
+                "request_id": request_id,
+                "transferred_at": datetime.now(pytz.timezone("Africa/Nairobi")).isoformat(),
+                "approved_by": f"{current_user.rank} {current_user.name} ({current_user.fnum})",
+                "previous_rank": old_rank,
+                "new_rank": target_officer.rank or old_rank,
+                "previous_station": old_station,
+                "new_station": target_officer.station,
+                "previous_region": old_region,
+                "new_region": target_officer.region,
+                "previous_division": old_division,
+                "new_division": getattr(target_officer, "division", None) or old_division,
+            })
+            u_perms["_transfer_history"] = transfer_trail
+            target_officer.permissions = u_perms
+
             append_user_audit_event(
-                target_officer, 
-                "STATION_TRANSFER_EXECUTED", 
-                current_user.fnum, 
+                target_officer,
+                "STATION_TRANSFER_EXECUTED",
+                current_user.fnum,
                 f"Transferred dynamically from {old_station} ({old_region}) to {target_officer.station} ({target_officer.region}) by authorized command."
             )
+            flag_modified(target_officer, "permissions")
+
             
             # Send notification to the transferred user
             if target_officer.email:
