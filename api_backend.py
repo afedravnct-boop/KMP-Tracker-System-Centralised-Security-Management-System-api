@@ -60,8 +60,13 @@ from routers.weekly_briefing import run_weekly_tactical_briefing_job
 # ==========================================
 load_dotenv()
 
+ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").strip().lower() == "true"
+
 app = FastAPI(
-    title="KMP Centralised Security Data Management System"
+    title="KMP Centralised Security Data Management System",
+    docs_url="/docs" if ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
 )
 
 # Import all modular routers
@@ -585,6 +590,14 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["*"]
 )
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
 
 # ==========================================
 # 🟢 STRICT SYSTEM LOCKDOWN ENFORCER
