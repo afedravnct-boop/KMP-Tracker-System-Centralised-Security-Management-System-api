@@ -7,7 +7,6 @@ import traceback
 import asyncio
 import json
 from email.message import EmailMessage
-import boto3
 import httpx
 import pytz
 import threading
@@ -46,14 +45,7 @@ from routers.activity_logger import record_neon_activity
 router = APIRouter()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
-s3_client = boto3.client(
-    "s3",
-    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-    region_name=os.getenv("AWS_REGION")
-)
-BUCKET_NAME = os.getenv("AWS_BUCKET_NAME")
-
+from services.storage import s3_client, BUCKET_NAME, build_s3_url
 
 from services.hybrid_mailer import build_smtp_config, send_email_async
 
@@ -810,7 +802,7 @@ async def signup(
                 Body=file_bytes,
                 ContentType=file.content_type or 'image/jpeg'
             )
-            uploaded_photo_url = f"https://{BUCKET_NAME}.s3.{os.getenv('AWS_REGION', 'eu-central-1')}.amazonaws.com/{s3_key}"
+            uploaded_photo_url = build_s3_url(s3_key)
         except Exception as upload_err:
             print(f"S3 Direct Upload fallback notice: {upload_err}")
 
@@ -987,31 +979,18 @@ async def upload_user_profile_photo(
         ext = file.filename.split('.')[-1].lower() if '.' in file.filename else 'jpg'
         s3_key = f"user_profiles/{clean_fnum}_{int(datetime.utcnow().timestamp())}.{ext}"
 
-        if BUCKET_NAME:
-            try:
-                s3_client.put_object(
-                    Bucket=BUCKET_NAME,
-                    Key=s3_key,
-                    Body=contents,
-                    ContentType=file.content_type or 'image/jpeg'
-                )
-                s3_url = f"https://{BUCKET_NAME}.s3.{os.getenv('AWS_REGION', 'eu-central-1')}.amazonaws.com/{s3_key}"
-                return {
-                    "full_s3_url": s3_url,
-                    "cloud_storage_path": s3_key
-                }
-            except Exception as s3_err:
-                print(f"S3 Upload failed, saving locally: {s3_err}")
+        if not BUCKET_NAME:
+            raise HTTPException(status_code=503, detail="Object storage bucket is not configured.")
 
-        os.makedirs("uploads/profiles", exist_ok=True)
-        local_filename = f"{clean_fnum}_{int(datetime.utcnow().timestamp())}.{ext}"
-        local_path = os.path.join("uploads/profiles", local_filename)
-        with open(local_path, "wb") as f:
-            f.write(contents)
-
+        s3_client.put_object(
+            Bucket=BUCKET_NAME,
+            Key=s3_key,
+            Body=contents,
+            ContentType=file.content_type or 'image/jpeg'
+        )
         return {
-            "full_s3_url": f"/uploads/profiles/{local_filename}",
-            "cloud_storage_path": f"uploads/profiles/{local_filename}"
+            "full_s3_url": build_s3_url(s3_key),
+            "cloud_storage_path": s3_key
         }
 
     except Exception as e:

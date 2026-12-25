@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
-import boto3
+from services.storage import get_s3_client, BUCKET_NAME
 from fastapi import HTTPException
 from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.orm import Session
@@ -687,17 +687,9 @@ def resolve_cold_archive_access(user: models.Users) -> Dict[str, Any]:
 
 
 def _s3_client():
-    bucket = (os.getenv("AWS_BUCKET_NAME") or "").strip()
-    if not bucket:
-        raise HTTPException(status_code=500, detail="AWS_BUCKET_NAME is not configured.")
-    client = boto3.client(
-        "s3",
-        aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-        aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-        region_name=os.getenv("AWS_REGION"),
-    )
-    return client, bucket
-
+    if not BUCKET_NAME:
+        raise HTTPException(status_code=500, detail="S3_BUCKET_NAME / AWS_BUCKET_NAME is not configured.")
+    return get_s3_client(), BUCKET_NAME
 
 def ensure_archive_manifest_table(db: Session) -> None:
     db.execute(
@@ -733,7 +725,6 @@ def ensure_archive_manifest_table(db: Session) -> None:
     )
     db.commit()
 
-
 def _serialize_row(row: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in row.items():
@@ -751,7 +742,6 @@ def _serialize_row(row: Dict[str, Any]) -> Dict[str, Any]:
             out[k] = v
     return out
 
-
 def _normalize_record(module: str, rec: Dict[str, Any]) -> Dict[str, Any]:
     """Read-time schema shield: maps historical column names to current aliases without mutating S3."""
     aliases = ARCHIVE_MODULES.get(module, {}).get("aliases", {})
@@ -761,7 +751,6 @@ def _normalize_record(module: str, rec: Dict[str, Any]) -> Dict[str, Any]:
             normalized[new_key] = normalized[old_key]
     return normalized
 
-
 def _user_region_filter(current_user: models.Users) -> Optional[str]:
     access = resolve_cold_archive_access(current_user)
     if access["scope"] == "GLOBAL":
@@ -769,7 +758,6 @@ def _user_region_filter(current_user: models.Users) -> Optional[str]:
     if access["scope"] == "DENIED":
         return "NONE"
     return str(getattr(current_user, "region", "") or "").strip().upper() or "NONE"
-
 
 def _row_matches_user_scope(
     rec: Dict[str, Any],

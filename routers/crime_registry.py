@@ -3,7 +3,6 @@ import os
 import uuid
 import re
 import html
-import boto3
 import io
 import json
 import requests
@@ -38,13 +37,7 @@ from services.case_logging_notifier import (
 
 router = APIRouter(prefix="/api/v1", tags=["Crime Registry"])
 
-s3_client = boto3.client(
-    "s3",
-    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-    region_name=os.getenv("AWS_REGION")
-)
-BUCKET_NAME = os.getenv("AWS_BUCKET_NAME")
+from services.storage import s3_client, BUCKET_NAME, build_s3_url
 
 REGIONAL_HIERARCHY = {
     "KMP NORTH": ["KMP NORTH HEADQUARTERS", "KMP NORTH", "KAWEMPE", "KAKIRI", "KASANGATI", "MATUGGA", "NANSANA", "OLD KAMPALA", "WAKISO", "WANDEGEYA"],
@@ -1185,9 +1178,7 @@ def upload_investigation_file(
             file.file, BUCKET_NAME, s3_key,
             ExtraArgs={"ContentType": file.content_type or "application/octet-stream", "ServerSideEncryption": "AES256"}
         )
-        region_name = os.getenv("AWS_REGION", "eu-central-1")
-        full_s3_url = f"https://{BUCKET_NAME}.s3.{region_name}.amazonaws.com/{s3_key}"
-        request.state.audit_detail = file.filename
+        full_s3_url = build_s3_url(s3_key)
         
         return {
             "status": "success", 
@@ -2068,7 +2059,8 @@ async def upload_case_statement_docx(
                     ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     ServerSideEncryption="AES256"
                 )
-                archived_url = f"https://{BUCKET_NAME}.s3.{os.getenv('AWS_REGION')}.amazonaws.com/{s3_key}"
+                archived_url = build_s3_url(s3_key)
+
             except Exception as s3_err:
                 print(f"⚠️ S3 Statement Archive notice: {s3_err}")
 

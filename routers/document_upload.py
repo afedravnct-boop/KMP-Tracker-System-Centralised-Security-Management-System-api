@@ -10,7 +10,6 @@ from typing import Optional, List
 import hmac
 import hashlib
 
-import boto3
 import openpyxl
 import pymupdf
 import pytz
@@ -44,16 +43,7 @@ except ImportError:
 
 router = APIRouter(prefix="/api/v1", tags=["Document Upload & Archive"])
 
-# AWS S3 Client Configuration
-AWS_REGION = os.getenv("AWS_REGION", "eu-central-1")
-BUCKET_NAME = os.getenv("AWS_BUCKET_NAME", "kmp-centralised-security-storage")
-
-s3_client = boto3.client(
-    "s3",
-    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-    region_name=AWS_REGION
-)
+from services.storage import s3_client, BUCKET_NAME, build_s3_url, extract_s3_key
 
 def get_eat_now():
     eat_tz = pytz.timezone("Africa/Nairobi")
@@ -191,7 +181,8 @@ async def upload_word_report(
                 ContentType=single_file.content_type or "application/octet-stream", ServerSideEncryption="AES256"
             )
             
-            full_s3_url = f"https://{BUCKET_NAME}.s3.{AWS_REGION}.amazonaws.com/{s3_key}"
+            full_s3_url = build_s3_url(s3_key)
+
             display_type = "Weekly Report" if doc_type == "weekly_report" else ("General Document" if doc_type == "general_doc" else doc_type)
             
             new_archive = ArchiveModel(
@@ -265,8 +256,8 @@ def download_archive_file(
     if not str(file_path).startswith("http"):
         raise HTTPException(status_code=404, detail="File path invalid or missing S3 storage link.")
 
-    parsed_url = urllib.parse.urlparse(file_path)
-    original_s3_key = parsed_url.path.lstrip('/') 
+    original_s3_key = extract_s3_key(file_path)
+ 
     file_extension = file_name.lower().split('.')[-1] if '.' in file_name else "bin"
 
     try:
@@ -598,8 +589,8 @@ def delete_archive_file(
     try:
         file_path = getattr(doc_record, 'file_path', getattr(doc_record, 'url', ''))
         if str(file_path).startswith("http"):
-            parsed_url = urllib.parse.urlparse(file_path)
-            s3_key = parsed_url.path.lstrip('/')
+            s3_key = extract_s3_key(file_path)
+
             try:
                 s3_client.delete_object(Bucket=BUCKET_NAME, Key=s3_key)
             except Exception as s3_err:

@@ -10,6 +10,7 @@ import secrets
 import string
 import json
 import base64
+import hmac
 from datetime import datetime, timedelta
 from typing import Optional, List, Union
 
@@ -19,7 +20,7 @@ import pyzipper
 import pandas as pd
 import numpy as np
 
-import boto3
+from services.storage import s3_client, BUCKET_NAME, build_s3_url
 from botocore.exceptions import ClientError
 from dotenv import load_dotenv
 
@@ -146,15 +147,6 @@ async def global_exception_handler(request: Request, exc: Exception):
 from services.hybrid_mailer import build_smtp_config
 
 conf = build_smtp_config()
-
-
-s3_client = boto3.client(
-    "s3",
-    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"),
-    region_name=os.getenv("AWS_REGION")
-)
-BUCKET_NAME = os.getenv("AWS_BUCKET_NAME")
 
 # ==========================================
 # REGIONAL HIERARCHY & DUAL-EQUIVALENCE
@@ -386,176 +378,181 @@ def health_check():
         "message": "KMP Centralised Security API is running securely."
     }
 
-try:
-    models.Base.metadata.create_all(bind=engine, checkfirst=True)
-    with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'ACTIVE'"))
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS charge_office_desk_sessions (
-                id SERIAL PRIMARY KEY,
-                jti VARCHAR(64) UNIQUE NOT NULL,
-                account_fnum VARCHAR(64) NOT NULL,
-                station VARCHAR(120) NOT NULL,
-                region VARCHAR(120) NOT NULL,
-                desk_number INTEGER NOT NULL,
-                desk_label VARCHAR(32) NOT NULL,
-                desk_officer_fnum VARCHAR(64),
-                desk_officer_rank VARCHAR(32),
-                desk_officer_name VARCHAR(160),
-                desk_officer_phone VARCHAR(32),
-                oc_station_json TEXT,
-                duty_officer_json TEXT,
-                sd_constable_json TEXT,
-                additional_personnel_json TEXT,
-                otp_code VARCHAR(12),
-                otp_expires_at TIMESTAMP,
-                is_verified BOOLEAN NOT NULL DEFAULT FALSE,
-                verified_at TIMESTAMP,
-                active BOOLEAN NOT NULL DEFAULT TRUE,
-                shift_started_at TIMESTAMP NOT NULL,
-                shift_expires_at TIMESTAMP NOT NULL,
-                last_seen_at TIMESTAMP,
-                ended_at TIMESTAMP,
-                ended_reason VARCHAR(64)
-            );
-        """))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS idx_co_desk_sess_station_active "
-            "ON charge_office_desk_sessions (station, active);"
-        ))
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS charge_office_shift_states (
-                id SERIAL PRIMARY KEY,
-                station_key VARCHAR(180) UNIQUE NOT NULL,
-                station VARCHAR(120) NOT NULL,
-                region VARCHAR(120) NOT NULL,
-                duty_officer_json TEXT,
-                sd_constable_json TEXT,
-                additional_personnel_json TEXT,
-                desk_officers_json TEXT,
-                updated_at TIMESTAMP NOT NULL
-            );
-        """))
-        conn.execute(text("""
-            DO $$
-            BEGIN
-                IF EXISTS (
-                    SELECT 1 FROM information_schema.columns
-                    WHERE table_name = 'charge_office_handovers' AND column_name = 'created_by_account'
-                ) THEN
-                    ALTER TABLE charge_office_handovers ALTER COLUMN created_by_account TYPE VARCHAR(255);
-                END IF;
-                IF EXISTS (
-                    SELECT 1 FROM information_schema.columns
-                    WHERE table_name = 'charge_office_shift_handovers' AND column_name = 'created_by_account'
-                ) THEN
-                    ALTER TABLE charge_office_shift_handovers ALTER COLUMN created_by_account TYPE VARCHAR(255);
-                END IF;
-            END $$;
-        """))
-        conn.execute(text("""
-            ALTER TABLE charge_office_desk_sessions
-                ADD COLUMN IF NOT EXISTS oc_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS oc_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS oc_name VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS duty_officer_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS duty_officer_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS duty_officer_name VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS duty_cadence VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS sd_constable_1_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS sd_constable_1_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS sd_constable_1_name VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS sd_constable_2_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS sd_constable_2_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS sd_constable_2_name VARCHAR(160);
-        """))
-        conn.execute(text("""
-            ALTER TABLE charge_office_shift_states
-                ADD COLUMN IF NOT EXISTS oc_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS oc_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS oc_name VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS duty_officer_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS duty_officer_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS duty_officer_name VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS duty_cadence VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS orderly_sgt_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS orderly_sgt_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS orderly_sgt_name VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS sd_constable_1_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS sd_constable_1_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS sd_constable_1_name VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS sd_constable_2_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS sd_constable_2_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS sd_constable_2_name VARCHAR(160);
-        """))
-        conn.execute(text("""
-            ALTER TABLE charge_office_handovers
-                ADD COLUMN IF NOT EXISTS desk_label VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS officer_fnum VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS officer_rank VARCHAR(32),
-                ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
-        """))
-        conn.execute(text("""
-            ALTER TABLE IF EXISTS eru_999_incidents
-                ADD COLUMN IF NOT EXISTS category VARCHAR(100) DEFAULT 'CRIMINAL ACTIVITY',
-                ADD COLUMN IF NOT EXISTS entered_by VARCHAR(255),
-                ADD COLUMN IF NOT EXISTS last_updated_by VARCHAR(255),
-                ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP;
-        """))
-        conn.execute(text("""
-            ALTER TABLE IF EXISTS interop_case_links
-                ADD COLUMN IF NOT EXISTS crime_report_id INTEGER,
-                ADD COLUMN IF NOT EXISTS division VARCHAR(80),
-                ADD COLUMN IF NOT EXISTS origin_ref VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS current_ref VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS ref_type VARCHAR(20) NOT NULL DEFAULT 'SD',
-                ADD COLUMN IF NOT EXISTS ref_history JSONB NOT NULL DEFAULT '[]'::jsonb,
-                ADD COLUMN IF NOT EXISTS cid_status VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS assigned_io_ref VARCHAR(120),
-                ADD COLUMN IF NOT EXISTS cid_last_action_at TIMESTAMP,
-                ADD COLUMN IF NOT EXISTS odpp_decision VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS odpp_sanctioned_at TIMESTAMP,
-                ADD COLUMN IF NOT EXISTS prison_facility VARCHAR(120),
-                ADD COLUMN IF NOT EXISTS prison_remand_no VARCHAR(80),
-                ADD COLUMN IF NOT EXISTS prison_custody_status VARCHAR(64),
-                ADD COLUMN IF NOT EXISTS remand_expiry_date TIMESTAMP,
-                ADD COLUMN IF NOT EXISTS next_production_date TIMESTAMP,
-                ADD COLUMN IF NOT EXISTS disposal_order_type VARCHAR(48),
-                ADD COLUMN IF NOT EXISTS disposal_order_ref VARCHAR(100),
-                ADD COLUMN IF NOT EXISTS disposal_order_date TIMESTAMP,
-                ADD COLUMN IF NOT EXISTS exhibit_disposal_status VARCHAR(32) NOT NULL DEFAULT 'NONE',
-                ADD COLUMN IF NOT EXISTS disposal_proof_ref VARCHAR(160),
-                ADD COLUMN IF NOT EXISTS disposal_executed_by VARCHAR(120),
-                ADD COLUMN IF NOT EXISTS disposal_executed_at TIMESTAMP;
-        """))
-        conn.execute(text("""
-            UPDATE interop_case_links
-            SET origin_ref = COALESCE(origin_ref, kmp_sd_ref),
-                current_ref = COALESCE(current_ref, kmp_sd_ref)
-            WHERE origin_ref IS NULL OR current_ref IS NULL;
-        """))
-        conn.execute(text(
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_interop_crime_report_id "
-            "ON interop_case_links (crime_report_id) WHERE crime_report_id IS NOT NULL;"
-        ))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_interop_current_ref ON interop_case_links (current_ref);"
-        ))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_interop_origin_ref ON interop_case_links (origin_ref);"
-        ))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_interop_ref_type ON interop_case_links (ref_type);"
-        ))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_interop_disposal_status ON interop_case_links (exhibit_disposal_status);"
-        ))
-        conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_interop_prison_status ON interop_case_links (prison_custody_status);"
-        ))
+RUN_STARTUP_DDL = os.getenv("RUN_STARTUP_DDL", "true").strip().lower() == "true"
 
-except Exception as e:
-    print(f"Startup metadata notice: {e}")
+if RUN_STARTUP_DDL:
+    try:
+        models.Base.metadata.create_all(bind=engine, checkfirst=True)
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'ACTIVE'"))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS charge_office_desk_sessions (
+                    id SERIAL PRIMARY KEY,
+                    jti VARCHAR(64) UNIQUE NOT NULL,
+                    account_fnum VARCHAR(64) NOT NULL,
+                    station VARCHAR(120) NOT NULL,
+                    region VARCHAR(120) NOT NULL,
+                    desk_number INTEGER NOT NULL,
+                    desk_label VARCHAR(32) NOT NULL,
+                    desk_officer_fnum VARCHAR(64),
+                    desk_officer_rank VARCHAR(32),
+                    desk_officer_name VARCHAR(160),
+                    desk_officer_phone VARCHAR(32),
+                    oc_station_json TEXT,
+                    duty_officer_json TEXT,
+                    sd_constable_json TEXT,
+                    additional_personnel_json TEXT,
+                    otp_code VARCHAR(12),
+                    otp_expires_at TIMESTAMP,
+                    is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+                    verified_at TIMESTAMP,
+                    active BOOLEAN NOT NULL DEFAULT TRUE,
+                    shift_started_at TIMESTAMP NOT NULL,
+                    shift_expires_at TIMESTAMP NOT NULL,
+                    last_seen_at TIMESTAMP,
+                    ended_at TIMESTAMP,
+                    ended_reason VARCHAR(64)
+                );
+            """))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS idx_co_desk_sess_station_active "
+                "ON charge_office_desk_sessions (station, active);"
+            ))
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS charge_office_shift_states (
+                    id SERIAL PRIMARY KEY,
+                    station_key VARCHAR(180) UNIQUE NOT NULL,
+                    station VARCHAR(120) NOT NULL,
+                    region VARCHAR(120) NOT NULL,
+                    duty_officer_json TEXT,
+                    sd_constable_json TEXT,
+                    additional_personnel_json TEXT,
+                    desk_officers_json TEXT,
+                    updated_at TIMESTAMP NOT NULL
+                );
+            """))
+            conn.execute(text("""
+                DO $$
+                BEGIN
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'charge_office_handovers' AND column_name = 'created_by_account'
+                    ) THEN
+                        ALTER TABLE charge_office_handovers ALTER COLUMN created_by_account TYPE VARCHAR(255);
+                    END IF;
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'charge_office_shift_handovers' AND column_name = 'created_by_account'
+                    ) THEN
+                        ALTER TABLE charge_office_shift_handovers ALTER COLUMN created_by_account TYPE VARCHAR(255);
+                    END IF;
+                END $$;
+            """))
+            conn.execute(text("""
+                ALTER TABLE charge_office_desk_sessions
+                    ADD COLUMN IF NOT EXISTS oc_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS oc_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS oc_name VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS duty_officer_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS duty_officer_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS duty_officer_name VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS duty_cadence VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS sd_constable_1_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS sd_constable_1_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS sd_constable_1_name VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS sd_constable_2_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS sd_constable_2_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS sd_constable_2_name VARCHAR(160);
+            """))
+            conn.execute(text("""
+                ALTER TABLE charge_office_shift_states
+                    ADD COLUMN IF NOT EXISTS oc_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS oc_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS oc_name VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS duty_officer_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS duty_officer_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS duty_officer_name VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS duty_cadence VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS orderly_sgt_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS orderly_sgt_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS orderly_sgt_name VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS sd_constable_1_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS sd_constable_1_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS sd_constable_1_name VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS sd_constable_2_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS sd_constable_2_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS sd_constable_2_name VARCHAR(160);
+            """))
+            conn.execute(text("""
+                ALTER TABLE charge_office_handovers
+                    ADD COLUMN IF NOT EXISTS desk_label VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS officer_fnum VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS officer_rank VARCHAR(32),
+                    ADD COLUMN IF NOT EXISTS officer_name VARCHAR(160);
+            """))
+            conn.execute(text("""
+                ALTER TABLE IF EXISTS eru_999_incidents
+                    ADD COLUMN IF NOT EXISTS category VARCHAR(100) DEFAULT 'CRIMINAL ACTIVITY',
+                    ADD COLUMN IF NOT EXISTS entered_by VARCHAR(255),
+                    ADD COLUMN IF NOT EXISTS last_updated_by VARCHAR(255),
+                    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP;
+            """))
+            conn.execute(text("""
+                ALTER TABLE IF EXISTS interop_case_links
+                    ADD COLUMN IF NOT EXISTS crime_report_id INTEGER,
+                    ADD COLUMN IF NOT EXISTS division VARCHAR(80),
+                    ADD COLUMN IF NOT EXISTS origin_ref VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS current_ref VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS ref_type VARCHAR(20) NOT NULL DEFAULT 'SD',
+                    ADD COLUMN IF NOT EXISTS ref_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    ADD COLUMN IF NOT EXISTS cid_status VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS assigned_io_ref VARCHAR(120),
+                    ADD COLUMN IF NOT EXISTS cid_last_action_at TIMESTAMP,
+                    ADD COLUMN IF NOT EXISTS odpp_decision VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS odpp_sanctioned_at TIMESTAMP,
+                    ADD COLUMN IF NOT EXISTS prison_facility VARCHAR(120),
+                    ADD COLUMN IF NOT EXISTS prison_remand_no VARCHAR(80),
+                    ADD COLUMN IF NOT EXISTS prison_custody_status VARCHAR(64),
+                    ADD COLUMN IF NOT EXISTS remand_expiry_date TIMESTAMP,
+                    ADD COLUMN IF NOT EXISTS next_production_date TIMESTAMP,
+                    ADD COLUMN IF NOT EXISTS disposal_order_type VARCHAR(48),
+                    ADD COLUMN IF NOT EXISTS disposal_order_ref VARCHAR(100),
+                    ADD COLUMN IF NOT EXISTS disposal_order_date TIMESTAMP,
+                    ADD COLUMN IF NOT EXISTS exhibit_disposal_status VARCHAR(32) NOT NULL DEFAULT 'NONE',
+                    ADD COLUMN IF NOT EXISTS disposal_proof_ref VARCHAR(160),
+                    ADD COLUMN IF NOT EXISTS disposal_executed_by VARCHAR(120),
+                    ADD COLUMN IF NOT EXISTS disposal_executed_at TIMESTAMP;
+            """))
+            conn.execute(text("""
+                UPDATE interop_case_links
+                SET origin_ref = COALESCE(origin_ref, kmp_sd_ref),
+                    current_ref = COALESCE(current_ref, kmp_sd_ref)
+                WHERE origin_ref IS NULL OR current_ref IS NULL;
+            """))
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_interop_crime_report_id "
+                "ON interop_case_links (crime_report_id) WHERE crime_report_id IS NOT NULL;"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_interop_current_ref ON interop_case_links (current_ref);"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_interop_origin_ref ON interop_case_links (origin_ref);"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_interop_ref_type ON interop_case_links (ref_type);"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_interop_disposal_status ON interop_case_links (exhibit_disposal_status);"
+            ))
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_interop_prison_status ON interop_case_links (prison_custody_status);"
+            ))
+
+    except Exception as e:
+        print(f"Startup metadata notice: {e}")
+else:
+    print("ℹ️ Startup DDL skipped (RUN_STARTUP_DDL=false — least-privilege runtime mode).")
 
 
 os.makedirs("uploads", exist_ok=True)
@@ -566,6 +563,9 @@ from routers.universal_forensic_hooks import install_universal_forensic_hooks
 
 install_universal_forensic_hooks()
 
+_extra_origins = [
+    o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -576,7 +576,8 @@ app.add_middleware(
         "https://kmp-tracker-system-centralised-secu.vercel.app",
         "https://kmp-tracker-system-centralised-security-management-adj4h23x4.vercel.app",
         "https://kmp-tracker-system-centralised-security-management-od0odfzxy.vercel.app",
-        "https://kmp-tracker-system-centr-aip-afedra-vincent-uganda-police-force.vercel.app"
+        "https://kmp-tracker-system-centr-aip-afedra-vincent-uganda-police-force.vercel.app",
+        *_extra_origins,
     ],
     allow_origin_regex=r"https://kmp-tracker.*\.vercel\.app",
     allow_credentials=True,
@@ -1604,8 +1605,10 @@ async def verify_exported_workbook_integrity(
     archive_password: Optional[str] = Form(default=""),
     password: Optional[str] = Form(default=""),
     db: Session = Depends(get_db),
+    logs_db: Session = Depends(get_logs_db),
     current_user: models.Users = Depends(get_current_user),
 ):
+
     resolved_zip_password = (archive_password or password or "").strip()
 
     if not file or not file.filename:
@@ -1645,39 +1648,42 @@ async def verify_exported_workbook_integrity(
     return report
 
 # ====================================================================
-# 7. EXTERNAL CRON TRIGGERS (TO BYPASS RENDER SLEEP)
+# 7. EXTERNAL CRON TRIGGERS (DISABLED ON ALWAYS-ON NATIONAL SERVERS)
 # ====================================================================
-CRON_SECRET = os.getenv("CRON_SECRET_KEY", "kmp-cron-secure-key-2026")
+ENABLE_CRON_ENDPOINTS = os.getenv("ENABLE_CRON_ENDPOINTS", "true").strip().lower() == "true"
+CRON_SECRET = (os.getenv("CRON_SECRET_KEY") or "").strip()
 
-@app.get("/api/v1/cron/trigger-compliance")
-@app.post("/api/v1/cron/trigger-compliance")
-def external_trigger_compliance(db: Session = Depends(get_db), key: str = Query(None)):
-    if key != CRON_SECRET:
+def _verify_cron_access(request: Request, key: Optional[str]):
+    if not ENABLE_CRON_ENDPOINTS:
+        raise HTTPException(status_code=404, detail="External cron endpoints are disabled.")
+    provided = (request.headers.get("X-Cron-Secret") or key or "").strip()
+    if not CRON_SECRET or not provided or not hmac.compare_digest(provided, CRON_SECRET):
         raise HTTPException(status_code=403, detail="Unauthorized Cron Trigger")
 
+@app.post("/api/v1/cron/trigger-compliance")
+def external_trigger_compliance(
+    request: Request,
+    db: Session = Depends(get_db),
+    key: Optional[str] = Query(None),
+):
+    _verify_cron_access(request, key)
     try:
         from routers.lockup_matrix import run_core_compliance_sweep
         result = run_core_compliance_sweep(db)
-
         return {"status": "success", "message": "Compliance sweep executed successfully.", "details": result}
     except Exception as e:
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Compliance sweep failed: {str(e)}")
 
-@app.get("/api/v1/cron/trigger-briefing")
 @app.post("/api/v1/cron/trigger-briefing")
-def external_trigger_briefing(key: str = Query(None)):
-    if key != CRON_SECRET:
-        raise HTTPException(status_code=403, detail="Unauthorized Cron Trigger")
-
+def external_trigger_briefing(
+    request: Request,
+    key: Optional[str] = Query(None),
+):
+    _verify_cron_access(request, key)
     try:
-        # Directly call the core engine
         run_weekly_tactical_briefing_job(conf=conf, manual_dispatcher=None, brief_type="ALL")
         return {"status": "success", "message": "Weekly tactical briefing generated and dispatched."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Briefing generation failed: {str(e)}")
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("api_backend:app", host="0.0.0.0", port=port, reload=True)

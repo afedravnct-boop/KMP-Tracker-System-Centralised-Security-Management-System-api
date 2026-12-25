@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   db:
     image: pgvector/pgvector:pg16
@@ -32,16 +30,23 @@ services:
     env_file:
       - ../.env
     environment:
+      # Both operational DB and audit logs DB routed to PostgreSQL
       DATABASE_URL: postgresql://${POSTGRES_USER:-kmp_admin}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-kmp_csdms}
+      LOGS_DATABASE_URL: postgresql://${POSTGRES_USER:-kmp_admin}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_LOGS_DB:-kmp_csdms}
       TZ: Africa/Kampala
+    volumes:
+      # Read-only mount for UPF/NITA-U UGHub mTLS certificates
+      - /etc/kmp-certs:/etc/kmp-certs:ro
     ports:
       - "127.0.0.1:8000:8000"
     networks:
       - kmp_internal
 
-  # Automated Daily Encrypted Backup Service (02:00 AM EAT)
+  # Automated Daily Encrypted Backup Service (Offline-Safe)
   db_backup:
-    image: postgres:16-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
     container_name: kmp_csdms_backup
     restart: unless-stopped
     depends_on:
@@ -57,8 +62,7 @@ services:
     volumes:
       - ../backups:/backups
     entrypoint: >
-      sh -c "apk add --no-cache openssl &&
-      while true; do
+      sh -c "while true; do
         NOW=$$(date +%Y%m%d_%H%M%S);
         pg_dump -Fc | openssl enc -aes-256-cbc -salt -pbkdf2 -pass env:BACKUP_PASSPHRASE -out /backups/kmp_db_$$NOW.dump.enc;
         find /backups -name '*.dump.enc' -mtime +30 -delete;

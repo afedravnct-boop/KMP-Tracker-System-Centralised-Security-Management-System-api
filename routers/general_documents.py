@@ -10,7 +10,6 @@ from typing import Optional, List
 import hmac
 import hashlib
 
-import boto3
 import openpyxl
 import pymupdf
 import pytz
@@ -32,14 +31,7 @@ from routers.activity_logger import record_neon_activity
 
 router = APIRouter(prefix="/api/v1", tags=["General Documents"])
 
-AWS_REGION = os.getenv("AWS_REGION", "eu-central-1")
-BUCKET_NAME = os.getenv("AWS_BUCKET_NAME", "kmp-centralised-security-storage")
-s3_client = boto3.client(
-    "s3", 
-    aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"), 
-    aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY"), 
-    region_name=AWS_REGION
-)
+from services.storage import s3_client, BUCKET_NAME, build_s3_url, extract_s3_key
 
 def get_general_doc_model():
     for name in ['GeneralDocument', 'GeneralDocuments', 'General_Documents', 'general_documents']:
@@ -146,7 +138,7 @@ async def upload_general_document(
                 ContentType=f.content_type or "application/octet-stream", 
                 ServerSideEncryption="AES256"
             )
-            url = f"https://{BUCKET_NAME}.s3.{AWS_REGION}.amazonaws.com/{s3_key}"
+            url = build_s3_url(s3_key)
 
             new_doc = Model(
                 file_name=f.filename,
@@ -203,8 +195,8 @@ def download_general_document(
     if not str(file_path).startswith("http"):
         raise HTTPException(status_code=404, detail="File path invalid or missing S3 storage link.")
 
-    parsed_url = urllib.parse.urlparse(file_path)
-    original_s3_key = parsed_url.path.lstrip('/') 
+    original_s3_key = extract_s3_key(file_path)
+ 
     file_extension = file_name.lower().split('.')[-1] if '.' in file_name else "bin"
 
     try:
