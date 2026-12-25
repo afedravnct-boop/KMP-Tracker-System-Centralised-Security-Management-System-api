@@ -12,7 +12,8 @@ import pytz
 import threading
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
-from jose import jwt, JWTError
+import jwt
+from jwt.exceptions import PyJWTError as JWTError
 from passlib.context import CryptContext
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, and_

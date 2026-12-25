@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema
-from jose import jwt, JWTError
+from app.core.security import decode_access_token, JWTError
 from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_, text
 from sqlalchemy.exc import IntegrityError

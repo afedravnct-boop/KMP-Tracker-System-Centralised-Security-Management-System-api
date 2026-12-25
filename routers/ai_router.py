@@ -1964,7 +1964,7 @@ async def report_client_crash(
             if auth_header and auth_header.startswith("Bearer "):
                 token = auth_header.split(" ")[1]
                 try:
-                    from jose import jwt
+                    from app.core.security import decode_access_token
                     from app.core import security
                     decoded = jwt.decode(token, security.SECRET_KEY, algorithms=[security.ALGORITHM])
                     if decoded.get("sub"):

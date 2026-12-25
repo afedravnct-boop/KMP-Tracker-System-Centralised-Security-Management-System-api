@@ -1,10 +1,11 @@
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Optional
-from jose import jwt
+from typing import Any, Optional
+import jwt
+from jwt.exceptions import PyJWTError as JWTError
 from passlib.context import CryptContext
 
-# Security Constants (set SECRET_KEY in Render Environment Variables for production)
+# Security Constants (set SECRET_KEY in Render / UPF ICT Environment Variables for production)
 SECRET_KEY = os.getenv("SECRET_KEY", "your-super-secret-kmp-tracker-key").strip()
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
@@ -40,4 +41,10 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
         expires_delta if expires_delta else timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
     to_encode.update({"iat": now_utc, "exp": expire})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    token = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return token.decode("utf-8") if isinstance(token, bytes) else token
+
+
+def decode_access_token(token: str) -> dict[str, Any]:
+    """Decodes and validates a JWT using PyJWT."""
+    return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
